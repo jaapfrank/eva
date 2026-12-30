@@ -14,16 +14,14 @@ from eva.adapters.postgres.action_chain_read_result_validation import (
 from eva.adapters.postgres.action_chain_validation_common import (
     chain_dispatch,
     chain_provider_data,
-    latest_event,
+    chain_head,
     load_chain_intent,
     prepared_authority,
-    select_scoped,
     validate_chain_preparation,
 )
 from eva.adapters.postgres.catalog import metadata
 from eva.adapters.postgres.operational_timeline import (
     TimelineScope,
-    operational_checkpoints,
 )
 from eva.application.action_chain import (
     action_chain_step_operation_id,
@@ -134,14 +132,7 @@ def validate_authorized_action_chain_read(
     provider = chain_provider_data(
         current_event_data, capability_manifest_id, attempt, dispatch, corrupt,
     )
-    latest = connection.execute(
-        latest_event(scope, operation_id)
-    ).one()
-    checkpoint = connection.execute(
-        select_scoped(operational_checkpoints, scope).where(
-            operational_checkpoints.c.thread_id == operation_id,
-        )
-    ).one()
+    latest, checkpoint = chain_head(connection, scope, operation_id)
     expected_event_data = engine().journal_read_stage(
         attempt, attempt_row, provider, authorized_attempt, current_event_data, latest,
         checkpoint, allow_terminal, corrupt,

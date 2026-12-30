@@ -90,8 +90,12 @@ fn chain_intent_matches(
         || intent.getattr(key)?.ne(id.str()?)?
         || !same(intent, plan, &["episode_id", "generation", "deadline"])?
         || !same(intent, step, &["operation"])?
-        || resource.getattr("resource_id")?.ne(action.getattr("resource")?)?
-        || resource.getattr("scope_sha256")?.ne(digest(scope.as_any())?)?
+        || resource
+            .getattr("resource_id")?
+            .ne(action.getattr("resource")?)?
+        || resource
+            .getattr("scope_sha256")?
+            .ne(digest(scope.as_any())?)?
         || intent.getattr(payload)?.ne(payload_sha)?
         || digest(intent)?.ne(hex(row, "payload_sha256")?)?
         || !same(
@@ -122,7 +126,8 @@ fn chain_intent_matches(
             && intent.getattr("maximum_attempts")?.eq(2)?
             && same(row, intent, &["purpose"])?
             && absent(row, &["effect_intent_id", "circuit_breaker_id"])?
-            && integer(row, "maximum_freshness_ms")?.eq(intent.getattr("maximum_freshness_ms")?)?
+            && integer(row, "maximum_freshness_ms")?
+                .eq(intent.getattr("maximum_freshness_ms")?)?
             && integer(row, "maximum_attempts")?.eq(intent.getattr("maximum_attempts")?)?);
     }
     let binding = row.getattr("connector_binding_id")?;
@@ -170,9 +175,46 @@ fn chain_capability_matches(
     binding_row: &Obj<'_>,
     policy: &Obj<'_>,
 ) -> PyResult<bool> {
+    capability_evidence(
+        effect,
+        plan,
+        step,
+        intent,
+        descriptor,
+        activation,
+        manifest,
+        manifest_row,
+        binding,
+        binding_row,
+        policy,
+        None,
+    )
+}
+
+// Before dispatch there is no intent yet. Validate the host authority against
+// the proposed action. Replay verifies the same evidence against the intent.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn capability_evidence(
+    effect: bool,
+    plan: &Obj<'_>,
+    step: &Obj<'_>,
+    intent: &Obj<'_>,
+    descriptor: &Obj<'_>,
+    activation: &Obj<'_>,
+    manifest: &Obj<'_>,
+    manifest_row: &Obj<'_>,
+    binding: &Obj<'_>,
+    binding_row: &Obj<'_>,
+    policy: &Obj<'_>,
+    preparing: Option<&Obj<'_>>,
+) -> PyResult<bool> {
     if activation.is_none() || policy.is_none() || manifest_row.is_none() || binding_row.is_none() {
         return Ok(false);
     }
+    let operation = match preparing {
+        Some(action) => action.getattr("operation")?,
+        None => step.getattr("operation")?,
+    };
     let resource = intent.getattr("resource_scope")?;
     // Reads use the confirmed columns. Effect grants are tied to the signed binding.
     let confirmed = if effect { binding } else { binding_row };
@@ -190,26 +232,22 @@ fn chain_capability_matches(
                 "sandbox_profile_sha256",
             ],
         )?
-        || !same(activation, step, &["operation"])?
-        || !same(intent, activation, &["capability_id"])?
+        || activation.getattr("operation")?.ne(&operation)?
+        || (preparing.is_none() && !same(intent, activation, &["capability_id"])?)
         || activation
             .getattr("connector_binding_id")?
             .ne(binding_row.getattr("binding_id")?)?
         || !confirmed
             .getattr("confirmed_operations")?
-            .contains(step.getattr("operation")?)?
+            .contains(&operation)?
         || !scopes.contains(resource.getattr("resource_type")?)?
         || hex(activation, "policy_pack_sha256")?.ne(plan.getattr("policy_sha256")?)?
         || hex(policy, "canonical_sha256")?.ne(plan.getattr("policy_sha256")?)?
+        || manifest.getattr("operation")?.ne(&operation)?
         || !same(
             manifest,
             step,
-            &[
-                "operation",
-                "input_schema_sha256",
-                "output_schema_sha256",
-                "proof_floor",
-            ],
+            &["input_schema_sha256", "output_schema_sha256", "proof_floor"],
         )?
         || manifest
             .getattr("effect_class")?
@@ -229,16 +267,20 @@ fn chain_capability_matches(
             && binding.getattr("status")?.eq("verified")?);
     }
     for field in ["input_schema_sha256", "output_schema_sha256", "proof_floor"] {
-        if manifest
-            .getattr(field)?
-            .ne(descriptor.call_method1("get", (field,))?)?
-        {
+        let required = if preparing.is_some() {
+            descriptor.getattr(field)?
+        } else {
+            descriptor.call_method1("get", (field,))?
+        };
+        if manifest.getattr(field)?.ne(required)? {
             return Ok(false);
         }
     }
     Ok(policy.getattr("state")?.eq("current")?
         && intent
             .getattr("connector_binding_id")?
+            .str()?
+            .as_any()
             .eq(binding_row.getattr("binding_id")?.str()?)?
         && activation.getattr("scope")?.eq(json(&resource)?)?
         && hex(activation, "scope_sha256")?.eq(resource.getattr("scope_sha256")?)?
@@ -278,7 +320,11 @@ fn chain_attempt_matches(
     permit_sha: &Obj<'_>,
 ) -> PyResult<bool> {
     let (attempt_key, intent_key, payload_key) = if effect {
-        ("effect_attempt_id", "effect_intent_id", "frozen_payload_sha256")
+        (
+            "effect_attempt_id",
+            "effect_intent_id",
+            "frozen_payload_sha256",
+        )
     } else {
         ("read_attempt_id", "read_intent_id", "query_sha256")
     };
@@ -287,7 +333,8 @@ fn chain_attempt_matches(
     let credential = &dispatch.getattr("credential")?;
     let timestamps = id.py().import("eva.contracts.timestamps")?;
     let created = row.getattr("created_at")?;
-    let deadline = timestamps.call_method1("parse_utc_timestamp", (intent.getattr("deadline")?,))?;
+    let deadline =
+        timestamps.call_method1("parse_utc_timestamp", (intent.getattr("deadline")?,))?;
     if attempt.getattr(attempt_key)?.ne(id.str()?)?
         || !same(attempt, intent, &[intent_key, "deadline"])?
         || attempt.getattr("ordinal")?.ne(1)?
@@ -300,7 +347,11 @@ fn chain_attempt_matches(
         || capability
             .getattr("tenant_id")?
             .ne(scope.getattr("tenant_id")?.str()?)?
-        || !same(capability, plan, &["episode_id", "generation", "policy_sha256"])?
+        || !same(
+            capability,
+            plan,
+            &["episode_id", "generation", "policy_sha256"],
+        )?
         || !same(
             capability,
             intent,
@@ -321,7 +372,9 @@ fn chain_attempt_matches(
         || !same(row, intent_row, &[intent_key])?
         || integer(row, "ordinal")?.ne(1)?
         || row.getattr("deadline")?.ne(&deadline)?
-        || row.getattr("retention_policy_id")?.ne(retention_policy_id)?
+        || row
+            .getattr("retention_policy_id")?
+            .ne(retention_policy_id)?
         || row.getattr("retention_until")?.ne(retention_until)?
     {
         return Ok(false);
@@ -341,15 +394,22 @@ fn chain_attempt_matches(
             || grant
                 .getattr("nonce")?
                 .ne(derived_id(id, &format!("{name}-nonce:v1"))?.str()?)?
-            || grant.getattr("issued_at")?.ne(attempt.getattr("created_at")?)?
+            || grant
+                .getattr("issued_at")?
+                .ne(attempt.getattr("created_at")?)?
             || !same(grant, intent, &["deadline"])?
             || hex(row, &format!("{name}_grant_sha256"))?
                 .ne(dispatch.getattr(format!("{name}_grant_sha256"))?)?
             || row
                 .getattr(format!("{name}_grant_nonce"))?
                 .ne(grant.getattr("nonce")?)?
-            || row.getattr(format!("{name}_grant_deadline"))?.ne(&deadline)?
-            || (effect && row.getattr(format!("{name}_grant_payload"))?.ne(json(grant)?)?)
+            || row
+                .getattr(format!("{name}_grant_deadline"))?
+                .ne(&deadline)?
+            || (effect
+                && row
+                    .getattr(format!("{name}_grant_payload"))?
+                    .ne(json(grant)?)?)
         {
             return Ok(false);
         }
@@ -447,5 +507,7 @@ fn chain_effect_matches(
     };
     Ok(valid
         && stored.getattr("revision")?.eq(revision)?
-        && stored.getattr("updated_at")?.ge(stored.getattr("created_at")?)?)
+        && stored
+            .getattr("updated_at")?
+            .ge(stored.getattr("created_at")?)?)
 }

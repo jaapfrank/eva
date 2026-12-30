@@ -351,7 +351,7 @@ pub(super) fn journal_read_authority<'p>(
             && activation.getattr("connector_binding_id")?.eq(binding_row.getattr("binding_id")?)?
             && binding.getattr("binding_id")?.eq(effect.getattr("connector_binding_id")?)?
             && binding.getattr("binding_id")?.eq(binding_id.str()?)?
-            && !py.import(READBACK)?.call_method1("binding_differs", (&binding, binding_row))?.is_truthy()?
+            && crate::storage_rules::binding_matches(&binding,binding_row)?
             && same(
                 row,
                 &manifest,

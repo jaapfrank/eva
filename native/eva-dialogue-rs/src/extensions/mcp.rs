@@ -178,7 +178,7 @@ fn json(v: &Obj<'_>) -> PyResult<()> {
 }
 
 #[pyfunction]
-fn mcp_arguments<'p>(args: &Obj<'p>, bindings: &Obj<'p>) -> PyResult<Map<'p>> {
+pub(crate) fn mcp_arguments<'p>(args: &Obj<'p>, bindings: &Obj<'p>) -> PyResult<Map<'p>> {
     let projected = PyDict::new(args.py());
     for b in bindings.try_iter()? {
         let b = b?;
@@ -415,7 +415,7 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
 }
 
 #[pyfunction]
-fn mcp_plan<'p>(
+pub(crate) fn mcp_plan<'p>(
     spec: &Obj<'p>,
     args: &Obj<'p>,
     execute: &Obj<'p>,
@@ -448,7 +448,7 @@ fn mcp_plan<'p>(
 }
 
 #[pyfunction]
-fn mcp_request(command: &Obj<'_>, spec: &Obj<'_>) -> PyResult<()> {
+pub(crate) fn mcp_request(command: &Obj<'_>, spec: &Obj<'_>) -> PyResult<()> {
     const DIFFERENT: &str = "MCP gateway durable tool binding differs";
     ensure(
         command.getattr("tool_configuration_sha256")?.eq(spec.getattr("configuration_sha256")?)?,
@@ -471,7 +471,7 @@ fn mcp_request(command: &Obj<'_>, spec: &Obj<'_>) -> PyResult<()> {
 }
 
 #[pyfunction]
-fn mcp_rpc_id(command: &Obj<'_>, phase: &str, name: &Obj<'_>, args: &Obj<'_>) -> PyResult<String> {
+pub(crate) fn mcp_rpc_id(command: &Obj<'_>, phase: &str, name: &Obj<'_>, args: &Obj<'_>) -> PyResult<String> {
     let d = attrs(command, &["operation_id", "tool_configuration_sha256"])?;
     d.set_item("arguments", args)?;
     d.set_item("phase", phase)?;

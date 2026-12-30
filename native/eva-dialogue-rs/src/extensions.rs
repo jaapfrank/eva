@@ -80,7 +80,7 @@ mod decisions;
 mod dependency;
 mod evidence;
 mod evolution;
-mod mcp;
+pub(crate) mod mcp;
 mod practice;
 mod registration;
 mod release;

@@ -12,6 +12,7 @@ from eva.adapters.postgres.catalog import metadata
 from eva.adapters.postgres.operational_timeline import (
     TimelineScope,
     operational_events,
+    operational_checkpoints,
 )
 from eva.adapters.postgres.scope import _ScopedIds
 from eva.application.action_chain import (
@@ -194,54 +195,59 @@ def latest_event(scope: TimelineScope | _ScopedIds, thread_id: str | UUID) -> sa
             .limit(1))
 
 
-def authority_rows(connection: sa.Connection, scope: TimelineScope, intent_row: sa.Row):
-    activation = connection.execute(
-        select_scoped(capability_activations, scope).where(
-            capability_activations.c.activation_id
-            == intent_row.capability_activation_id,
-        )
-    ).one_or_none()
-    manifest_row = _authority_row(
-        connection,
+def chain_checkpoint(
+    connection: sa.Connection, scope: TimelineScope | _ScopedIds, thread_id: str | UUID, *, lock: bool = False
+) -> sa.Row:
+    statement = select_scoped(operational_checkpoints, scope).where(
+        operational_checkpoints.c.thread_id == thread_id
+    )
+    return connection.execute(statement.with_for_update() if lock else statement).one()
+
+
+def chain_head(connection: sa.Connection, scope: TimelineScope | _ScopedIds, thread_id: str | UUID) -> tuple[sa.Row, sa.Row]:
+    return connection.execute(latest_event(scope, thread_id)).one(), chain_checkpoint(connection, scope, thread_id)
+
+
+def authority_rows(
+    connection: sa.Connection, scope: TimelineScope | _ScopedIds, activation_id: UUID,
+    *, binding_id: UUID | None = None, lock: bool = False,
+):
+    """Lock mutable authority in a fixed order. Release manifests are immutable."""
+    def fetch(table: sa.Table, *criteria: Any, mutable: bool = True):
+        query = select_scoped(table, scope).where(*criteria)
+        if lock and mutable:
+            query = query.with_for_update(read=True)
+        return connection.execute(query).one_or_none()
+
+    activation = fetch(capability_activations, capability_activations.c.activation_id == activation_id)
+    if activation is None:
+        return None, None, None, None
+    manifest = fetch(
         capability_manifests,
-        scope,
-        "capability_manifest_id",
-        None if activation is None else activation.capability_manifest_id,
+        capability_manifests.c.capability_manifest_id == activation.capability_manifest_id,
+        mutable=False,
     )
-    binding_row = _authority_row(
-        connection,
-        connector_bindings,
-        scope,
-        "binding_id",
-        None if activation is None else activation.connector_binding_id,
+    target = activation.connector_binding_id if binding_id is None else binding_id
+    binding = fetch(connector_bindings, connector_bindings.c.binding_id == target)
+    policy = fetch(
+        policy_pack_versions,
+        policy_pack_versions.c.policy_id == activation.policy_id,
+        policy_pack_versions.c.policy_version == activation.policy_pack_version,
     )
-    policy_row = (
-        None
-        if activation is None
-        else connection.execute(
-            select_scoped(policy_pack_versions, scope).where(
-                policy_pack_versions.c.policy_id == activation.policy_id,
-                policy_pack_versions.c.policy_version == activation.policy_pack_version,
-            )
-        ).one_or_none()
-    )
-    return activation, manifest_row, binding_row, policy_row
+    return activation, manifest, binding, policy
 
 
-def _authority_row(
-    connection: sa.Connection,
-    table: sa.Table,
-    scope: TimelineScope,
-    key_name: str,
-    key_value: UUID | None,
-) -> sa.Row | None:
-    if key_value is None:
-        return None
-    return connection.execute(
-        select_scoped(table, scope).where(
-            table.c[key_name] == key_value,
+def capability_models(
+    manifest_row: sa.Row | None, binding_row: sa.Row | None,
+    conflict: type[RuntimeError], message: str,
+) -> tuple[CapabilityManifest, ConnectorBinding]:
+    try:
+        return (
+            CapabilityManifest.model_validate(None if manifest_row is None else manifest_row.payload),
+            ConnectorBinding.model_validate(None if binding_row is None else binding_row.payload),
         )
-    ).one_or_none()
+    except ValueError as error:
+        raise conflict(message) from error
 
 
 def prepared_authority(decision: ModelDecision, authority_snapshot: dict[str, Any],
@@ -281,21 +287,6 @@ def release_events(connection: sa.Connection, scope: TimelineScope, root_thread_
         )
         .order_by(operational_events.c.sequence)
     ).all()
-
-
-def binding_differs(binding: ConnectorBinding, binding_row: sa.Row) -> bool:
-    return (
-        binding.binding_id != str(binding_row.binding_id)
-        or binding.installation_id != str(binding_row.installation_id)
-        or binding.tenant_id != str(binding_row.tenant_id)
-        or binding.owner_principal_id != str(binding_row.owner_principal_id)
-        or binding.provider_id != binding_row.provider_id
-        or binding.provider_account_id != binding_row.provider_account_id
-        or binding.provider_resource_id != binding_row.provider_resource_id
-        or binding.confirmed_operations != list(binding_row.confirmed_operations)
-        or binding.confirmed_scopes != list(binding_row.confirmed_scopes)
-        or binding.credential_reference != binding_row.credential_reference
-    )
 
 
 def connector_envelope(
@@ -384,16 +375,12 @@ def validate_chain_preparation(
         intent_id, payload_sha, prepared_at,
     ):
         raise corrupt(f"prepared {kind} intent binding differs")
-    activation, manifest_row, binding_row, policy = authority_rows(connection, scope, intent_row)
-    try:
-        manifest = CapabilityManifest.model_validate(
-            None if manifest_row is None else manifest_row.payload
-        )
-        binding = ConnectorBinding.model_validate(
-            None if binding_row is None else binding_row.payload
-        )
-    except ValueError as error:
-        raise corrupt(f"prepared {kind} capability payload is invalid") from error
+    activation, manifest_row, binding_row, policy = authority_rows(
+        connection, scope, intent_row.capability_activation_id
+    )
+    manifest, binding = capability_models(
+        manifest_row, binding_row, corrupt, f"prepared {kind} capability payload is invalid",
+    )
     if activation is None or binding_row is None or not engine().chain_capability_matches(
         kind == "effect", plan, step, intent, descriptor, activation, manifest,
         manifest_row, binding, binding_row, policy,

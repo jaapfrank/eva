@@ -7,8 +7,6 @@ import re
 from functools import lru_cache
 from typing import cast
 
-import sqlalchemy as sa
-
 from eva.adapters.connectors.mcp_gateway import _invocation_request_sha256
 from eva.adapters.postgres.external_conversation_tools import PostgresExternalConversationTools
 from eva.adapters.postgres.operational_timeline import operational_events
@@ -62,20 +60,11 @@ class LoginReceipts:
     def _receipt(self, turn):
         # A turn can contain unrelated use_connector_tool actions. Select one
         # exact request across both routes, never the latest card in the chat.
-        e = operational_events.c
-        data = e.payload["data"]
-        scope = self.source.authority.scope
-        with self.source.engine.connect() as conn:
-            self.source.timeline._scope(conn)
-            ids = conn.scalars(sa.select(e.thread_id).where(
-                e.tenant_id == scope.tenant_id, e.installation_id == scope.installation_id,
-                e.event_type == "TOOL_REQUEST_ADMITTED", e.sequence == 1,
-                data["principal_id"].astext == turn.principal_id,
-                data["conversation_id"].astext == turn.conversation_id,
-                data["source_message_id"].astext == turn.message_id,
-                data["action_name"].astext.in_((_CARD, CONNECTOR_ACTION_NAME)),
-                data["request_tool_name"].astext == _CARD, ~data.has_key("execution_namespace"),
-            ).limit(2)).all()
+        data = operational_events.c.payload["data"]
+        ids = self.source._admitted_threads(
+            turn, data["action_name"].astext.in_((_CARD, CONNECTOR_ACTION_NAME)),
+            data["request_tool_name"].astext == _CARD,
+        )
         if len(ids) != 1:
             raise ValueError("Connection card is absent or ambiguous")
         return self.source._verified(ids[0])

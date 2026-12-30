@@ -166,9 +166,17 @@ def test_shared_voice_only_loads_personal_profile_for_matched_owner(wizard, monk
 
     match = {"status": "household_voice_candidate", "member_id": member, "client_id": "display_1"} if member else None
     monkeypatch.setattr(wizard, "_recent_live_speaker_match", lambda **_: match)
+    members = [
+        {"member_id": "owner-test", "role": "gezinshoofd", "status": "active"},
+        {"member_id": "child-test", "role": "gezin", "status": "active"},
+    ]
+    monkeypatch.setattr(wizard, "_read_household_view", lambda: {"members": members})
     monkeypatch.setattr(wizard, "_fast_realtime_stage_snapshot", lambda state: {"private": True})
     snap = voice_session_snapshot(wizard, wizard._load_state(), "display_1")
     assert bool(snap.get("private")) is private
     if private:
+        members[0]["status"] = "revoked"
+        assert not voice_session_snapshot(wizard, wizard._load_state(), "display_1").get("private")
+        members[0]["status"] = "active"
         wizard.set_guest_mode(enabled=True)
         assert not voice_session_snapshot(wizard, wizard._load_state(), "display_1").get("private")

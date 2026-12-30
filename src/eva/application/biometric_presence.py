@@ -15,16 +15,16 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from importlib import import_module
 import json
 import os
 from pathlib import Path
-import re
 import secrets
 import threading
 from typing import Any, Iterator
 
+from eva.application.task_runtime import engine
 from eva.data_paths import runtime_data_dir
 from eva.adapters.local_tokenizer import native_text
 from eva.application.household_head_settings import (
@@ -42,7 +42,6 @@ SHIELD_HOLD_SECONDS = 25.0
 MAX_PCM_BYTES = 320_000  # 10 seconds at 16 kHz mono s16le
 PCM_SAMPLE_RATE = 16_000
 ECAPA_VOICEPRINT_DIM = 192
-_SAFE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_.:-]{1,79}$")
 MIN_SPEECH_PCM_BYTES = 8_000  # 0.25s @ 16 kHz mono s16le of Silero-confirmed speech
 
 
@@ -59,13 +58,6 @@ def _utc_now(now: datetime | None = None) -> datetime:
     if current.tzinfo is None:
         current = current.replace(tzinfo=UTC)
     return current.astimezone(UTC)
-
-
-def _clean_source_id(value: str, fallback: str = "camera.stage") -> str:
-    cleaned = re.sub(r"[^a-zA-Z0-9_.:-]+", "_", (value or "").strip()).strip("_").lower()[:72]
-    if not cleaned or not _SAFE_ID_RE.match(cleaned):
-        return fallback
-    return cleaned
 
 
 def _atomic_write_json_0600(directory: Path, prefix: str, target: Path, payload: dict[str, Any]) -> None:
@@ -216,15 +208,7 @@ class LocalSpeakerBiometrics:
 
     @staticmethod
     def _active_members(st: dict[str, Any]) -> dict[str, dict[str, Any]]:
-        allowed: dict[str, dict[str, Any]] = {}
-        for m in st.get("members") or []:
-            if (
-                isinstance(m, dict)
-                and m.get("status") == "active"
-                and m.get("role") in ("gezinshoofd", "gezin")
-            ):
-                allowed[str(m["member_id"])] = m
-        return allowed
+        return engine().presence_members(st)
 
     def _snapshot_unlocked(self) -> bytes:
         if not self.state_file.is_file():
@@ -262,19 +246,10 @@ class LocalSpeakerBiometrics:
         if not pcm_bytes:
             raise ValueError("Onvoldoende spraak voor steminscriptie")
         vec, meta = extract_pcm16_voiceprint(pcm_bytes)
-        try:
-            from eva.operations.sherpa_speaker_bridge import extract_sherpa_speaker_embedding
-
-            sherpa_hit = extract_sherpa_speaker_embedding(pcm_bytes, biometric_dir=self.directory)
-        except Exception:
-            sherpa_hit = None
-        ecapa_vec = extract_ecapa192_onnx_if_available(pcm_bytes)
         updates = [("dsp64", vec, meta)]
-        if sherpa_hit is not None:
-            s_vec, s_space = sherpa_hit
-            updates.append((s_space, s_vec, {**meta, "source": s_space}))
-        if ecapa_vec is not None:
-            updates.append(("ecapa192", ecapa_vec, {**meta, "source": "ecapa192_onnx"}))
+        for vector, space in self._neural_features(pcm_bytes, None):
+            source = "ecapa192_onnx" if space == "ecapa192" else space
+            updates.append((space, vector, {**meta, "source": source}))
         return self._enroll(member_id, updates, ts, now, allowed[member_id])
 
     @contextmanager
@@ -300,10 +275,8 @@ class LocalSpeakerBiometrics:
             identity = ("principal_id", "principal_binding_id", "role", "display_name")
             expected = tuple(member.get(key) for key in identity)
             display = str(member["display_name"])
-            result = {}
-            for space, vector, meta in updates:
-                result = self._update_space(state, member_id=member_id, display_name=display,
-                                            space=space, vector=vector, meta=meta, now=timestamp)
+            result = engine().presence_enroll(
+                _biometrics(), state, member_id, display, updates, _iso(timestamp))
             with self._enrollment_members(now) as current:
                 final = current.get(member_id)
                 if final is None or tuple(final.get(key) for key in identity) != expected:
@@ -337,67 +310,6 @@ class LocalSpeakerBiometrics:
             raise PermissionError("Steminscriptie is uitsluitend toegestaan voor actieve gezinsleden")
         space, vec = _biometrics().speaker_embedding(embedding, enrolling=True)
         return self._enroll(member_id, [(space, vec, {"source": space})], ts, now, allowed[member_id])
-
-    @staticmethod
-    def _update_space(
-        state: dict[str, Any], *, member_id: str, display_name: str,
-        space: str, vector: tuple[float, ...], meta: dict[str, Any], now: datetime,
-    ) -> dict[str, Any]:
-        dim = len(vector)
-        if {"dsp64": 64, "ecapa192": 192, "sherpa192": 192, "sherpa256": 256, "sherpa512": 512}.get(space) != dim:
-            raise ValueError("Ongeldige dimensie van stemprofiel")
-        profiles = state["profiles"]
-        entry = dict(profiles.get(member_id) or {})
-        spaces = dict(entry.get("spaces") or {})
-        existing = spaces.get(space)
-        previous = None
-        count = 1
-        prev_exemplars: list[list[float]] = []
-        if existing is not None:
-            previous = existing["vector"]
-            if not isinstance(previous, list) or len(previous) != dim:
-                raise ValueError("Ongeldig bestaand stemprofiel")
-            old_count = existing.get("samples", 1)
-            if type(old_count) is not int or old_count < 1:
-                raise ValueError("Ongeldig aantal stemvoorbeelden")
-            count = min(32, old_count + 1)
-            for ex in existing.get("exemplars") or []:
-                if not isinstance(ex, list) or len(ex) != dim:
-                    raise ValueError("Ongeldig bestaand stemvoorbeeld")
-                prev_exemplars.append([round(float(x), 6) for x in ex])
-            if not prev_exemplars:
-                prev_exemplars.append([round(v, 6) for v in _normalize_vector(previous, dim)])
-
-        if (any(type(x) not in (int, float) for x in vector)
-                or previous is not None and any(type(x) not in (int, float) for x in previous)):
-            raise ValueError("Ongeldig stemprofiel")
-        new_vec, changed, slot = _biometrics().enroll_vectors(vector, previous, prev_exemplars, count)
-        rounded = [round(v, 6) for v in changed]
-        if slot < len(prev_exemplars):
-            prev_exemplars[slot] = rounded
-        else:
-            prev_exemplars.append(rounded)
-
-        def pitch(record: dict[str, Any]) -> float | None:
-            value = record.get("f0_median_hz")
-            return float(value) if isinstance(value, (int, float)) and 65.0 <= float(value) <= 380.0 else None
-
-        prior, current = pitch(existing or {}), pitch(meta)
-        estimate = 0.65 * prior + 0.35 * current if prior is not None and current is not None else current or prior
-        stamp = _iso(now)
-        space_doc: dict[str, Any] = {
-            "vector": [round(v, 6) for v in new_vec],
-            "exemplars": prev_exemplars[-10:],
-            "samples": count,
-            "updated_at": stamp,
-        }
-        if estimate is not None:
-            space_doc["f0_median_hz"] = entry["f0_median_hz"] = round(estimate, 1)
-        spaces[space] = space_doc
-        entry.update(member_id=member_id, display_name=display_name, spaces=spaces, updated_at=stamp)
-        profiles[member_id] = entry
-        return dict(member_id=member_id, display_name=display_name, space=space,
-                    samples=count, updated_at=stamp, meta=meta)
 
     def delete_voiceprint(self, member_id: str) -> bool:
         with self._locked():
@@ -462,8 +374,8 @@ class LocalSpeakerBiometrics:
             result["f0_median_hz"] = round(observed, 1)
         return result
 
-    def _neural_features(self, sample: bytes, spaces: set[str]) -> Iterator[tuple[tuple[float, ...], str]]:
-        if any(name.startswith("sherpa") for name in spaces):
+    def _neural_features(self, sample: bytes, spaces: set[str] | None) -> Iterator[tuple[tuple[float, ...], str]]:
+        if spaces is None or any(name.startswith("sherpa") for name in spaces):
             try:
                 from eva.operations.sherpa_speaker_bridge import extract_sherpa_speaker_embedding
 
@@ -472,7 +384,7 @@ class LocalSpeakerBiometrics:
                 hit = None
             if hit is not None:
                 yield hit
-        if "ecapa192" in spaces:
+        if spaces is None or "ecapa192" in spaces:
             vector = extract_ecapa192_onnx_if_available(sample)
             if vector is not None:
                 yield vector, "ecapa192"
@@ -530,13 +442,7 @@ class LocalSpeakerBiometrics:
             with self._locked():
                 snapshot = self._snapshot_unlocked()
         stats = _biometrics().speaker_profile_stats(snapshot, tuple(allowed)) if snapshot else {}
-        members = []
-        for mid, member in allowed.items():
-            spaces, count, stamp = stats.get(mid, ([], 0, None))
-            members.append(dict(member_id=mid, display_name=member["display_name"], role=member["role"],
-                                enrolled=bool(spaces), spaces=spaces, sample_count=count, updated_at=stamp))
-        return {"contract": "EvaSpeakerBiometricsSummary/v1", "evidence_kind": VOICE_EVIDENCE_KIND,
-                "cloud_storage": False, "members": members}
+        return engine().presence_summary(allowed, stats, VOICE_EVIDENCE_KIND)
 
 
 class BiometricPresenceFusion:
@@ -571,8 +477,6 @@ class BiometricPresenceFusion:
     ) -> dict[str, Any]:
         """Fuse multi-frame face detections, update quiet visitor ledger & trigger Bystander Privacy Shield."""
         ts = _utc_now(now)
-        clean_source = _clean_source_id(source_id)
-        clean_room = re.sub(r"[^a-z0-9_-]+", "_", (room_id or "algemeen").lower()).strip("_")[:40] or "algemeen"
         parsed_faces = [
             f if isinstance(f, BiometricFrameFaceInput) else BiometricFrameFaceInput.model_validate(f)
             for f in faces[:8]
@@ -582,17 +486,9 @@ class BiometricPresenceFusion:
         known = any(f.status == "known_candidate" and f.person_label for f in parsed_faces)
         status = self.household_settings.status(now=ts) if known else {}
         with self._mem_lock:
-            reason, candidate, gaze, visitor = self._tracklets.observe(
-                parsed_faces, clean_source, clean_room, ts.timestamp(), _iso(ts), status, FACE_EVIDENCE_KIND,
-            )
-            if gaze:
-                self._gaze_engaged_until = ts + timedelta(seconds=8)
-            if reason:
-                self._shield_until = ts + timedelta(seconds=SHIELD_HOLD_SECONDS)
-                self._shield_reason = reason
-            elif candidate is not None:
-                self._last_household_candidate = candidate
-                self._last_household_seen_at = ts
+            visitor = engine().presence_visual(
+                self, parsed_faces, source_id or "", room_id or "", ts, _iso(ts), status,
+                FACE_EVIDENCE_KIND, SHIELD_HOLD_SECONDS)
 
         if visitor is not None:
             with self._visitor_locked():
@@ -611,39 +507,13 @@ class BiometricPresenceFusion:
         """Apply one locally verified observation without re-running inference under the live lock."""
         ts = _utc_now(now)
         with self._mem_lock:
-            if match.get("status") in {"unverified", "unknown_voice"}:
-                self._last_household_candidate = None
-                self._last_household_seen_at = None
-            if match.get("status") == "unknown_voice":
-                voice_until = ts + timedelta(seconds=SHIELD_HOLD_SECONDS)
-                visual_active = (self._shield_until is not None and ts < self._shield_until
-                                 and self._shield_reason not in ("", "unknown_voice_present"))
-                self._shield_until = max(self._shield_until, voice_until) if self._shield_until is not None else voice_until
-                if not visual_active:
-                    self._shield_reason = "unknown_voice_present"
-            elif match.get("status") == "household_voice_candidate":
-                self._last_household_candidate = {
-                    "member_id": match["member_id"], "display_name": match["display_name"],
-                    "similarity_ppm": match["similarity_ppm"], "margin_ppm": match["margin_ppm"],
-                    "evidence_kind": VOICE_EVIDENCE_KIND,
-                }
-                self._last_household_seen_at = ts
-                # Clear an automatic voice-only false alarm once a household voice is verified;
-                # manual owner locks and visual bystander shields remain enforced.
-                if not self._manual_shield_lock and self._shield_reason == "unknown_voice_present":
-                    self._shield_until = None
-                    self._shield_reason = ""
+            engine().presence_voice(self, match, ts, VOICE_EVIDENCE_KIND, SHIELD_HOLD_SECONDS)
         return match
 
     def set_manual_privacy_shield(self, locked: bool, *, now: datetime | None = None) -> dict[str, Any]:
         ts = _utc_now(now)
         with self._mem_lock:
-            self._manual_shield_lock = bool(locked)
-            if not locked:
-                self._shield_until = None
-                self._shield_reason = ""
-            else:
-                self._shield_reason = "manual_owner_lock"
+            engine().presence_shield(self, ts, bool(locked))
         return self.snapshot(now=ts)
 
     def _read_visitors_unlocked(self) -> list[dict[str, Any]]:
@@ -673,22 +543,9 @@ class BiometricPresenceFusion:
         classification: VisitorClassification,
         note_nl: str = "",
     ) -> list[dict[str, Any]]:
-        clean_note = re.sub(r"\s+", " ", (note_nl or "")).strip()[:160]
         with self._visitor_locked():
-            rows = self._read_visitors_unlocked()
-            found = False
-            out: list[dict[str, Any]] = []
-            for row in rows:
-                if row.get("visitor_id") == visitor_id:
-                    found = True
-                    updated = dict(row)
-                    updated["classification"] = classification
-                    updated["note_nl"] = clean_note
-                    out.append(VisitorReviewEntry.model_validate(updated).model_dump(mode="json"))
-                else:
-                    out.append(row)
-            if not found:
-                raise ValueError("Bezoekerskaartje niet gevonden")
+            out = engine().presence_classify(
+                self._read_visitors_unlocked(), visitor_id, classification, note_nl or "", VisitorReviewEntry)
             self._write_visitors_unlocked(out)
             return out
 
@@ -701,40 +558,16 @@ class BiometricPresenceFusion:
     def is_privacy_shield_active(self, *, now: datetime | None = None) -> tuple[bool, str]:
         ts = _utc_now(now)
         with self._mem_lock:
-            if self._manual_shield_lock:
-                return True, "manual_owner_lock"
-            if self._shield_until is not None and ts < self._shield_until:
-                return True, self._shield_reason or "bystander_present"
-            return False, ""
+            return engine().presence_shield(self, ts, None)
 
     def snapshot(self, *, now: datetime | None = None) -> dict[str, Any]:
         ts = _utc_now(now)
-        shield_active, shield_reason = self.is_privacy_shield_active(now=ts)
+        # Disk access must not delay a newly arriving shield signal. Recheck
+        # privacy with the candidate and visitor list in one critical section.
+        visitors = [] if self.is_privacy_shield_active(now=ts)[0] else self.list_visitors()
+        summary = self.speaker.status_summary(now=ts)
         with self._mem_lock:
-            active_tracklets = self._tracklets.prune(ts.timestamp())
-            gaze_active = bool(self._gaze_engaged_until is not None and ts < self._gaze_engaged_until)
-            cand = None
-            if (
-                not shield_active
-                and self._last_household_candidate is not None
-                and self._last_household_seen_at is not None
-                and (ts - self._last_household_seen_at).total_seconds() <= 90.0
-            ):
-                cand = dict(self._last_household_candidate)
-
-        visitors = [] if shield_active else self.list_visitors()
-        return {
-            "contract": "EvaBiometricPresenceState/v1",
-            "observed_at": _iso(ts),
-            "privacy_shield_active": shield_active,
-            "privacy_shield_reason": shield_reason,
-            "gaze_to_talk_active": gaze_active and not shield_active,
-            "chat_interrupt_policy": "never_spam_unknown_visitors",
-            "active_tracklets": active_tracklets,
-            "household_candidate": cand,
-            "speaker_biometrics": self.speaker.status_summary(now=ts),
-            "visitors_review": visitors,
-        }
+            return engine().presence_snapshot(self, ts, _iso(ts), summary, visitors)
 
 
 __all__ = [

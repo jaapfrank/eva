@@ -1,14 +1,12 @@
 """Sealed selected-candidate transfer to independent assessment and managed application."""
 from __future__ import annotations
 import fcntl
-from decimal import Decimal
 import importlib.util
 import json
-import math
 import os
 from pathlib import Path
 import threading
-from eva.application.component_improvements import bind_selected_release
+from eva.application.task_runtime import engine
 from eva.operations.component_evaluation import (
     CandidateRequest, ComponentEvaluator, EvaluationConfig, validate_saved_artifact_target,
     validated_skill_package_context,
@@ -16,81 +14,14 @@ from eva.operations.component_evaluation import (
 from eva.operations.reviewed_component_application import _artifact, _identifier, _path, _save
 from eva.operations.component_release_import import canonical, digest, load_object
 
-_TERMINAL = {"rejected", "awaiting_independent_answer_assessment", "cancelled", "unconfirmed", "application_requested"}
-_METRICS = {"hard_failures", "included_references", "context_bytes", "input_tokens",
-            "output_tokens", "median_microseconds"}
-_COUNTERS = {"case_count", "static_failure_count", "relevance_regressions", "required_references",
-             "newly_answerable_questions", "answer_calls", "correctness_regressions",
-             "new_direct_answer_wins", "model_calls_performed_by_scorer"}
-_FLAGS = {"answer_stage_eligible", "answer_quality_observed", "latency_gate_passed",
-          "token_reduction_branch_passed"}
 
 def public_decision(result, package):
     """Only named numeric aggregates; arbitrary/nested scorer text stays private."""
-    decision = result["decision"]
-    value = {"contract": "EvaIndependentComponentFinalDecision/v1", "decision": decision,
-        "reason": {"accept": "independent_criteria_passed",
-                   "reject": "independent_criteria_not_met",
-                   "needs_independent_answer_assessment": "independent_answer_evidence_required"}[decision],
-        "candidate_sha256": package["candidate_sha256"],
-        "baseline_sha256": package["baseline_sha256"],
-        "semantic_improvement_verified": decision == "accept",
-        "answer_assessment_required": decision == "needs_independent_answer_assessment"}
-    # Tool receipts use canonical JSON: floats are forbidden. Keep time units
-    # explicit and leave original scorer/decision artifacts untouched.
-    for key in _METRICS:
-        if isinstance(result.get(key), dict):
-            value[key] = {leg: result[key][leg] for leg in ("baseline", "candidate")
-                          if type(result[key].get(leg)) is int}
-    seconds = result.get("median_seconds")
-    if isinstance(seconds, dict):
-        value["median_microseconds"] = {
-            leg: int((Decimal(str(seconds[leg])) * 1_000_000).to_integral_value())
-            for leg in ("baseline", "candidate")
-            if (type(seconds.get(leg)) is int or
-                (type(seconds.get(leg)) is float and math.isfinite(seconds[leg])))}
-    for key in _COUNTERS:
-        if type(result.get(key)) is int:
-            value[key] = result[key]
-    for key in _FLAGS:
-        if type(result.get(key)) is bool or result.get(key) is None:
-            value[key] = result.get(key)
-    binding = result.get("binding", {})
-    value["binding"] = {key: item for key, item in binding.items()
-        if key in {"registration_sha256", "criteria_sha256", "dataset_sha256", "runner_sha256",
-                   "scorer_sha256", "baseline_sha256", "candidate_sha256", "isolated_report_sha256"}
-        and isinstance(item, str) and len(item) == 64 and all(c in "0123456789abcdef" for c in item)}
-    return value
+    return engine().assessment_public(result, package)
 
 
 def validate_selected_package(package):
-    if (not isinstance(package, dict) or package.get("contract") != "EvaComponentReleaseCandidate/v1"
-            or package.get("state") != "awaiting_measured_gain_review" or package.get("installed") is not False
-            or package.get("candidate_package_sha256") != digest(canonical(
-                {k: v for k, v in package.items() if k != "candidate_package_sha256"}))
-            or not isinstance(package.get("candidate_content"), str)
-            or digest(package["candidate_content"].encode()) != package.get("candidate_sha256")
-            or digest(canonical(package.get("evaluation"))) != package.get("evaluation_sha256")):
-        raise ValueError("selected release package binding differs")
-    choice = package.get("development_selection", {})
-    base = {k: v for k, v in package.items() if k not in {
-        "development_selection", "development_selection_sha256", "candidate_package_sha256"}}
-    if (package.get("development_selection_sha256") != digest(canonical(choice))
-            or bind_selected_release(base, choice) != package):
-        raise ValueError("selected release differs from development choice")
-    CandidateRequest(package["path"], package["baseline_sha256"], package["candidate_content"],
-        **({"baseline_source": package.get("baseline_content"),
-            "source_target": package["source_target"]} if "source_target" in package else {}))
-    return package
-
-
-def _protocol_package(package, protocol):
-    validate_selected_package(package)
-    if not protocol or protocol.get("baseline_sha256") != package["baseline_sha256"]:
-        raise ValueError("no frozen final protocol for this baseline")
-    if protocol.get("source_target") != package.get("source_target"):
-        raise ValueError("selected source differs from frozen final target")
-    return package
+    return engine().assessment_selected(package)
 
 
 def _assessor_protocol(assessor, protocol):
@@ -183,35 +114,12 @@ class HostFinalAssessment:
             raise ValueError("selected source differs from fixed independent target")
         return request
 
-    def _report_target(self, package, report):
-        if report.get("source_target") != package.get("source_target"):
-            raise ValueError("independent report source target differs")
-        if package.get("source_target") is not None and (
-                report.get("relative_path") != package["path"]
-                or report.get("baseline_sha256") != package["baseline_sha256"]
-                or report.get("candidate_sha256") != package["candidate_sha256"]
-                or report.get("image_id") != self.evaluator.config.image
-                or report.get("command_sha256") != digest(json.dumps(
-                    self.evaluator.config.command, separators=(",", ":")).encode())):
-            raise ValueError("independent report saved source binding differs")
-
-    def _final_binding(self, report):
-        binding = {
-            "registration_sha256": self.config["registration"]["sha256"],
-            "scorer_sha256": self.config["scorer"]["sha256"],
-            "bindings": {k: v["sha256"] for k, v in self.config["bindings"].items()},
-            "image_id": report["image_id"], "command_sha256": report["command_sha256"]}
-        if self.config.get("source_target") is not None:
-            binding["source_target_sha256"] = digest(canonical(self.config["source_target"]))
-        return binding
-
     def __call__(self, package, output_root):
         self._validate()
         request = self._candidate(package)
         self.scorer.check_candidate(package["candidate_content"].encode(), package["candidate_sha256"])
         report = self.evaluator.evaluate(request)
-        self._report_target(package, report)
-        report["final_assessment_binding"] = self._final_binding(report)
+        engine().assessment_report(self, package, report, False)
         _save(output_root / "isolated-final.private.json", report, initial=True)
         return self._decide(package, report, output_root)
 
@@ -234,10 +142,7 @@ class HostFinalAssessment:
         self._validate()
         self._candidate(package)
         report = load_object(_path(str(output_root / "isolated-final.private.json")))
-        self._report_target(package, report)
-        if (package.get("source_target") is not None
-                and report.get("final_assessment_binding") != self._final_binding(report)):
-            raise ValueError("retained independent saved assessment binding changed")
+        engine().assessment_report(self, package, report, True)
         filename = self.config.get("answer_evidence_file")
         if not filename:
             raise ValueError("no separately admitted answer evidence")
@@ -250,23 +155,9 @@ class HostFinalAssessment:
     def _decide(self, package, report, output_root, *, answer_evidence=None):
         result = self.scorer.assess(report, candidate_source=package["candidate_content"].encode(),
                                    answer_evidence=answer_evidence)
-        binding = result.get("binding", {}) if isinstance(result, dict) else {}
-        if (not isinstance(result, dict) or result.get("decision") not in {
-                "accept", "reject", "needs_independent_answer_assessment"}
-                or binding.get("candidate_sha256") != package["candidate_sha256"]
-                or binding.get("baseline_sha256") != package["baseline_sha256"]
-                or binding.get("registration_sha256") != self.config["registration"]["sha256"]
-                or binding.get("isolated_report_sha256") != digest(canonical(report))
-                or (result["decision"] == "accept" and result.get("semantic_improvement_verified") is not True)):
-            raise ValueError("independent semantic decision binding differs")
+        public = engine().assessment_decision(self.config, package, report, result)
         suffix = "-answer" if answer_evidence is not None else ""
         _save(output_root / ("decision" + suffix + ".private.json"), result, initial=True)
-        public = public_decision(result, package)
-        # These attestations come from the fixed host assessor, not candidate
-        # prose or a configurable display name. Keep original scorer proof intact.
-        public["candidate_package_sha256"] = package["candidate_package_sha256"]
-        public["reviewer_identity"] = "host-final-assessment:" + self.config["registration"]["sha256"]
-        public["binding"]["scorer_sha256"] = self.config["scorer"]["sha256"]
         public_file = output_root / ("decision" + suffix + ".json")
         _save(public_file, public, initial=True)
         return {"decision": result["decision"], "public": public,
@@ -277,43 +168,10 @@ class FinalComponentAssessments:
     """One final candidate per registered experiment; no holdout feedback loop."""
     def __init__(self, config, *, assessors, publisher, applications, task_state,
                  retained_assessors=None, retained_publishers=None):
-        required = {"receipt_root", "scope_sha256", "protocols"}
-        if (not isinstance(config, dict) or not required <= set(config)
-                or set(config) - required - {"retained_rounds"}
-                or not config["protocols"] or set(config["protocols"]) != set(assessors)):
-            raise ValueError("invalid final assessment queue")
-        self.scope = _identifier(config["scope_sha256"])
-        self.protocols = json.loads(json.dumps(config["protocols"]))
-        for path, protocol in self.protocols.items():
-            CandidateRequest(path, protocol["baseline_sha256"], "pass")
-            _identifier(protocol["registration_sha256"])
-            if protocol.get("source_target") is not None:
-                validate_saved_artifact_target(protocol["source_target"], relative_path=path,
-                                               baseline_sha256=protocol["baseline_sha256"])
-            _assessor_protocol(assessors[path], protocol)
-        # Each receipt keeps its original independent assessor and release binding.
-        # Advancing the active target never resets a consumed registration.
-        self.retained_rounds = json.loads(json.dumps(config.get("retained_rounds", {})))
         self.retained_assessors = retained_assessors or {}
         self.retained_publishers = retained_publishers or {}
-        if (not isinstance(self.retained_rounds, dict)
-                or set(self.retained_rounds) != set(self.retained_assessors)
-                or set(self.retained_rounds) != set(self.retained_publishers)):
-            raise ValueError("retained final round bindings differ")
-        active_registrations = {p["registration_sha256"] for p in self.protocols.values()}
-        for registration, value in self.retained_rounds.items():
-            _identifier(registration)
-            if (not isinstance(value, dict) or set(value) != {"path", "protocol"}
-                    or not isinstance(value.get("protocol"), dict)
-                    or registration in active_registrations
-                    or value["protocol"].get("registration_sha256") != registration):
-                raise ValueError("retained final registration differs")
-            protocol = value["protocol"]
-            CandidateRequest(value["path"], protocol["baseline_sha256"], "pass")
-            if protocol.get("source_target") is not None:
-                validate_saved_artifact_target(protocol["source_target"], relative_path=value["path"],
-                                               baseline_sha256=protocol["baseline_sha256"])
-            _assessor_protocol(self.retained_assessors[registration], protocol)
+        self.scope, self.protocols, self.retained_rounds = engine().assessment_protocols(
+            config, assessors, self.retained_assessors, self.retained_publishers)
         self.root = _path(config["receipt_root"], exists=False)
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         info = self.root.stat()
@@ -330,16 +188,7 @@ class FinalComponentAssessments:
         try:
             for path in self.root.glob("*.json"):
                 job = load_object(_path(path))
-                if (job.get("contract") != "EvaSelectedComponentFinalAssessment/v1"
-                        or path.name != _identifier(job.get("review_id")) + ".json"
-                        or job.get("scope_sha256") != self.scope
-                        or job.get("state") not in _TERMINAL | {"queued", "waiting", "assessing", "publishing", "answer_assessing"}):
-                    raise ValueError("final receipt differs")
-                _identifier(job["request_id"])
-                self.applications._task(job["task_id"])
-                self._queued_package(job)
-                if job["state"] in {"assessing", "publishing", "answer_assessing"}:
-                    job.update(state="unconfirmed", reason="assessment_interrupted_after_dispatch")
+                if engine().assessment_receipt(self, job, path.name):
                     _save(path, job)
                 self.jobs[job["review_id"]] = job
         except Exception:
@@ -349,24 +198,7 @@ class FinalComponentAssessments:
         self.thread.start()
 
     def _result(self, job):
-        result = {k: job[k] for k in ("review_id", "request_id", "task_id", "state")}
-        result.update(installed=False, independent_final=True)
-        if "public" in job:
-            # Re-project retained legacy decisions as well as newly scored ones.
-            public = job["public"]
-            result["assessment"] = (
-                public_decision(public, public)
-                if {"decision", "candidate_sha256", "baseline_sha256"} <= public.keys()
-                else public)
-        if "reason" in job: result["reason"] = job["reason"]
-        # A crash after accepted application request must not hide its real receipt.
-        registered = job["review_id"] in getattr(self.applications, "releases", {})
-        if job["state"] == "application_requested" or (job["state"] == "unconfirmed" and registered):
-            result["application"] = self.applications.review_status(job["review_id"])
-            result["installed"] = result["application"]["installed"]
-            if job["state"] == "unconfirmed":
-                result["final_assessment_state"] = "unconfirmed"
-        return result
+        return engine().assessment_result(job, self.applications)
 
     def request(self, package, *, request_id, task_id, scope_sha256):
         validate_selected_package(package)
@@ -383,11 +215,7 @@ class FinalComponentAssessments:
                         or self._queued_package(existing) != package):
                     raise ValueError("final replay differs")
                 return self._result(existing)
-            protocol = self.protocols.get(package["path"])
-            _protocol_package(package, protocol)
-            _assessor_protocol(self.assessors[package["path"]], protocol)
-            if any(j["protocol_sha256"] == protocol["registration_sha256"] for j in self.jobs.values()):
-                raise ValueError("final experiment already consumed; no optimizer feedback")
+            protocol = engine().assessment_package(self, package, None)
             directory = self.root / review_id
             directory.mkdir(mode=0o700)
             _save(directory / "package.json", package, initial=True)
@@ -412,52 +240,21 @@ class FinalComponentAssessments:
         from eva.operations.component_work_execution import validate_final_work_binding
         binding = validate_final_work_binding(binding)
         with self.condition:
-            job = self.jobs.get(binding["review_id"])
-            if (self.closed or job is None or job["state"] != "answer_assessing"
-                    or job["task_id"] != binding["task_id"]
-                    or job["protocol_sha256"] != binding["registration_sha256"]):
-                raise ValueError("independent answer job is not dispatching")
-            self._queued_package(job)
-            assessor = self._round(job)[1]
+            assessor = engine().assessment_dispatch(self, binding)
         return assessor.authorize_answer_work(binding)
 
     def _queued_package(self, job):
         _, package = _artifact(job["package"])
-        protocol, assessor, _ = self._round(job)
-        if (job["protocol_sha256"] != protocol.get("registration_sha256")
-                or package["path"] != job["path"]
-                or package["candidate_package_sha256"] != job["review_id"]):
-            raise ValueError("queued independent protocol changed")
-        _protocol_package(package, protocol)
-        _assessor_protocol(assessor, protocol)
+        engine().assessment_package(self, package, job)
         return package
 
     def _round(self, job):
-        protocol = self.protocols.get(job["path"], {})
-        if protocol.get("registration_sha256") == job["protocol_sha256"]:
-            return protocol, self.assessors[job["path"]], self.publisher
-        retained = self.retained_rounds.get(job["protocol_sha256"])
-        if retained is None or retained["path"] != job["path"]:
-            raise ValueError("queued independent protocol changed")
-        return (retained["protocol"], self.retained_assessors[job["protocol_sha256"]],
-                self.retained_publishers[job["protocol_sha256"]])
+        return engine().assessment_round(self, job)
 
     def round_status(self, path, *, scope_sha256):
         """Public current-round metadata; no scorer, oracle or private file paths."""
         with self.condition:
-            protocol = self.protocols.get(path)
-            if scope_sha256 != self.scope or protocol is None:
-                raise ValueError("final round is unavailable")
-            consumed = any(j["protocol_sha256"] == protocol["registration_sha256"]
-                           for j in self.jobs.values())
-            target = protocol.get("source_target")
-            return {"contract": "EvaComponentImprovementRound/v1", "path": path,
-                    "scope_sha256": self.scope,
-                    "registration_sha256": protocol["registration_sha256"],
-                    "baseline_sha256": protocol["baseline_sha256"],
-                    "source_target_sha256": None if target is None else digest(canonical(target)),
-                    "state": "consumed" if consumed else "available",
-                    "independent_final": True, "installed": False}
+            return engine().assessment_status(self, path, scope_sha256)
 
     def _run(self):
         while True:
@@ -486,12 +283,7 @@ class FinalComponentAssessments:
                     with self.condition:
                         job.pop("readiness_unavailable", None)
                         if self.closed: return
-                        if ready == "cancelled": job.update(state="cancelled", reason="originating_task_stopped")
-                        elif ready != "ready":
-                            if job["state"] != "awaiting_independent_answer_assessment":
-                                job["state"] = "waiting"
-                        else:
-                            job["state"] = "answer_assessing" if job["state"] == "awaiting_independent_answer_assessment" else "assessing"
+                        engine().assessment_advance(job, ready, None)
                         _save(self.root / (job["review_id"] + ".json"), job)
                     if ready != "ready": continue
                     package = self._queued_package(job)
@@ -510,14 +302,7 @@ class FinalComponentAssessments:
                         result = assessor(package, directory)
                     after_assessment = self.task_state(job["task_id"])
                     with self.condition:
-                        job["public"] = result["public"]
-                        if after_assessment == "cancelled":
-                            job.update(state="cancelled", reason="originating_task_stopped")
-                        elif result["decision"] == "reject": job["state"] = "rejected"
-                        elif result["decision"] == "needs_independent_answer_assessment":
-                            job["state"] = "awaiting_independent_answer_assessment"
-                        else:
-                            job["state"] = "publishing"
+                        engine().assessment_advance(job, after_assessment, result)
                         _save(self.root / (job["review_id"] + ".json"), job)
                     if job["state"] == "publishing":
                         # Keep status/stop available while trusted image building runs.
@@ -553,46 +338,7 @@ def configured_review_authorities(config):
     This function consumes host configuration only. Review artifacts cannot
     nominate new authorities, paths, source targets or baseline revisions.
     """
-    if not isinstance(config, dict):
-        raise ValueError("final assessment authority configuration differs")
-    authorities = {}
-
-    def add(path, assessment, protocol):
-        if (not isinstance(path, str) or not path
-                or not isinstance(assessment, dict) or not isinstance(protocol, dict)):
-            raise ValueError("final assessment authority scope differs")
-        registration = assessment["registration"]
-        scorer = assessment["scorer"]
-        _artifact(registration)
-        if not isinstance(scorer, dict) or set(scorer) != {"path", "sha256"}:
-            raise ValueError("independent scorer authority binding differs")
-        _identifier(scorer["sha256"])
-        if digest(_path(scorer["path"]).read_bytes()) != scorer["sha256"]:
-            raise ValueError("independent scorer authority changed")
-        identity = _identifier(registration["sha256"])
-        if protocol.get("registration_sha256") != identity:
-            raise ValueError("final authority and protocol registration differ")
-        baseline = _identifier(protocol.get("baseline_sha256"))
-        target = assessment.get("source_target")
-        if target != protocol.get("source_target"):
-            raise ValueError("independent authority and protocol source target differ")
-        if target is not None:
-            target = validate_saved_artifact_target(target)
-        authority = {"registration": registration, "scorer": scorer, "path": path,
-                     "source_target": target,
-                     "baseline_sha256": baseline}
-        if identity in authorities and authorities[identity] != authority:
-            raise ValueError("independent authority has conflicting scopes")
-        authorities[identity] = json.loads(json.dumps(authority))
-
-    for path, assessment in config.get("assessments", {}).items():
-        add(path, assessment, config.get("protocols", {}).get(path))
-    for identity, value in config.get("retained_rounds", {}).items():
-        if (not isinstance(value, dict)
-                or value.get("protocol", {}).get("registration_sha256") != identity):
-            raise ValueError("retained final authority identity differs")
-        add(value["path"], value["assessment"], value["protocol"])
-    return authorities
+    return engine().assessment_authorities(config)
 
 
 def configured_final_assessments(config, *, applications, runtime_config):

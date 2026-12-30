@@ -2,12 +2,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
 from hashlib import sha256
 
 from sqlalchemy.exc import IntegrityError
 
-from eva.adapters.postgres.background_work_progress import _identity, _timeline
+from eva.adapters.postgres.background_work_progress import IndexedWorkAction, _identity, _timeline
+from eva.application.task_runtime import engine as _native
 from eva.adapters.postgres.initiative_execution import NativeInitiativeGuard
 from eva.adapters.postgres.operational_timeline import (
     CheckpointConflict, insert_initial_timeline_thread, transition_timeline_thread,
@@ -117,14 +117,8 @@ def _saved(spec, call, step):
             "output_sha256": sha256(text.encode()).hexdigest()}
 
 
-class PrivateWorkDraft:
+class PrivateWorkDraft(IndexedWorkAction):
     action_names = (NAME,)
-    supports_indexed_steps = True
-
-    def __init__(self, engine, spec, source, authorize, dispatch, clock=None):
-        self.engine, self.spec, self.source = engine, spec, source
-        self.authorize, self.dispatch = authorize, dispatch
-        self.clock = clock or (lambda: datetime.now(UTC).replace(microsecond=0))
 
     def available_for(self, turn):
         guard = current_initiative()
@@ -149,57 +143,30 @@ class PrivateWorkDraft:
         self._guard(turn)
         return ()
 
-    def _history(self, guard, step_index):
+    def _history(self, guard, step_index, *, latest=False, call_id=None):
         spec = self.spec
         if (type(step_index) is not int
                 or not 0 <= step_index < (spec.generation + 1) * spec.grant.maximum_tool_calls):
             raise ConversationConflict("private draft step differs")
-        events = _timeline(self.engine, spec).events(_thread(spec))
-        receipts = {}
-        generations = _generations(guard, spec) if events else {}
-        call_ids = set()
-        previous, generation = -1, 1
-        for revision, event in enumerate(events, 1):
-            data = event.payload.get("data")
-            if (event.event_type != _EVENT or event.sequence != revision
-                    or event.thread_id != _thread(spec) or not isinstance(data, dict)
-                    or event.payload_sha256 != canonical_sha256(event.payload)):
-                raise ConversationConflict("private draft event differs")
-            step, work_id = data.get("step_index"), data.get("work_id")
-            call_id, arguments = data.get("call_id"), data.get("arguments")
-            if (type(step) is not int or not isinstance(work_id, str)
-                    or generations.get(work_id, 0) < generation
-                    or not previous < step < (generations[work_id] + 1) * spec.grant.maximum_tool_calls
-                    or event.checkpoint_id != _thread(spec) + ":" + str(step)
-                    or not isinstance(call_id, str) or call_id in call_ids
-                    or not isinstance(arguments, dict)):
-                raise ConversationConflict("private draft step binding differs")
-            call = ConversationActionCall(call_id, NAME, arguments)
-            expected = {**_saved(spec, call, step), "work_id": work_id}
-            if data != expected:
-                raise ConversationConflict("private draft persisted content differs")
-            previous, generation = step, generations[work_id]
-            call_ids.add(call.call_id)
-            output = {"status": "verified", "contract": "EvaPrivateDraftSaved/v1",
-                      "revision": revision, "step_index": step, "work_id": work_id,
-                      "output_sha256": expected["output_sha256"], "external_state_verified": False}
-            receipts[step] = _Readback(call, output, binding=_binding(call, output))
-        return receipts
+        thread = _thread(spec)
+        events = _timeline(self.engine, spec).events(thread)
+        return _native().storage_draft_history(
+            events, thread, spec, _generations(guard, spec) if events else {},
+            step_index, latest, call_id,
+        )
 
     def pending(self, turn, *, step_index=0):
-        return self._history(self._guard(turn), step_index).get(step_index)
+        return self._history(self._guard(turn), step_index)[0]
 
     def execute(self, turn, call, *, step_index=0):
         guard = self._guard(turn)
         data = _saved(self.spec, call, step_index)
-        history = self._history(guard, step_index)
-        if step_index in history:
-            replay = history[step_index]
+        replay, revision, previous, duplicate = self._history(guard, step_index, call_id=call.call_id)
+        if replay is not None:
             if replay.call != call:
                 raise ConversationConflict("private draft replay differs")
             return replay
-        if (step_index <= max(history, default=-1)
-                or any(row.call.call_id == call.call_id for row in history.values())):
+        if step_index <= previous or duplicate:
             raise ConversationConflict("private draft cannot overwrite an existing call")
         timeline, thread = _timeline(self.engine, self.spec), _thread(self.spec)
         self.dispatch(turn)
@@ -211,9 +178,9 @@ class PrivateWorkDraft:
                 # The same owner/initiative rows serialize stop and this append.
                 guard.check_locked(conn)
                 timeline._scope(conn)
-                if history:
+                if revision:
                     transition_timeline_thread(conn, timeline._scope_value,
-                                               expected_revision=len(history), **values)
+                                               expected_revision=revision, **values)
                 else:
                     insert_initial_timeline_thread(conn, timeline._scope_value, **values)
         except (CheckpointConflict, IntegrityError):
@@ -230,5 +197,5 @@ def matches_saved_draft(guard, spec, output):
     if type(guard) is not NativeInitiativeGuard or guard.work_spec != spec:
         return False
     draft = PrivateWorkDraft(guard.authority.owner._engine, spec, guard.turn, guard.check, None)
-    history = draft._history(guard, 0)
-    return bool(history) and draft_output(history[max(history)]) == output
+    latest = draft._history(guard, 0, latest=True)[0]
+    return latest is not None and draft_output(latest) == output

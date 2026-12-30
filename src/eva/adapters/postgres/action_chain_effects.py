@@ -19,22 +19,18 @@ from eva.adapters.postgres.action_chain_leases import (
 from eva.adapters.postgres.action_chain_ledger import (
     PostgresActionChainStore,
     StoredActionChain,
-    capability_activations,
-    capability_manifests,
-    connector_bindings,
     plan_steps,
-    policy_pack_versions,
 )
 from eva.adapters.postgres.catalog import metadata
 from eva.adapters.postgres.operational_timeline import (
-    operational_checkpoints,
     transition_timeline_thread,
 )
 from eva.adapters.postgres.action_chain_validation_common import (
-    binding_differs,
+    authority_rows, capability_models, chain_checkpoint,
     select_scoped,
     latest_prepared_child_data,
 )
+from eva.application.task_runtime import engine
 from eva.application.action_chain import (
     ActionChainValidationError,
     ActionToolCatalog,
@@ -44,7 +40,6 @@ from eva.application.action_chain import (
 from eva.contracts.canonical_json import canonical_sha256
 from eva.contracts.execution import (
     CapabilityManifest,
-    ConnectorBinding,
     EffectIntent,
     ResourceScope,
 )
@@ -105,15 +100,8 @@ class PostgresActionChainEffectPreparer(PostgresActionChainStore):
                 raise ActionChainEffectConflict("claimed effect is absent in scope")
 
             chain = self._ledger.load_in_transaction(connection, claim.plan_id)
-            stored_step = next(
-                (
-                    item
-                    for item in chain.steps
-                    if item.plan_step_id == claim.plan_step_id
-                    and item.logical_step_key == claim.logical_step_key
-                ),
-                None,
-            )
+            runtime = engine()
+            stored_step = runtime.storage_step(chain, claim, False)
             if stored_step is None:
                 raise ActionChainEffectConflict("claimed effect step differs")
             try:
@@ -187,19 +175,9 @@ class PostgresActionChainEffectPreparer(PostgresActionChainStore):
                     ) from error
                 return PreparedActionChainEffect("already_prepared", intent)
 
-            states = {item.plan_step_id: item.state for item in chain.steps}
-            if stored_step.state != "ready" or any(
-                states.get(dependency) != "succeeded"
-                for dependency in stored_step.dependency_step_ids
-            ):
+            if runtime.storage_step(chain, claim, True) is None:
                 raise ActionChainEffectConflict("claimed effect is no longer runnable")
-            if (
-                attention_row.state != "claimed"
-                or attention_row.lease_owner != claim.worker_id
-                or int(attention_row.revision) != claim.attention_revision
-                or attention_row.lease_expires_at != claim.lease_expires_at
-                or claim.lease_expires_at <= now
-            ):
+            if not runtime.storage_claim_current(attention_row, claim, now):
                 raise ActionChainEffectConflict("effect lease is stale or expired")
 
             ready_revision = 1 if not stored_step.dependency_step_ids else 2
@@ -301,12 +279,7 @@ class PostgresActionChainEffectPreparer(PostgresActionChainStore):
             child_operation_id = action_chain_step_operation_id(
                 chain.plan, claim.logical_step_key
             )
-            child_checkpoint = connection.execute(
-                select_scoped(operational_checkpoints, self._scope_value).where(
-                    operational_checkpoints.c.thread_id == child_operation_id,
-                )
-                .with_for_update()
-            ).one()
+            child_checkpoint = chain_checkpoint(connection, self._scope_value, child_operation_id, lock=True)
             transition_timeline_thread(
                 connection,
                 self._scope_value,
@@ -333,9 +306,6 @@ class PostgresActionChainEffectPreparer(PostgresActionChainStore):
                 chain,
                 attention_row,
                 state="waiting",
-                worker_id=None,
-                lease_expires_at=None,
-                not_before=now,
                 now=now,
                 root_event_type="ACTION_CHAIN_EFFECT_INTENT_PREPARED",
                 root_status="active",
@@ -353,7 +323,6 @@ class PostgresActionChainEffectPreparer(PostgresActionChainStore):
         descriptor: object,
         authority: EffectStepAuthority,
     ) -> tuple[sa.Row, CapabilityManifest]:
-        scope_payload = authority.resource_scope.model_dump(mode="json")
         scope_base = {
             "resource_type": authority.resource_scope.resource_type,
             "resource_id": authority.resource_scope.resource_id,
@@ -363,99 +332,18 @@ class PostgresActionChainEffectPreparer(PostgresActionChainStore):
             or authority.resource_scope.resource_id != action.resource
         ):
             raise ActionChainEffectConflict("host resource scope differs from the plan")
-        activation = connection.execute(
-            select_scoped(capability_activations, self._scope_value).where(
-                capability_activations.c.activation_id
-                == authority.capability_activation_id,
-            )
-            .with_for_update(read=True)
-        ).one_or_none()
+        activation, manifest_row, binding_row, policy = authority_rows(
+            connection, self._scope_value, authority.capability_activation_id,
+            binding_id=authority.connector_binding_id, lock=True,
+        )
         if activation is None:
             raise ActionChainEffectConflict("effect capability activation is absent")
-        manifest_row = connection.execute(
-            select_scoped(capability_manifests, self._scope_value).where(
-                capability_manifests.c.capability_manifest_id
-                == activation.capability_manifest_id,
-            )
-        ).one_or_none()
-        binding_row = connection.execute(
-            select_scoped(connector_bindings, self._scope_value).where(
-                connector_bindings.c.binding_id == authority.connector_binding_id,
-            )
-            .with_for_update(read=True)
-        ).one_or_none()
-        policy_row = connection.execute(
-            select_scoped(policy_pack_versions, self._scope_value).where(
-                policy_pack_versions.c.policy_id == activation.policy_id,
-                policy_pack_versions.c.policy_version == activation.policy_pack_version,
-            )
-            .with_for_update(read=True)
-        ).one_or_none()
-        try:
-            manifest = CapabilityManifest.model_validate(
-                None if manifest_row is None else manifest_row.payload
-            )
-            binding = ConnectorBinding.model_validate(
-                None if binding_row is None else binding_row.payload
-            )
-        except ValueError as error:
-            raise ActionChainEffectConflict(
-                "effect capability payload is invalid"
-            ) from error
-        if (
-            manifest_row is None
-            or binding_row is None
-            or policy_row is None
-            or activation.state != "active"
-            or manifest_row.state != "active"
-            or binding_row.status != "verified"
-            or policy_row.state != "current"
-            or activation.connector_binding_id != authority.connector_binding_id
-            or activation.scope != scope_payload
-            or bytes(activation.scope_sha256).hex()
-            != authority.resource_scope.scope_sha256
-            or activation.capability_id != manifest.capability_id
-            or activation.operation != manifest.operation
-            or activation.operation != action.operation
-            or manifest_row.capability_id != manifest.capability_id
-            or manifest_row.connector_id != manifest.connector_id
-            or manifest_row.operation != manifest.operation
-            or bytes(manifest_row.input_schema_sha256).hex()
-            != manifest.input_schema_sha256
-            or bytes(manifest_row.output_schema_sha256).hex()
-            != manifest.output_schema_sha256
-            or manifest_row.effect_class != manifest.effect_class
-            or list(manifest_row.required_provider_scopes)
-            != manifest.required_provider_scopes
-            or manifest_row.proof_floor != manifest.proof_floor
-            or manifest_row.maximum_freshness_ms != manifest.maximum_freshness_ms
-            or manifest.connector_id != binding.provider_id
-            or manifest.effect_class != "effect"
-            or manifest.maximum_freshness_ms is not None
-            or manifest.input_schema_sha256 != plan_step.input_schema_sha256
-            or manifest.output_schema_sha256 != plan_step.output_schema_sha256
-            or manifest.proof_floor != plan_step.proof_floor
-            or manifest.input_schema_sha256 != descriptor.input_schema_sha256
-            or manifest.output_schema_sha256 != descriptor.output_schema_sha256
-            or manifest.proof_floor != descriptor.proof_floor
-            or action.operation not in binding.confirmed_operations
-            or authority.resource_scope.resource_type not in binding.confirmed_scopes
-            or not set(manifest.required_provider_scopes).issubset(
-                binding.confirmed_scopes
-            )
-            or bytes(activation.policy_pack_sha256).hex() != chain.plan.policy_sha256
-            or bytes(policy_row.canonical_sha256).hex() != chain.plan.policy_sha256
-            or bytes(activation.executable_sha256)
-            != bytes(manifest_row.executable_sha256)
-            or bytes(activation.sandbox_profile_sha256)
-            != bytes(manifest_row.sandbox_profile_sha256)
-            or canonical_sha256(manifest) != bytes(manifest_row.payload_sha256).hex()
-            or canonical_sha256(binding) != bytes(binding_row.payload_sha256).hex()
-            or binding.status != "verified"
-            or binding_differs(binding, binding_row)
-            or canonical_sha256(policy_row.payload)
-            != bytes(policy_row.payload_sha256).hex()
-            or bytes(policy_row.canonical_sha256) != bytes(policy_row.payload_sha256)
+        manifest, binding = capability_models(
+            manifest_row, binding_row, ActionChainEffectConflict, "effect capability payload is invalid",
+        )
+        if not engine().storage_effect_authority(
+            chain.plan, plan_step, action, authority, descriptor, activation,
+            manifest, manifest_row, binding, binding_row, policy,
         ):
             raise ActionChainEffectConflict("concrete effect authority differs")
         return activation, manifest

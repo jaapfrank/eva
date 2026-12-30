@@ -20,6 +20,7 @@ from eva.adapters.connectors.camera_snapshot_buffer import (
 from eva.adapters.model.holostage_vision import HoloStageVisionBridge
 from eva.application.biometric_presence import BiometricPresenceFusion
 from eva.application.household_head_settings import HouseholdHeadSettings
+from eva.application.task_runtime import engine
 from eva.data_paths import model_provider_dir
 from eva.operations.appliance_fastpath import ha_invoke_service, ha_list_all_states
 from eva.operations.appliance_realtime_voice import synthesize_neural_dutch_mp3
@@ -42,12 +43,6 @@ from eva.operations.unknown_face_ledger import (
     unknown_scene_marker,
     who_is_this_text,
 )
-
-_DOORBELL_RING_COOLDOWN_S = 12.0
-_PACKAGE_DETECT_COOLDOWN_S = 15.0
-_PERSON_DETECT_COOLDOWN_S = 90.0
-_CAMERA_PERSON_COOLDOWN_S = 60.0
-_RESIDENT_WELCOME_COOLDOWN_S = 900.0
 
 
 class DoorbellReflexController:
@@ -101,45 +96,11 @@ class DoorbellReflexController:
     def classify_trigger_entity(cls, entity_id: str) -> str | None:
         """Classify both doorbell triggers and general camera person-detection sensors."""
         doorbell_kind = cls.is_doorbell_trigger_entity(entity_id)
-        if doorbell_kind is not None:
-            return doorbell_kind
-        eid = (entity_id or "").strip().lower()
-        if not eid.startswith("binary_sensor."):
-            return None
-        obj = eid.split(".", 1)[1]
-        if any(skip in obj for skip in ("occupancy", "count", "home", "zone", "away")):
-            return None
-        if re.search(r"(?:^|_)(?:person_detected|persoon_gedetecteerd|person|persoon)(?:_\d+)?$", obj):
-            return "camera_person"
-        return None
+        return doorbell_kind if doorbell_kind is not None else engine().presence_trigger(entity_id or "")
 
     def discover_doorbell_topology(self, states: list[dict[str, Any]] | None = None) -> dict[str, Any]:
         rows = states if states is not None else ha_list_all_states(self.ha_url, self.ha_token)
-        speaker_id = lcd_text_id = main_cam_id = pkg_cam_id = tts_engine = ""
-        persons: list[dict[str, Any]] = []
-        for r in rows:
-            eid, st_val = str(r.get("entity_id") or ""), str(r.get("state") or "")
-            low = eid.lower()
-            if low.startswith("person."):
-                persons.append(r)
-            elif low.startswith("media_player.") and any(k in low for k in ("doorbell", "deurbel", "voordeur")) and "speaker" in low:
-                if st_val != "unavailable" or not speaker_id:
-                    speaker_id = eid
-            elif low.startswith("text.") and any(k in low for k in ("doorbell", "deurbel")):
-                lcd_text_id = eid
-            elif low.startswith("camera.") and any(k in low for k in ("doorbell", "deurbel", "voordeur")):
-                if "package" in low or "pakket" in low:
-                    pkg_cam_id = eid
-                elif "high" in low or not main_cam_id:
-                    main_cam_id = eid
-            elif low.startswith("tts.") and ("piper" in low or not tts_engine):
-                tts_engine = eid
-        # A tracker that is missing or starting up cannot establish that the house is empty.
-        presence = {str(p.get("state") or "").lower() for p in persons}
-        someone_home = "home" in presence if presence else True
-        return {"speaker_entity_id": speaker_id, "lcd_text_entity_id": lcd_text_id, "main_camera_id": main_cam_id,
-                "package_camera_id": pkg_cam_id, "tts_engine_id": tts_engine or "tts.piper",
-                "someone_home": someone_home, "confirmed_away": presence == {"not_home"}}
+        return engine().presence_topology(rows)
 
     def speak_on_doorbell(self, speaker_entity_id: str, text: str, *, tts_engine_id: str = "tts.piper") -> bool:
         clean = (text or "").strip()
@@ -269,6 +230,50 @@ class DoorbellReflexController:
             f_tg = pool.submit(self._notify_household_telegram, tg_text, image_bytes=snap_bytes)
             return int(f_tg.result()), spoken if f_spk.result() else ""
 
+    def _grab_frame(self, entity: str, label: str, *, door: bool) -> tuple[bytes, Any, str]:
+        """A doorbell requires a live HA frame before an upgrade. Other cameras prefer Protect."""
+        from eva.adapters.connectors.home_assistant_camera import CameraSnapshot
+        from eva.operations.protect_highres_capture import capture_protect_highres_frame, image_dimensions
+
+        def ha_frame():
+            try:
+                if door:
+                    snap, name = self._capture_snapshot(camera_entity_id=entity or None, area_or_hint=None if entity else "voordeur")
+                else:
+                    snap, name = self._capture_snapshot(camera_entity_id=entity or None)
+                return bytes(getattr(snap, "data", b"") or b""), snap, name or label
+            except Exception:
+                return b"", None, label
+
+        fallback = (b"", None, label)
+        try:
+            if door:
+                fallback = ha_frame()
+                raw, _, label = fallback
+                if not raw:
+                    return fallback
+                width, height = image_dimensions(raw)
+                if width >= 1280 and height >= 720:
+                    return fallback
+
+            capture = self._capture_highres or capture_protect_highres_frame
+            frame = capture(camera_hint=label, camera_entity_id=entity, runtime_root=self.runtime_root)
+            if frame:
+                raw, mime, name = frame
+                if door:
+                    w, h = image_dimensions(raw)
+                    if w <= width and h <= height:
+                        return fallback
+                    mime = mime or "image/jpeg"
+                label = name or label
+                if raw:
+                    slug = "voordeur" if door else re.sub(r"[^a-z0-9_]+", "_", label.lower()).strip("_") or "protect"
+                    mime = "image/jpeg" if raw.startswith(b"\xff\xd8\xff") else mime
+                    return raw, CameraSnapshot(entity or f"camera.{slug}", mime, raw, datetime.now(UTC)), label
+        except Exception:
+            pass
+        return ha_frame() if not door and entity else fallback
+
     def handle_trigger(
         self,
         trigger_kind: str,
@@ -279,72 +284,18 @@ class DoorbellReflexController:
         followup_poll_s: float = 4.0,
         followup_max_wait_s: float = 44.0,
     ) -> dict[str, Any]:
-        if entity_id and door_trigger(entity_id) != trigger_kind:
+        if (trigger_kind not in {"ring", "package", "person"}
+                or (entity_id and door_trigger(entity_id) != trigger_kind)):
             return {"status": "ignored", "trigger": trigger_kind}
         now_m = time.monotonic()
         with self._lock:
-            if trigger_kind == "ring":
-                if self._last_ring_mono > 0.0 and (now_m - self._last_ring_mono) < _DOORBELL_RING_COOLDOWN_S:
-                    return {"status": "debounced", "trigger": trigger_kind}
-                self._last_ring_mono = now_m
-            elif trigger_kind == "package":
-                if self._last_package_mono > 0.0 and (now_m - self._last_package_mono) < _PACKAGE_DETECT_COOLDOWN_S:
-                    return {"status": "debounced", "trigger": trigger_kind}
-                self._last_package_mono = now_m
-            else:
-                if ((self._last_ring_mono and now_m - self._last_ring_mono < _DOORBELL_RING_COOLDOWN_S)
-                        or (self._last_package_mono and now_m - self._last_package_mono < _PACKAGE_DETECT_COOLDOWN_S)):
-                    return {"status": "superseded", "trigger": trigger_kind}
-                if self._last_person_mono > 0.0 and (now_m - self._last_person_mono) < _PERSON_DETECT_COOLDOWN_S:
-                    return {"status": "debounced", "trigger": trigger_kind}
-                self._last_person_mono = now_m
-
+            blocked = engine().presence_reserve(self, trigger_kind, entity_id, now_m)
+        if blocked:
+            return blocked
         topo = self.discover_doorbell_topology()
-        speaker_id, lcd_id, tts_id = topo["speaker_entity_id"], topo["lcd_text_entity_id"], topo["tts_engine_id"]
-        someone_home = bool(topo["someone_home"])
 
         def door_frame():
-            snap_bytes = b""
-            snap_obj: Any = None
-            cam_label = "Voordeur"
-            try:
-                cam_target = topo["main_camera_id"] or None
-                snap_obj, cam_label = self._capture_snapshot(camera_entity_id=cam_target, area_or_hint="voordeur" if not cam_target else None)
-                snap_bytes = bytes(getattr(snap_obj, "data", b"") or b"")
-            except Exception:
-                snap_bytes = b""
-
-            if snap_bytes:
-                try:
-                    from eva.adapters.connectors.home_assistant_camera import CameraSnapshot
-                    from eva.operations.protect_highres_capture import capture_protect_highres_frame, image_dimensions
-
-                    w_px, h_px = image_dimensions(snap_bytes)
-                    if w_px < 1280 or h_px < 720:
-                        hr_fn = self._capture_highres or capture_protect_highres_frame
-                        hr = hr_fn(
-                            camera_hint=cam_label,
-                            camera_entity_id=topo["main_camera_id"] or "",
-                            runtime_root=self.runtime_root,
-                        )
-                        if hr is not None:
-                            hr_bytes, hr_ct, hr_name = hr
-                            hr_w, hr_h = image_dimensions(hr_bytes)
-                            if hr_w > w_px or hr_h > h_px:
-                                norm_ct = "image/jpeg" if hr_bytes.startswith(b"\xff\xd8\xff") else (hr_ct or "image/jpeg")
-                                upgraded_obj = CameraSnapshot(
-                                    topo["main_camera_id"] or "camera.voordeur",
-                                    norm_ct,
-                                    hr_bytes,
-                                    datetime.now(UTC),
-                                )
-                                snap_obj = upgraded_obj
-                                snap_bytes = hr_bytes
-                                cam_label = hr_name or cam_label
-                except Exception:
-                    pass
-
-            return snap_bytes, snap_obj, cam_label
+            return self._grab_frame(topo["main_camera_id"], "Voordeur", door=True)
 
         frame, recognized_face = select_person(self, door_frame, burst_offsets if trigger_kind == "person" else (),
                                                 stop_event, topo["main_camera_id"], "Voordeur")
@@ -358,61 +309,20 @@ class DoorbellReflexController:
         faces, unknown_cands = (frame.faces, frame.unknown) if frame else ([], [])
         usable = bool(frame and frame.quality())
         if snap_bytes:
-            try:
-                # Outdoor doorbell camera sightings must NOT activate the indoor bystander privacy shield
-                # for couriers, passersby, or visitors; only forward verified active household members.
-                hh_faces: list[Any] = [
-                    {str(k): v for k, v in f.items() if k not in {"role", "member_id"}}
-                    for f in faces
-                    if isinstance(f, dict)
-                    and f is recognized_face
-                    and f.get("role") in {"gezinshoofd", "gezin"}
-                ]
-                if hh_faces:
-                    self.biometrics.observe_camera_frame(source_id=topo["main_camera_id"] or "camera.voordeur", room_id="gang", faces=hh_faces)
-            except Exception:
-                pass
+            self._observe_resident(faces, recognized_face, topo["main_camera_id"] or "camera.voordeur", "gang")
         if snap_bytes and snap_obj is not None and (trigger_kind != "person" or usable):
             self._record_snapshot_and_ask(
                 snap_obj, snap_bytes, area_id="voordeur", cam_label=cam_label, recognized_face=recognized_face,
                 unknown_cands=unknown_cands, source_kind="doorbell_reflex",
-                ask=trigger_kind == "person" and someone_home and usable,
+                ask=trigger_kind == "person" and topo["someone_home"] and usable,
             )
 
-        if recognized_face is not None and recognized_face.get("role") in {"gezinshoofd", "gezin"}:
-            name = str(recognized_face.get("person_label") or "thuis")
-            mid = str(recognized_face.get("member_id") or name.lower())
-            with self._lock:
-                last_w = self._last_welcome_by_member.get(mid, 0.0)
-                if trigger_kind != "ring" and last_w > 0.0 and (now_m - last_w) < _RESIDENT_WELCOME_COOLDOWN_S:
-                    return {"status": "resident_cooldown", "person": name}
-                self._last_welcome_by_member[mid] = now_m
-            spoken = f"Welkom thuis, {name}!"
-            _, spoken = self._dispatch_parallel(
-                speaker_id=speaker_id, spoken=spoken, tts_id=tts_id,
-                wall_title="Welkom thuis", wall_text=spoken, wall_kind="resident_arrival",
-            )
-            return {"status": "resident_welcomed", "person": name, "spoken": spoken}
-
-        if recognized_face is not None:
-            name = str(recognized_face.get("person_label") or "Bekende")
-            spoken = "Hoi! Ik geef even door dat er iemand voor de deur staat."
-            alert = f"Volgens mij staat {name} voor de deur."
-            tg_sent, spoken = self._dispatch_parallel(
-                speaker_id=speaker_id, spoken=spoken, tts_id=tts_id,
-                wall_title="Bekende aan de deur", wall_text=alert, tg_text=alert, snap_bytes=snap_bytes,
-            )
-            return {"status": "known_visitor_handled", "person": name, "someone_home": someone_home, "spoken": spoken, "telegram_sent": tg_sent}
-
-        # Presence trackers can lag a resident's arrival. Motion alone is never a delivery.
-        if trigger_kind not in {"ring", "package"}:
-            return {"status": "quiet_person_observed" if someone_home else "away_person_observed",
-                    "someone_home": someone_home, "is_courier": False}
-
-        # A detector can wake the camera. It cannot identify a courier, even if it is still on.
-        scene = (self._ring_observation.check(lambda: self._door_scene(snap_obj))
-                 if trigger_kind == "ring" else self._door_scene(snap_obj))
-        if trigger_kind == "package" and scene == "unconfirmed" and topo.get("package_camera_id"):
+        # Image evidence is only needed for a ring or package without a recognized person.
+        scene = "unconfirmed"
+        if recognized_face is None and trigger_kind in {"ring", "package"}:
+            scene = (self._ring_observation.check(lambda: self._door_scene(snap_obj))
+                     if trigger_kind == "ring" else self._door_scene(snap_obj))
+        if recognized_face is None and trigger_kind == "package" and scene == "unconfirmed" and topo.get("package_camera_id"):
             try:
                 package_view, _ = self._capture_snapshot(camera_entity_id=topo["package_camera_id"])
                 if self._door_scene(package_view) in {"courier", "parcel"}:
@@ -420,46 +330,54 @@ class DoorbellReflexController:
                     snap_bytes = package_view.data
             except Exception:
                 pass
-        is_courier = scene == "courier"
-        if trigger_kind == "package" and not is_courier:
-            if scene != "parcel":
-                return {"status": "unconfirmed_package", "is_courier": False}
-            alert = "📦 Ik zie een pakket bij de voordeur."
-            _append_wall_proactive_alert(self.mp_dir, title="Voordeur", text=alert, kind="doorbell_alert")
-            tg_sent = self._notify_household_telegram(alert, image_bytes=snap_bytes)
-            return {"status": "parcel_seen", "is_courier": False, "telegram_sent": tg_sent}
-
-        if not topo.get("confirmed_away") or not is_courier:
-            spoken = "Hoi! Ik geef even door dat er iemand voor de deur staat."
-            alert = "Er staat een bezorger voor de deur." if is_courier else "Er is net aangebeld."
-            tg_sent, spoken = self._dispatch_parallel(
-                speaker_id=speaker_id, spoken=spoken, tts_id=tts_id,
-                wall_title="Voordeur", wall_text=alert, tg_text=alert, snap_bytes=snap_bytes,
-            )
-            return {"status": "someone_home_notified" if someone_home else "visitor_notified",
-                    "is_courier": is_courier, "spoken": spoken, "telegram_sent": tg_sent}
-
-        spoken = "Hoi! Wil je het pakketje achter in de schuur leggen?"
-        alert = "📦 Er staat een bezorger met een pakket bij de voordeur."
-        if lcd_id:
-            ha_invoke_service(self.ha_url, self.ha_token, "text", "set_value", {"entity_id": lcd_id, "value": "PAKKET -> SCHUUR"})
-        tg_sent, spoken = self._dispatch_parallel(
-            speaker_id=speaker_id, spoken=spoken, tts_id=tts_id,
-            wall_title="Voordeur", wall_text=alert, tg_text=alert,
-            snap_bytes=snap_bytes,
-        )
-        if followup_max_wait_s > 0:
+        with self._lock:
+            plan = engine().presence_action(
+                self._last_welcome_by_member, now_m, trigger_kind, recognized_face, topo,
+                scene, "", "", (0, 0), usable)
+        result = self._deliver_action(plan, topo, snap_bytes)
+        if plan.get("followup") and followup_max_wait_s > 0:
             self._start_courier_followup(
-                speaker_id=speaker_id,
-                lcd_id=lcd_id,
-                tts_id=tts_id,
-                cam_id=topo["package_camera_id"] or topo["main_camera_id"],
-                stop_event=stop_event,
-                poll_s=followup_poll_s,
-                max_wait_s=followup_max_wait_s,
-            )
-        return {"status": "away_courier_instructed" if spoken else "away_courier_observed",
-                "is_courier": is_courier, "spoken": spoken, "telegram_sent": tg_sent}
+                speaker_id=topo["speaker_entity_id"], lcd_id=topo["lcd_text_entity_id"],
+                tts_id=topo["tts_engine_id"], cam_id=topo["package_camera_id"] or topo["main_camera_id"],
+                stop_event=stop_event, poll_s=followup_poll_s, max_wait_s=followup_max_wait_s)
+        return result
+
+    def _observe_resident(self, faces, recognized, source_id, room_id):
+        # Outdoor visitors cannot engage the indoor privacy shield.
+        try:
+            face = engine().presence_resident(faces, recognized)
+            if face is not None:
+                self.biometrics.observe_camera_frame(source_id=source_id, room_id=room_id, faces=[face])
+        except Exception:
+            pass
+
+    def _deliver_action(self, plan, topo, snapshot):
+        """Keep actuator results separate from the proposed announcements."""
+        result = plan["result"]
+        if "title" not in plan:
+            return result
+        alert, title, kind = plan["message"], plan["title"], plan["kind"]
+        image = snapshot if plan["photo"] else None
+        if not plan["speech"]:
+            _append_wall_proactive_alert(self.mp_dir, title=title, text=alert, kind=kind)
+            if plan["telegram"]:
+                result["telegram_sent"] = self._notify_household_telegram(alert, image_bytes=image)
+            return result
+
+        lcd_id = topo["lcd_text_entity_id"]
+        if plan.get("followup") and lcd_id:
+            ha_invoke_service(self.ha_url, self.ha_token, "text", "set_value",
+                              {"entity_id": lcd_id, "value": "PAKKET -> SCHUUR"})
+        sent, spoken = self._dispatch_parallel(
+            speaker_id=topo["speaker_entity_id"], spoken=plan["speech"], tts_id=topo["tts_engine_id"],
+            wall_title=title, wall_text=alert, wall_kind=kind,
+            tg_text=alert if plan["telegram"] else None, snap_bytes=image or b"")
+        result["spoken"] = spoken
+        if plan["telegram"]:
+            result["telegram_sent"] = sent
+        if plan.get("followup") and spoken:
+            result["status"] = "away_courier_instructed"
+        return result
 
     def _resolve_camera_for_sensor(
         self, entity_id: str, friendly_name: str, states: list[dict[str, Any]]
@@ -467,44 +385,7 @@ class DoorbellReflexController:
         from eva.operations.protect_highres_capture import resolve_sensor_camera_hint
 
         hint = resolve_sensor_camera_hint(entity_id, friendly_name)
-        hint_low = hint.casefold()
-        suffix_m = re.search(r"(_\d+)$", (entity_id or "").strip().lower())
-        want_suffix = suffix_m.group(1) if suffix_m else ""
-        cams: list[tuple[int, str, str]] = []
-        for r in states:
-            eid = str(r.get("entity_id") or "")
-            low = eid.lower()
-            if not low.startswith("camera.") or "low_resolution" in low or "valetudo" in low or "package" in low:
-                continue
-            if str(r.get("state") or "") == "unavailable":
-                continue
-            raw_attrs = r.get("attributes")
-            attrs: dict[str, Any] = raw_attrs if isinstance(raw_attrs, dict) else {}
-            fname = str(attrs.get("friendly_name") or eid)
-            hay = f"{eid} {fname}".casefold()
-            score = 0
-            if hint_low and hint_low in fname.casefold():
-                score += 40
-            if hint_low and hint_low in low:
-                score += 25
-            for tok in re.split(r"[^a-z0-9]+", hint_low):
-                if len(tok) >= 2 and tok in hay:
-                    score += 10
-            if not score:
-                continue
-            if want_suffix:
-                score += 20 if low.endswith(want_suffix) else -15
-            elif re.search(r"_\d+$", low):
-                score -= 10
-            if "high" in low:
-                score += 5
-            if score > 0:
-                cams.append((score, eid, re.sub(r"\s+High resolution channel$", "", fname, flags=re.IGNORECASE).strip() or fname))
-        if cams:
-            cams.sort(key=lambda x: x[0], reverse=True)
-            if len(cams) == 1 or cams[0][0] > cams[1][0]:
-                return cams[0][1], cams[0][2]
-        return "", hint or entity_id
+        return engine().presence_camera(entity_id, hint, states)
 
     def handle_camera_person_trigger(
         self,
@@ -517,54 +398,20 @@ class DoorbellReflexController:
     ) -> dict[str, Any]:
         """Event-driven face recognition for non-doorbell cameras (0% idle CPU, high-res on person)."""
         now_m = time.monotonic()
-        key = (entity_id or "").strip().lower()
         with self._lock:
-            last_m = self._last_camera_person_mono.get(key, 0.0)
-            if last_m > 0.0 and (now_m - last_m) < _CAMERA_PERSON_COOLDOWN_S:
-                return {"status": "debounced", "trigger": "camera_person", "entity_id": entity_id}
-            self._last_camera_person_mono[key] = now_m
+            blocked = engine().presence_reserve(self, "camera_person", entity_id, now_m)
+        if blocked:
+            return blocked
 
         states = ha_list_all_states(self.ha_url, self.ha_token)
         topo = self.discover_doorbell_topology(states)
         someone_home = bool(topo["someone_home"])
         cam_eid, cam_label = self._resolve_camera_for_sensor(entity_id, friendly_name, states)
 
-        from datetime import UTC, datetime
-        from eva.adapters.connectors.home_assistant_camera import CameraSnapshot
-        from eva.operations.protect_highres_capture import capture_protect_highres_frame, image_dimensions
-
-        rt_root = self.runtime_root
-        hr_fn = self._capture_highres or capture_protect_highres_frame
+        from eva.operations.protect_highres_capture import image_dimensions
 
         def _grab_once() -> tuple[bytes, Any, str]:
-            raw_b = b""
-            s_obj: Any = None
-            lbl = cam_label
-            try:
-                hr = hr_fn(camera_hint=lbl, camera_entity_id=cam_eid, runtime_root=rt_root)
-            except Exception:
-                hr = None
-            if hr is not None:
-                hr_bytes, hr_ct, hr_name = hr
-                raw_b = hr_bytes
-                lbl = hr_name or lbl
-                try:
-                    s_obj = CameraSnapshot(
-                        cam_eid or f"camera.{re.sub(r'[^a-z0-9_]+', '_', lbl.lower()).strip('_') or 'protect'}",
-                        "image/jpeg" if hr_bytes.startswith(b"\xff\xd8\xff") else hr_ct,
-                        hr_bytes,
-                        datetime.now(UTC),
-                    )
-                except Exception:
-                    raw_b, s_obj = b"", None
-            if not raw_b and cam_eid:
-                try:
-                    s_obj, cap_lbl = self._capture_snapshot(camera_entity_id=cam_eid)
-                    raw_b = bytes(getattr(s_obj, "data", b"") or b"")
-                    lbl = cap_lbl or lbl
-                except Exception:
-                    raw_b = b""
-            return raw_b, s_obj, lbl
+            return self._grab_frame(cam_eid, cam_label, door=False)
 
         offsets = burst_offsets or ((followup_retry_delay_s,) if followup_retry_delay_s > 0 else ())
         frame, recognized_face = select_person(self, _grab_once, offsets, stop_event, cam_eid, cam_label)
@@ -574,20 +421,7 @@ class DoorbellReflexController:
         w_px, h_px = image_dimensions(snap_bytes)
         faces, unknown_cands = frame.faces, frame.unknown
         usable = bool(frame.quality())
-        try:
-            # Outdoor camera sightings must NOT activate the indoor bystander privacy shield
-            # for passersby or visitors; only forward verified active household members.
-            hh_faces: list[Any] = [
-                {str(k): v for k, v in f.items() if k not in {"role", "member_id"}}
-                for f in faces
-                if isinstance(f, dict)
-                and f is recognized_face
-                and f.get("role") in {"gezinshoofd", "gezin"}
-            ]
-            if hh_faces:
-                self.biometrics.observe_camera_frame(source_id=cam_eid or cam_label, room_id=cam_label, faces=hh_faces)
-        except Exception:
-            pass
+        self._observe_resident(faces, recognized_face, cam_eid or cam_label, cam_label)
 
         if snap_obj is not None and (usable or recognized_face):
             self._record_snapshot_and_ask(
@@ -596,38 +430,12 @@ class DoorbellReflexController:
                 ask=someone_home and usable,
             )
 
-        if recognized_face is not None and recognized_face.get("role") in {"gezinshoofd", "gezin"}:
-            name = str(recognized_face.get("person_label") or "thuis")
-            mid = str(recognized_face.get("member_id") or name.lower())
-            with self._lock:
-                last_w = self._last_welcome_by_member.get(mid, 0.0)
-                if last_w > 0.0 and (now_m - last_w) < _RESIDENT_WELCOME_COOLDOWN_S:
-                    return {"status": "resident_cooldown", "person": name, "camera": cam_label}
-                self._last_welcome_by_member[mid] = now_m
-            msg = f"Hoi {name}! Ik zie je{camera_place(cam_label)}."
-            _append_wall_proactive_alert(self.mp_dir, title="Hé, daar ben je!", text=msg, kind="camera_resident_arrival")
-            return {"status": "camera_resident_recognized", "person": name, "camera": cam_label, "width_px": w_px, "height_px": h_px}
-
-        if recognized_face is not None:
-            name = str(recognized_face.get("person_label") or "Bekende")
-            mid = str(recognized_face.get("member_id") or name.lower())
-            with self._lock:
-                last_w = self._last_welcome_by_member.get(mid, 0.0)
-                if last_w > 0.0 and (now_m - last_w) < _RESIDENT_WELCOME_COOLDOWN_S:
-                    return {"status": "visitor_cooldown", "person": name, "camera": cam_label}
-                self._last_welcome_by_member[mid] = now_m
-            alert = f"Volgens mij zag ik {name}{camera_place(cam_label)}."
-            _append_wall_proactive_alert(self.mp_dir, title="Een bekend gezicht", text=alert, kind="camera_known_visitor")
-            tg_sent = self._notify_household_telegram(alert, image_bytes=snap_bytes)
-            return {"status": "camera_known_visitor_recognized", "person": name, "camera": cam_label, "telegram_sent": tg_sent}
-
-        if not someone_home:
-            alert = f"Er lijkt iemand{camera_place(cam_label)} te zijn. Ik kan niet goed zien wie."
-            _append_wall_proactive_alert(self.mp_dir, title="Even opletten", text=alert, kind="camera_away_person")
-            tg_sent = self._notify_household_telegram(alert, image_bytes=snap_bytes if usable else None)
-            return {"status": "camera_away_person_notified", "camera": cam_label, "telegram_sent": tg_sent}
-
-        return {"status": "camera_quiet_person_observed", "camera": cam_label, "someone_home": True, "width_px": w_px, "height_px": h_px}
+        place = camera_place(cam_label) if recognized_face is not None or not someone_home else ""
+        with self._lock:
+            plan = engine().presence_action(
+                self._last_welcome_by_member, now_m, "camera_person", recognized_face, topo,
+                "", cam_label, place, (w_px, h_px), usable)
+        return self._deliver_action(plan, topo, snap_bytes)
 
     def _start_courier_followup(
         self,
@@ -727,18 +535,10 @@ def start_doorbell_reflex_daemon_from_env(stop_event: threading.Event) -> thread
                             raw = ws.recv(timeout=1.5)
                         except TimeoutError:
                             continue
-                        frame = json.loads(raw)
-                        if frame.get("type") != "event":
+                        transition = engine().presence_transition(json.loads(raw))
+                        if transition is None:
                             continue
-                        data = (frame.get("event") or {}).get("data") or {}
-                        eid = str(data.get("entity_id") or "")
-                        new_state_obj = data.get("new_state") or {}
-                        new_s = str(new_state_obj.get("state") or "")
-                        old_s = str((data.get("old_state") or {}).get("state") or "")
-                        if not eid or not new_s or new_s == old_s:
-                            continue
-                        raw_ns_attrs = new_state_obj.get("attributes")
-                        attrs: dict[str, Any] = raw_ns_attrs if isinstance(raw_ns_attrs, dict) else {}
+                        eid, old_s, new_s, new_state_obj, attrs = transition
                         # Dispatch to persistent Eva extensions (`/var/lib/eva2-local/extensions/`, #325)
                         from eva.operations.eva_extensions import EvaExtensionManager, dispatch_ha_state_change_to_extensions
 

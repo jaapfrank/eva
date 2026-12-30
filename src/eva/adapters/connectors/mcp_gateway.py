@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 import hmac
 import json
@@ -13,13 +14,13 @@ from urllib import error, parse, request as urllib_request
 
 from eva.application.conversation import (
     ConversationActionCall,
-    ConversationConflict,
+    ConversationConflict,  # noqa: F401 - native planning conflicts
     ConversationToolDescriptor,
     ConversationToolPreparation,
     ConversationTurn,
 )
 from eva.application.task_runtime import engine
-from eva.application.schema_validation import validate_schema_value
+from eva.application.schema_validation import validate_schema_value  # noqa: F401 - native gateway policy
 from eva.application.orchestration import (
     ToolDispatchResult,
     ToolExecutionRejected,
@@ -27,7 +28,6 @@ from eva.application.orchestration import (
     ToolRequest,
 )
 from eva.contracts.base import JsonValue, validate_json_value
-from eva.contracts.canonical_json import canonical_sha256
 
 
 class McpGatewayToolUnreachable(RuntimeError):
@@ -163,26 +163,8 @@ class McpGatewayToolPlanner:
             Callable[[], Awaitable[dict[tuple[str, str], dict[str, JsonValue]]]] | None
         ) = None,
     ) -> None:
-        if (
-            not specs
-            or len({item.descriptor.name for item in specs}) != len(specs)
-            or not 1 <= execution_timeout_seconds <= 60
-            or not 1 <= verification_timeout_seconds <= 60
-        ):
-            raise ValueError("MCP gateway action catalog is invalid")
-        if provider_input_schemas is None:
-            if any(item.contract != "EvaMcpGatewayProvider/v1" for item in specs):
-                raise ValueError("MCP gateway v2/v3/v4 planner requires verified schemas")
-            provider_input_schemas = {
-                (tool_name, phase): item.descriptor.input_schema
-                for item in specs
-                for tool_name, phase in (
-                    (item.execute_tool_name, "execute"),
-                    (item.observe_tool_name, "observe"),
-                )
-            }
-        self._specs = {item.descriptor.name: item for item in specs}
-        self._provider_input_schemas = provider_input_schemas
+        self._specs, self._provider_input_schemas = engine().gateway_planner(
+            specs, provider_input_schemas, execution_timeout_seconds, verification_timeout_seconds)
         self._execution_timeout_seconds = execution_timeout_seconds
         self._verification_timeout_seconds = verification_timeout_seconds
         self._verify_on_demand = verify_on_demand
@@ -203,26 +185,10 @@ class McpGatewayToolPlanner:
     async def prepare(
         self, turn: ConversationTurn, call: ConversationActionCall
     ) -> ConversationToolPreparation:
-        spec = self._specs.get(call.name)
-        if spec is None:
-            raise ConversationConflict("MCP gateway action is unavailable")
-        validate_schema_value(
-            call.arguments, spec.descriptor.input_schema, "arguments"
-        )
-        execute_arguments = _project_arguments(
-            call.arguments, spec.execute_argument_bindings
-        )
-        observe_arguments = _project_arguments(
-            call.arguments, spec.observe_argument_bindings
-        )
-        schemas = self._provider_input_schemas
-        execute_schema = schemas.get((spec.execute_tool_name, "execute"))
-        observe_schema = schemas.get((spec.observe_tool_name, "observe"))
+        native = engine()
+        project = native.gateway_project(globals(), self, call)
         cause: Exception | None = None
-        if (
-            (execute_schema is None or observe_schema is None)
-            and self._verify_on_demand is not None
-        ):
+        if project[3] and self._verify_on_demand is not None:
             owner = getattr(self._verify_on_demand, "__self__", None)
             verify_with_cause: Callable[[], Awaitable[Any]] | None = getattr(owner, "_verify_on_demand_result", None)
             try:
@@ -236,36 +202,12 @@ class McpGatewayToolPlanner:
             except Exception:
                 self._provider_input_schemas = {}
                 raise
-            updated = dict(verified_schemas)
-            self._provider_input_schemas = updated
-            execute_schema = updated.get((spec.execute_tool_name, "execute"))
-            observe_schema = updated.get((spec.observe_tool_name, "observe"))
-        if execute_schema is None or observe_schema is None:
-            if isinstance(cause, (McpGatewayUnavailable, McpGatewayToolUnreachable)):
-                raise ConversationConflict(
-                    "MCP gateway catalog was not verified"
-                ) from cause
-            raise ConversationConflict("MCP gateway catalog was not verified")
-        validate_schema_value(
-            execute_arguments,
-            execute_schema,
-            "execute_arguments",
-            provider_schema=True,
-        )
-        validate_schema_value(
-            observe_arguments,
-            observe_schema,
-            "observe_arguments",
-            provider_schema=True,
-        )
-        if (spec.execute_tool_name == "aide2_zelfontwikkeling_en_herstel"
-                and execute_arguments.get("actie") == "stel_kern_pr_voor"):
-            from eva.operations.aide2_practice import bind_proposal
-            if not bind_proposal(turn, execute_arguments):
-                raise ConversationConflict("a matching failed private skill trial is required")
-        return engine().mcp_plan(
-            spec, call.arguments, execute_arguments, observe_arguments, self, ConversationToolPreparation
-        )
+            self._provider_input_schemas = dict(verified_schemas)
+        return native.gateway_prepare(globals(), self, turn, call.arguments, project, cause)
+
+
+class _BeforeToolCall(Exception):
+    """The SDK failed during session initialization, before sending a tool call."""
 
 
 class McpGatewayToolAdapter:
@@ -276,13 +218,8 @@ class McpGatewayToolAdapter:
         config: McpGatewayConfig,
         specs: tuple[McpGatewayToolSpec, ...],
     ) -> None:
-        if not specs:
-            raise ValueError("MCP gateway tool catalog cannot be empty")
-        execute_names = [item.execute_tool_name for item in specs]
-        if len(execute_names) != len(set(execute_names)):
-            raise ValueError("MCP gateway execute route is duplicated")
         self._config = config
-        self._by_execute_name = {item.execute_tool_name: item for item in specs}
+        self._by_execute_name = engine().gateway_index(specs)
         self._verified_input_schemas: dict[tuple[str, str], dict[str, JsonValue]] = {}
         self._verified_output_schemas: dict[str, dict[str, JsonValue]] = {}
         self._last_verify_error: McpGatewayUnavailable | McpGatewayToolUnreachable | None = None
@@ -406,152 +343,102 @@ class McpGatewayToolAdapter:
         return verified
 
     async def execute(self, command: ToolRequest) -> ToolDispatchResult:
-        spec = self._by_execute_name.get(command.tool_name)
-        if spec is None:
-            raise ValueError("MCP gateway command is unsupported")
-        self._validate_request_binding(command, spec)
-        execute_schema = self._verified_input_schemas.get(
-            (spec.execute_tool_name, "execute")
-        )
-        if execute_schema is None:
-            raise RuntimeError("MCP gateway execute catalog is not verified")
-        validate_schema_value(
-            command.arguments,
-            execute_schema,
-            "execute_arguments",
-            provider_schema=True,
-        )
-        if spec.operation_kind == "read":
-            # The durable observe phase owns the read, including crash recovery.
-            # Never invoke an effect merely because a provider calls it read-only.
-            return engine().mcp_dispatch(command, spec, None, ToolDispatchResult)
-        from eva.adapters.postgres.connector_results import captured_call, bounded_result
-        def invoke():
-            value = self._call_tool(spec.execute_tool_name, command.arguments,
-                engine().mcp_rpc_id(command, "execute", spec.execute_tool_name, command.arguments))
-            schema = self._verified_output_schemas.get(spec.execute_tool_name)
-            if spec.operation_kind == "invoke" and schema is not None:
-                validate_schema_value(value, schema, "invoke_output", provider_schema=True)
-            return value
-        output = await asyncio.to_thread(captured_call, command, "invoke", invoke) if spec.operation_kind == "invoke" else await asyncio.to_thread(invoke)
-        if spec.operation_kind == "invoke":
-            output_schema = self._verified_output_schemas.get(spec.execute_tool_name)
-            if output_schema is not None:
-                validate_schema_value(
-                    output, output_schema, "invoke_output", provider_schema=True,
-                )
-            output = bounded_result(command, "invoke", output)
-        return engine().mcp_dispatch(command, spec, output, ToolDispatchResult)
+        native = engine()
+        spec, route = native.gateway_route(globals(), self, command, False)
+        # Reads run only in the durable observation phase.
+        output = None if route is None else await self._provider_call(command, spec, route, False)
+        return native.mcp_dispatch(command, spec, output, ToolDispatchResult)
 
     async def observe(
-        self,
-        command: ToolRequest,
-        dispatch: ToolDispatchResult | None,
+        self, command: ToolRequest, dispatch: ToolDispatchResult | None,
     ) -> ToolProofObservation:
-        spec = self._by_execute_name.get(command.tool_name)
-        if spec is None:
-            raise ValueError("MCP gateway command is unsupported")
-        self._validate_request_binding(command, spec)
-        if spec.operation_kind == "invoke":
-            # Recover only a fully sealed capture; never reinvoke an uncertain effect.
-            if dispatch is None:
-                from eva.adapters.postgres.connector_results import recovered_result, bounded_result
-                recovered = recovered_result(command, "invoke")
-                if recovered is not None:
-                    output = bounded_result(command, "invoke", recovered)
-                    dispatch = engine().mcp_dispatch(command, spec, output, ToolDispatchResult)
-            return engine().mcp_invocation(command, spec, dispatch, ToolProofObservation)
-        observe_tool_name = command.observation_tool_name or spec.observe_tool_name
-        observe_arguments = (
-            command.observation_arguments
-            if command.observation_arguments is not None
-            else command.arguments
-        )
-        observe_schema = self._verified_input_schemas.get(
-            (spec.observe_tool_name, "observe")
-        )
-        if observe_schema is None:
-            raise RuntimeError("MCP gateway observe catalog is not verified")
-        validate_schema_value(
-            observe_arguments,
-            observe_schema,
-            "observe_arguments",
-            provider_schema=True,
-        )
+        native = engine()
+        spec, route = native.gateway_route(globals(), self, command, True)
+        if route is not None:
+            output = await self._provider_call(command, spec, route, True)
+            return native.mcp_observation(spec, output, ToolProofObservation)
+        # An uncertain invocation may recover its sealed output, never replay.
+        if dispatch is None:
+            from eva.adapters.postgres.connector_results import recovered_result, bounded_result
+            recovered = recovered_result(command, "invoke")
+            if recovered is not None:
+                output = bounded_result(command, "invoke", recovered)
+                dispatch = native.mcp_dispatch(command, spec, output, ToolDispatchResult)
+        return native.mcp_invocation(command, spec, dispatch, ToolProofObservation)
+
+    async def _provider_call(self, command: ToolRequest, spec: McpGatewayToolSpec,
+                             route: tuple[str, dict[str, JsonValue], str, str | None],
+                             observe: bool) -> dict[str, JsonValue]:
         from eva.adapters.postgres.connector_results import captured_call, bounded_result
-        def observe_call():
-            value = self._call_tool(observe_tool_name, observe_arguments,
-                engine().mcp_rpc_id(command, "observe", observe_tool_name, observe_arguments),
-                **({"preserve_read_error": True} if spec.operation_kind == "read" else {}))
-            schema = self._verified_output_schemas.get(observe_tool_name)
-            if spec.operation_kind == "read" and "eva_mcp_read_error" not in value and schema is not None:
-                validate_schema_value(value, schema, "observe_output",
-                    provider_schema=spec.contract in {"EvaMcpGatewayProvider/v3", "EvaMcpGatewayProvider/v4"})
-            return value
-        output = await asyncio.to_thread(captured_call, command, "read", observe_call) if spec.operation_kind == "read" else await asyncio.to_thread(observe_call)
-        if spec.operation_kind == "read" and "eva_mcp_read_error" in output:
-            return engine().mcp_observation(spec, output, ToolProofObservation)
-        output_schema = self._verified_output_schemas.get(observe_tool_name)
-        if output_schema is not None:
-            validate_schema_value(
-                output,
-                output_schema,
-                "observe_output",
-                provider_schema=spec.contract in {"EvaMcpGatewayProvider/v3", "EvaMcpGatewayProvider/v4"},
-            )
-        if spec.operation_kind == "read":
-            output = bounded_result(command, "read", output)
-        return engine().mcp_observation(spec, output, ToolProofObservation)
+
+        name, arguments, rpc_id, capture = route
+        validate = engine().gateway_result
+        verified: tuple[dict[str, JsonValue], bool, object] | None = None
+
+        def invoke() -> dict[str, JsonValue]:
+            nonlocal verified
+            output = (self._call_tool(name, arguments, rpc_id, preserve_read_error=True)
+                      if capture == "read" else self._call_tool(name, arguments, rpc_id))
+            # Validate before committing a new capture. A recovered value does
+            # not run this callback and must independently pass the same check.
+            valid = validate(globals(), self, spec, name, output, observe)
+            verified = (output, valid, self._verified_output_schemas)
+            return output
+
+        if capture is None:
+            return await asyncio.to_thread(invoke)
+        output = await asyncio.to_thread(captured_call, command, capture, invoke)
+        if verified is not None and output is verified[0] and self._verified_output_schemas is verified[2]:
+            valid = verified[1]
+        else:
+            valid = validate(globals(), self, spec, name, output, observe)
+        return bounded_result(command, capture, output) if valid else output
 
     @staticmethod
     def _validate_request_binding(command: ToolRequest, spec: McpGatewayToolSpec) -> None:
         engine().mcp_request(command, spec)
 
-    async def list_tools_mcp(self) -> list[dict[str, Any]]:
-        """List gateway tools via the official `mcp` Python SDK (`ClientSession` + `streamable_http_client`)."""
-        import httpx2
-        from mcp import ClientSession
-        from mcp.client.streamable_http import streamable_http_client
+    @asynccontextmanager
+    async def _sdk_session(self) -> AsyncIterator[Any]:
+        # Only failure before entering the caller can fall back to legacy RPC.
+        # Errors during a tool call or session exit may follow a completed effect.
+        initialized = False
+        try:
+            import httpx2
+            from mcp import ClientSession
+            from mcp.client.streamable_http import streamable_http_client
 
-        hdrs = {"Authorization": f"Bearer {self._config.bearer_token}"}
-        if self._config.session_id is not None:
-            hdrs["Mcp-Session-Id"] = self._config.session_id
-        url = self._config.base_url.rstrip("/") + "/mcp"
-        async with httpx2.AsyncClient(headers=hdrs, timeout=float(self._config.request_timeout_seconds)) as hc:
-            async with streamable_http_client(url, http_client=hc) as (read_stream, write_stream):
-                async with ClientSession(read_stream, write_stream) as session:
-                    await session.initialize()
-                    res = await session.list_tools()
-                    return [
-                        {
-                            "name": t.name, "description": t.description or "", "inputSchema": t.input_schema,
-                            "annotations": t.annotations.model_dump(by_alias=True, exclude_none=True) if t.annotations else {},
-                        }
-                        for t in res.tools
-                    ]
+            headers = {"Authorization": f"Bearer {self._config.bearer_token}"}
+            if self._config.session_id is not None:
+                headers["Mcp-Session-Id"] = self._config.session_id
+            url = self._config.base_url.rstrip("/") + "/mcp"
+            async with httpx2.AsyncClient(headers=headers, timeout=float(self._config.request_timeout_seconds)) as client:
+                async with streamable_http_client(url, http_client=client) as (read, write):
+                    async with ClientSession(read, write) as session:
+                        await session.initialize()
+                        initialized = True
+                        yield session
+        except (ConnectionError, TimeoutError, RuntimeError, ToolExecutionRejected):
+            raise
+        except Exception as exc:
+            if initialized:
+                raise
+            raise _BeforeToolCall() from exc
+
+    async def list_tools_mcp(self) -> list[dict[str, Any]]:
+        async with self._sdk_session() as session:
+            result = await session.list_tools()
+            return [{
+                "name": t.name, "description": t.description or "", "inputSchema": t.input_schema,
+                "annotations": t.annotations.model_dump(by_alias=True, exclude_none=True) if t.annotations else {},
+            } for t in result.tools]
 
     async def call_tool_mcp(
-        self,
-        tool_name: str,
-        arguments: dict[str, JsonValue],
-        *,
-        preserve_read_error: bool = False,
+        self, tool_name: str, arguments: dict[str, JsonValue], *, preserve_read_error: bool = False,
     ) -> dict[str, JsonValue]:
-        """Invoke a gateway tool via the official `mcp` Python SDK (`ClientSession` + `streamable_http_client`)."""
-        import httpx2
-        from mcp import ClientSession
-        from mcp.client.streamable_http import streamable_http_client
-
-        hdrs = {"Authorization": f"Bearer {self._config.bearer_token}"}
-        if self._config.session_id is not None:
-            hdrs["Mcp-Session-Id"] = self._config.session_id
-        url = self._config.base_url.rstrip("/") + "/mcp"
-        async with httpx2.AsyncClient(headers=hdrs, timeout=float(self._config.request_timeout_seconds)) as hc:
-            async with streamable_http_client(url, http_client=hc) as (read_stream, write_stream):
-                async with ClientSession(read_stream, write_stream) as session:
-                    await session.initialize()
-                    res = await session.call_tool(tool_name, dict(arguments))
-        return engine().mcp_result(res, None, preserve_read_error, ToolExecutionRejected)
+        async with self._sdk_session() as session:
+            result = await session.call_tool(tool_name, dict(arguments))
+        return engine().mcp_result(result, None, preserve_read_error, ToolExecutionRejected)
 
     def _call_tool(
         self,
@@ -573,26 +460,11 @@ class McpGatewayToolAdapter:
             return asyncio.run(self.call_tool_mcp(tool_name, arguments, preserve_read_error=preserve_read_error))
         except (ToolExecutionRejected, RuntimeError):
             raise
-        except Exception as mcp_exc:
-            # Fall back to `/rpc` only when a legacy mock server in unit tests does not expose `/mcp` (HTTP 404/405).
-            msg_low = str(mcp_exc).lower()
-            if not any(code in msg_low for code in ("404", "405", "not found", "method not allowed")):
-                if isinstance(mcp_exc, (ConnectionError, TimeoutError)):
-                    raise McpGatewayUnavailable() from mcp_exc
-        response = self._request_json(
-            "POST",
-            "/rpc",
-            {
-                "id": rpc_id,
-                "jsonrpc": "2.0",
-                "method": "tools/call",
-                # The standard MCP metadata survives ContextForge's internal
-                # request-ID changes. It binds a reconnect to the same durable
-                # operation without altering the registered tool arguments.
-                "params": {"arguments": arguments, "name": tool_name,
-                           "_meta": {"eva_effect_key": canonical_sha256({'rpc_id': rpc_id})}},
-            },
-        )
+        except _BeforeToolCall:
+            pass
+        except Exception as exc:
+            raise McpGatewayUnavailable() from exc
+        response = self._request_json("POST", "/rpc", engine().gateway_rpc(rpc_id, tool_name, arguments))
         return engine().mcp_result(response, rpc_id, preserve_read_error, ToolExecutionRejected)
 
     def _request_json(

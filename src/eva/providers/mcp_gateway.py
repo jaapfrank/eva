@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
+from eva.application.task_runtime import engine as native
+
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from copy import copy
-import hashlib
 import json
-import re
 import os
 
 import sqlalchemy as sa
@@ -23,9 +23,9 @@ from eva.adapters.connectors.mcp_gateway import (
 from eva.adapters.postgres.external_conversation_tools import (
     PostgresExternalConversationTools,
 )
-from eva.application.guest_conversation import guest_turn
+from eva.application.guest_conversation import guest_turn  # noqa: F401 - native authorization
 from eva.application.conversation import (
-    ConversationConflict, ConversationToolDescriptor, ConversationTurn,
+    ConversationConflict, ConversationToolDescriptor, ConversationTurn,  # noqa: F401 - native authorization
 )
 from eva.adapters.credentials.runtime_files import read_runtime_secret_file
 from eva.adapters.local_tokenizer import native_text
@@ -46,27 +46,11 @@ class McpGatewayProviderSettings:
     browser_client: BrowserSessionClient | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
-        if (
-            not self.principal_sha256_allowlist
-            or any(re.fullmatch(r"[0-9a-f]{64}", value) is None
-                   for value in self.principal_sha256_allowlist)
-            or len(set(self.principal_sha256_allowlist)) != len(self.principal_sha256_allowlist)
-        ):
-            raise ValueError("MCP gateway principal allowlist is invalid")
-        if self.browser_client is not None and (
-            len(self.principal_sha256_allowlist) != 1 or not self.specs
-            or any(spec.operation_kind != "invoke" or not spec.descriptor.name.startswith("browser_") for spec in self.specs)
-        ):
-            raise ValueError("managed direct browser requires a dedicated single-owner catalog")
+        native().gateway_catalog_policy(
+            self.specs, self.principal_sha256_allowlist, False, self.browser_client is not None)
 
     def authorize_turn(self, turn: ConversationTurn) -> None:
-        principal = hashlib.sha256(turn.principal_id.encode("utf-8")).hexdigest()
-        if (
-            guest_turn(turn) or turn.audience.kind != "private_person"
-            or turn.audience.principal_id != turn.principal_id
-            or principal not in self.principal_sha256_allowlist
-        ):
-            raise ConversationConflict("MCP gateway is unavailable for this audience")
+        native().gateway_authorize(globals(), self, turn)
 
 
 class _ManagedDirectBrowserAdapter(McpGatewayToolAdapter):
@@ -124,37 +108,11 @@ class McpGatewayProviderFactory:
 
     @staticmethod
     def load_settings() -> McpGatewayProviderSettings | None:
-        if "EVA_MCP_GATEWAY_TOKEN" in os.environ:
-            raise RuntimeError(
-                "EVA_MCP_GATEWAY_TOKEN is forbidden; use EVA_MCP_GATEWAY_TOKEN_FILE"
-            )
-        base_url = _environment_value("EVA_MCP_GATEWAY_URL")
-        token_file = _environment_value("EVA_MCP_GATEWAY_TOKEN_FILE")
-        catalog_file = _environment_value("EVA_MCP_GATEWAY_CATALOG_FILE")
-        additional_catalog_file = _environment_value("EVA_MCP_GATEWAY_ADDITIONAL_CATALOG_FILE")
-        if (not catalog_file and not additional_catalog_file
-                and _environment_value('EVA_MCP_AUTONOMY_MANDATE_FILE')
-                and _environment_value('EVA_MCP_REGISTRATION_TOKEN_FILE')):
-            # The separately composed autonomy factory validates its full
-            # configuration and discovers actual tools; no dummy catalog.
+        rules = native()
+        configuration = rules.gateway_settings(os.environ)
+        if configuration is None:
             return None
-        configured = (bool(base_url), bool(token_file), bool(catalog_file))
-        if not any(configured) and not additional_catalog_file:
-            return None
-        if not all(configured):
-            raise RuntimeError("MCP gateway provider configuration is incomplete")
-        allow_plain_raw = _environment_value(
-            "EVA_MCP_GATEWAY_ALLOW_PLAIN_HTTP"
-        ).casefold()
-        if allow_plain_raw not in {"false", "true"}:
-            raise RuntimeError("EVA_MCP_GATEWAY_ALLOW_PLAIN_HTTP is invalid")
-        principals = tuple(sorted(set(filter(None, (
-            item.strip() for item in _environment_value(
-                "EVA_MCP_GATEWAY_PRINCIPAL_SHA256_ALLOWLIST"
-            ).split(",")
-        )))))
-        if not principals or any(re.fullmatch(r"[0-9a-f]{64}", p) is None for p in principals):
-            raise RuntimeError("MCP gateway principal allowlist is required and must contain SHA-256 values")
+        base_url, token_file, catalog_file, additional_catalog_file, allow_plain, principals = configuration
         token = read_runtime_secret_file(
             token_file, setting_name="EVA_MCP_GATEWAY_TOKEN_FILE"
         )
@@ -170,17 +128,10 @@ class McpGatewayProviderFactory:
                 setting_name="EVA_MCP_GATEWAY_ADDITIONAL_CATALOG_FILE",
             )
             specs = (*specs, *parse_mcp_gateway_catalog(additional))
-            names = [spec.descriptor.name for spec in specs]
-            execute_names = [spec.execute_tool_name for spec in specs]
-            if (len(specs) > 128 or len(set(names)) != len(names)
-                    or len(set(execute_names)) != len(execute_names)):
-                raise RuntimeError("MCP gateway combined catalog contains duplicate tools or exceeds limit")
         browser_client = None
         controller = _environment_value("EVA_BROWSER_CONTROL_URL")
-        # Dedicated installer browser catalog: do not reinterpret mixed or
-        # multi-principal gateway providers used by existing installations.
-        if (controller and len(principals) == 1 and specs
-                and all(spec.operation_kind == "invoke" and spec.descriptor.name.startswith("browser_") for spec in specs)):
+        dedicated = rules.gateway_catalog_policy(specs, principals, bool(additional_catalog_file), False)
+        if controller and dedicated:
             control_token_file = _environment_value("EVA_BROWSER_CONTROL_TOKEN_FILE")
             if not control_token_file:
                 raise RuntimeError("managed browser controller token is required")
@@ -189,7 +140,7 @@ class McpGatewayProviderFactory:
         settings = McpGatewayProviderSettings(
             base_url=base_url,
             bearer_token=token,
-            allow_plain_http=allow_plain_raw == "true",
+            allow_plain_http=allow_plain,
             specs=specs,
             principal_sha256_allowlist=principals,
             browser_client=browser_client,

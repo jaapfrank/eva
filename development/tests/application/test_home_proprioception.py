@@ -503,7 +503,6 @@ def test_owner_commands_guest_isolation_and_api_endpoints(
 def test_security_review_regressions_c01_c02_h01_h04_m01_m02(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, telegram_bridge_headers: dict[str, str],
 ) -> None:
-    import eva.application.home_proprioception as hp_mod
     from eva.adapters.model.pydantic_conversation import PydanticConversationModel
     from eva.application.memory_audience import MemoryAudience
     from eva.bootstrap.optional_model_providers import OptionalConversationModel, OptionalModelProviders
@@ -734,3 +733,80 @@ def test_motion_updates_pulse_without_reading_dashboard_or_vault(tmp_path, monke
         )
         expected = 0.7 * before + 0.3 * (0.30 + 0.55 * peak)
         assert pulse.snapshot().drives.anticipation == pytest.approx(expected)
+
+
+@pytest.fixture
+def measured_bridge(tmp_path, monkeypatch):
+    from eva.application import home_proprioception as hp
+
+    manager = HomeProprioceptionManager(tmp_path)
+    now = datetime(2026, 12, 1, tzinfo=UTC)
+    monkeypatch.setattr(hp, "is_safe_lan_ipv4", lambda ip, **kw: ip == "10.0.20.55")
+    monkeypatch.setattr(LivingEntityPulseEngine, "_singleton", LivingEntityPulseEngine())
+    manager.run_lan_scan(subnets=["10.0.20.0/24"], discovered_override=[{
+        "device_id": "bridge", "kind": "philips_hue_bridge", "ip": "10.0.20.55",
+        "port": 443, "protocols": ["https"], "display_name": "Bridge keuken",
+    }], now=now)
+    manager.set_device_consent(device_id="bridge", consent_status="approved", now=now)
+    return manager, now
+
+
+def test_bridge_batch_commits_once_with_identical_room_and_pulse(measured_bridge, monkeypatch):
+    from types import SimpleNamespace
+    from eva.application import home_proprioception as hp
+
+    manager, now = measured_bridge
+    before = json.loads(manager.state_file.read_bytes())
+    # More than the 24-source room limit, with equal timestamps and a repeated
+    # source. The old path reloaded a sorted JSON document after every signal.
+    nodes = [{"id": f"node_{i}", "lqi": i} for i in reversed(range(63))]
+    nodes.append({"id": "node_62", "signal_strength": 1})
+    source = SimpleNamespace(request_json=lambda *_: {"data": nodes})
+    monkeypatch.setattr(manager, "_build_pinned_channel_for_device", lambda _: source)
+    clock = iter((1.0, 1.125))
+    monkeypatch.setattr(hp, "time", SimpleNamespace(perf_counter=lambda: next(clock)))
+    expected = before
+    peaks = []
+    signals = [(n["id"], "zigbee_lqi", n.get("lqi", n.get("signal_strength"))) for n in nodes]
+    for key, kind, value in [*signals, ("bridge", "wifi_rtt_ms", 125.0)]:
+        manager._ingest_signal_unlocked(expected, room_id="keuken", source_id=key,
+                                        metric_kind=kind, value=value, now=now)
+        expected = json.loads(json.dumps(expected, sort_keys=True))
+        peaks.append(manager._decay_room_unlocked(expected["rooms"]["keuken"], now)["motion_energy"])
+
+    writes = []
+    emitted = []
+    original = hp._atomic_write_private_json
+
+    def counted(path, payload):
+        writes.append(path)
+        original(path, payload)
+
+    monkeypatch.setattr(hp, "_atomic_write_private_json", counted)
+    monkeypatch.setattr(manager, "_sync_pulse_from_presence", lambda values, **kw: emitted.extend(values))
+    receipt = manager.poll_organ("bridge", now=now)
+    actual = json.loads(manager.state_file.read_bytes())
+    assert writes == [manager.state_file]
+    assert receipt["signals_ingested"] == 65 and receipt["latency_ms"] == 125.0
+    assert actual["revision"] == before["revision"] + 1
+    assert actual["rooms"] == expected["rooms"]
+    assert emitted == peaks
+    assert actual["organs"]["bridge"]["last_result_summary"] == receipt["summary"]
+
+
+def test_revoking_during_poll_leaves_no_room_or_driver_result(measured_bridge, monkeypatch):
+    from types import SimpleNamespace
+
+    manager, now = measured_bridge
+
+    def revoke(*_):
+        manager.set_device_consent(device_id="bridge", consent_status="ignored", now=now)
+        return {"data": [{"lqi": 9}]}
+
+    monkeypatch.setattr(manager, "_build_pinned_channel_for_device",
+                        lambda _: SimpleNamespace(request_json=revoke))
+    with pytest.raises(PermissionError):
+        manager.poll_organ("bridge", now=now)
+    current = json.loads(manager.state_file.read_bytes())
+    assert current["devices"]["bridge"]["consent_status"] == "ignored"
+    assert not current["rooms"] and not current["organs"]

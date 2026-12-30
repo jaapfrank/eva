@@ -7,7 +7,7 @@ from uuid import UUID, uuid5 as uuid5
 
 import sqlalchemy as sa
 
-from eva.adapters.postgres.action_chain_validation_common import binding_differs as binding_differs, select_scoped
+from eva.adapters.postgres.action_chain_validation_common import authority_rows, select_scoped
 
 from eva.adapters.postgres.action_chain_read_validation import (
     validate_authorized_action_chain_read,
@@ -39,10 +39,6 @@ from eva.application.action_chain_effect_readback_results import (
 )
 
 
-capability_activations = metadata.tables["eva_core.capability_activations"]
-capability_manifests = metadata.tables["eva_core.capability_manifests"]
-connector_bindings = metadata.tables["eva_core.connector_bindings"]
-policy_pack_versions = metadata.tables["eva_core.policy_pack_versions"]
 read_intents = metadata.tables["eva_effects.read_intents"]
 read_attempts = metadata.tables["eva_effects.read_attempts"]
 read_observations = metadata.tables["eva_effects.read_observations"]
@@ -142,40 +138,8 @@ def readback_authority(
     policy_sha256: str,
     lock: bool = False,
 ) -> tuple[sa.Row, CapabilityManifest, ConnectorBinding]:
-    activation = _row(
-        connection,
-        capability_activations,
-        scope,
-        "activation_id",
-        activation_id,
-        lock=lock,
-    )
-    manifest_row = _row(
-        connection,
-        capability_manifests,
-        scope,
-        "capability_manifest_id",
-        None if activation is None else activation.capability_manifest_id,
-        # Release manifests are immutable and intentionally not runtime-lockable.
-        lock=False,
-    )
-    binding_row = _row(
-        connection, connector_bindings, scope, "binding_id", binding_id, lock=lock
-    )
-    policy_statement = (
-        None
-        if activation is None
-        else select_scoped(policy_pack_versions, scope).where(
-            policy_pack_versions.c.policy_id == activation.policy_id,
-            policy_pack_versions.c.policy_version == activation.policy_pack_version,
-        )
-    )
-    if policy_statement is not None and lock:
-        policy_statement = policy_statement.with_for_update(read=True)
-    policy = (
-        None
-        if policy_statement is None
-        else connection.execute(policy_statement).one_or_none()
+    activation, manifest_row, binding_row, policy = authority_rows(
+        connection, scope, activation_id, binding_id=binding_id, lock=lock,
     )
     return _native().journal_read_authority(
         activation, manifest_row, binding_row, policy, binding_id, resource_scope, effect, policy_sha256,
@@ -335,25 +299,6 @@ def verification_rows(
             )
         ).all()
     )
-
-
-def _row(
-    connection: sa.Connection,
-    table: sa.Table,
-    scope: TimelineScope,
-    key: str,
-    value: UUID | None,
-    *,
-    lock: bool = False,
-) -> sa.Row | None:
-    if value is None:
-        return None
-    statement = select_scoped(table, scope).where(
-        table.c[key] == value,
-    )
-    if lock:
-        statement = statement.with_for_update(read=True)
-    return connection.execute(statement).one_or_none()
 
 
 def effect_readback_thread_id(read_intent_id: UUID) -> str:

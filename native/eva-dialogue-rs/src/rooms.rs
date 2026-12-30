@@ -15,7 +15,7 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     Ok(())
 }
 
-fn finite(raw: &Obj<'_>, default: f64, lo: f64, hi: f64) -> PyResult<f64> {
+pub(super) fn finite(raw: &Obj<'_>, default: f64, lo: f64, hi: f64) -> PyResult<f64> {
     let py = raw.py();
     if raw.is_none() {
         return Ok(default);
@@ -44,13 +44,13 @@ fn finite(raw: &Obj<'_>, default: f64, lo: f64, hi: f64) -> PyResult<f64> {
 
 // Python's decimal rounding of a binary float is not equivalent to scaling
 // by 10000 and rounding the intermediate value, especially near a half tie.
-fn rounded(py: Python<'_>, value: f64, digits: u8) -> PyResult<f64> {
+pub(super) fn rounded(py: Python<'_>, value: f64, digits: u8) -> PyResult<f64> {
     PyFloat::new(py, value)
         .call_method1("__round__", (digits,))?
         .extract()
 }
 
-fn decay(room: &Bound<'_, PyDict>, now: &Obj<'_>, stamp: &Obj<'_>) -> PyResult<(f64, f64)> {
+pub(super) fn decay(room: &Bound<'_, PyDict>, now: &Obj<'_>, stamp: &Obj<'_>) -> PyResult<(f64, f64)> {
     let py = room.py();
     let updated = match room.get_item("updated_at")? {
         Some(t) if t.is_truthy()? => t.str()?,
@@ -218,7 +218,7 @@ fn recent<'py>(items: Bound<'py, PyDict>, key: &str, limit: usize) -> PyResult<B
 }
 
 #[pyfunction]
-fn room_ingest<'py>(
+pub(super) fn room_ingest<'py>(
     state: &Bound<'py, PyDict>,
     room_id: &str,
     source_id: &str,

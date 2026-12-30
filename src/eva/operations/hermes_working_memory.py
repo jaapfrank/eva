@@ -1,32 +1,24 @@
-"""Hermes-style self-maintained Working Memory & On-Demand Learned Skills Library (#15).
+"""Per-person working cards and a private on-demand skill library.
 
-Provides two high-leverage, zero-bloat memory mechanisms for Eva2:
-1. Bounded Two-Card Working Memory (`hermes-working-memory.json`, `EvaHermesWorkingMemory/v1`):
-   - Card A (`environment_and_active_jobs`, max 1,200 chars): coupled systems, LAN/HA/SMB/SSH topology
-     notes (secret-free), and ongoing multi-day technical/household follow-up jobs.
-   - Card B (`person_preferences`, max 900 chars per person): durable per-person preferences strictly
-     isolated across person boundaries (`owner` vs `person:<id>`).
-   Loaded into Eva's deterministic prompt-cache prefix (`<0.1ms` mtime-cached) so ongoing work stays
-   immediately available the next day without prompt churn.
-2. Self-Learning On-Demand Skills Library (`learned-skills/*.md` + `learned-skills-index.json`):
-   - Reusable Markdown playbooks created and refined by Eva after solving multi-step tasks.
-   - Zero prompt bloat: only a compact 1-line index is shown by default; full skill Markdown is loaded
-     on-demand either automatically when turn text matches a skill's triggers or explicitly via tool call.
+The store owns filesystem checks, decoding, locking and private writes.
+Card limits, edits, matching and prompt projections run in the native engine.
 """
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
 import json
 import os
-from pathlib import Path
 import re
 import stat
 import threading
-from typing import Any, Iterator, Mapping
+from collections.abc import Iterator, Mapping
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
 
 import yaml
 
+from eva.application.task_runtime import engine
 from eva.operations.private_file_owner import ensure_private_dir, write_private_state
 
 MAX_ENV_CARD_CHARS = 1200
@@ -47,46 +39,14 @@ _SECRET_PATTERNS = (
     re.compile(r"\beyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,}\b"),
 )
 
-_STOPWORDS_NL = frozenset(
-    {
-        "het",
-        "een",
-        "van",
-        "voor",
-        "wat",
-        "waar",
-        "hoe",
-        "wie",
-        "kan",
-        "kun",
-        "mijn",
-        "onze",
-        "ons",
-        "met",
-        "naar",
-        "over",
-        "even",
-        "eva",
-        "wil",
-        "heb",
-        "hebt",
-        "zijn",
-        "niet",
-        "wel",
-        "ook",
-        "nog",
-        "dan",
-        "dat",
-        "deze",
-        "dit",
-        "doe",
-        "maak",
-        "zet",
-    }
-)
+_STOPWORDS_NL = frozenset({
+    "het", "een", "van", "voor", "wat", "waar", "hoe", "wie", "kan", "kun", "mijn", "onze",
+    "ons", "met", "naar", "over", "even", "eva", "wil", "heb", "hebt", "zijn", "niet", "wel",
+    "ook", "nog", "dan", "dat", "deze", "dit", "doe", "maak", "zet",
+})
 
 _MTIME_CACHE_LOCK = threading.Lock()
-_MTIME_CACHE: dict[str, tuple[int, int, Any]] = {}
+_MTIME_CACHE: dict[Path, tuple[tuple[int, ...], dict[str, Any]]] = {}
 _SKILL_TEXT_CACHE: dict[Path, tuple[tuple[int, ...], str]] = {}
 _DROPIN_SKILLS_CACHE: dict[
     str,
@@ -126,9 +86,9 @@ def parse_skill_md_frontmatter(raw_md: str) -> tuple[dict[str, Any], str]:
     return dict(parsed), body
 
 
-def _skill_options(document: str) -> dict[str, Any]:
+def _skill_options(document: str) -> tuple[dict[str, Any], str]:
     """Retain portable file metadata. It grants no permissions to the host."""
-    fields, _ = parse_skill_md_frontmatter(document)
+    fields, body = parse_skill_md_frontmatter(document)
     if not fields and _FRONTMATTER_RE.match(document):
         raise ValueError("unreadable skill metadata")
     options = {k: fields[k] for k in ("license", "compatibility", "allowed-tools", "metadata") if k in fields}
@@ -140,12 +100,12 @@ def _skill_options(document: str) -> dict[str, Any]:
                 raise ValueError("invalid skill metadata")
         elif not isinstance(value, str) or (key == "compatibility" and len(value) > 500):
             raise ValueError("invalid skill option")
-    return options
+    return options, body
 
 
-def _merge_skill_options(previous: str, incoming: str) -> dict[str, Any]:
-    options = _skill_options(previous)
-    new = _skill_options(incoming)
+def _merge_skill_options(previous: str, incoming: str) -> tuple[dict[str, Any], str]:
+    options, _ = _skill_options(previous)
+    new, body = _skill_options(incoming)
     if "license" in options and "license" in new and options["license"] != new["license"]:
         raise ValueError("conflicting skill license")
     if "metadata" in new:
@@ -154,7 +114,7 @@ def _merge_skill_options(previous: str, incoming: str) -> dict[str, Any]:
             if key in previous_meta and key in new["metadata"] and previous_meta[key] != new["metadata"][key]:
                 raise ValueError("conflicting skill origin")
         new["metadata"] = {**previous_meta, **new["metadata"]}
-    return {**options, **new}
+    return {**options, **new}, body
 
 
 def format_skill_md(
@@ -168,13 +128,13 @@ def format_skill_md(
     previous: str = "",
 ) -> str:
     """Format a skill in the open `agentskills.io` `SKILL.md` standard (YAML frontmatter + Markdown body)."""
-    _, stripped_body = parse_skill_md_frontmatter(body_md)
+    options, stripped_body = _merge_skill_options(previous, body_md)
     clean_body = stripped_body.strip()
     frontmatter: dict[str, Any] = {
         "name": skill_id,
         "title": title,
         "description": summary,
-        **_merge_skill_options(previous, body_md),
+        **options,
         "triggers": list(triggers),
         "version": int(version),
     }
@@ -227,58 +187,57 @@ def _skill_doc_contains_raw_secret(raw_text: str, fm: Mapping[str, Any] | None =
     return bool(parsed_fm and _mapping_contains_raw_secret(parsed_fm))
 
 
+def _file_identity(st: os.stat_result) -> tuple[int, ...]:
+    # An atomic replacement can preserve both size and modification time.
+    return (st.st_dev, st.st_ino, st.st_ctime_ns, st.st_mtime_ns, st.st_size)
+
+
+def _read_regular(path: Path, expected: os.stat_result, limit: int = -1) -> str:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    with os.fdopen(os.open(path, flags), "rb") as stream:
+        opened = os.fstat(stream.fileno())
+        if not stat.S_ISREG(opened.st_mode) or _file_identity(opened) != _file_identity(expected):
+            raise OSError("file changed before reading")
+        return stream.read(limit).decode("utf-8")
+
+
 def read_json_mtime_cached(path: Path) -> dict[str, Any] | None:
     try:
-        if path.is_symlink():
+        st = path.lstat()
+        if not stat.S_ISREG(st.st_mode):
             return None
-        st = path.stat()
-    except OSError:
-        return None
-    key = str(path)
-    with _MTIME_CACHE_LOCK:
-        hit = _MTIME_CACHE.get(key)
-        if hit is not None and hit[0] == st.st_mtime_ns and hit[1] == st.st_size:
-            return hit[2] if isinstance(hit[2], dict) else None
-    try:
-        parsed = json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
+        identity = _file_identity(st)
+        with _MTIME_CACHE_LOCK:
+            hit = _MTIME_CACHE.get(path)
+            if hit is not None and hit[0] == identity:
+                return hit[1]
+        parsed = json.loads(_read_regular(path, st))
+    except (OSError, ValueError, RecursionError):
         return None
     if not isinstance(parsed, dict):
         return None
     with _MTIME_CACHE_LOCK:
         if len(_MTIME_CACHE) >= 64:
             _MTIME_CACHE.clear()
-        _MTIME_CACHE[key] = (st.st_mtime_ns, st.st_size, parsed)
+        _MTIME_CACHE[path] = (identity, parsed)
     return parsed
-
-
-def _skill_identity(st: os.stat_result) -> tuple[int, ...]:
-    return (st.st_dev, st.st_ino, st.st_ctime_ns, st.st_mtime_ns, st.st_size)
 
 
 def read_text_mtime_cached(path: Path) -> str | None:
     try:
-        if path.is_symlink():
-            return None
-        st = path.stat()
+        st = path.lstat()
     except OSError:
         return None
     if not stat.S_ISREG(st.st_mode) or not 0 < st.st_size <= MAX_SKILL_MARKDOWN_CHARS * 4:
         return None
     key = path
-    identity = _skill_identity(st)
+    identity = _file_identity(st)
     with _MTIME_CACHE_LOCK:
         hit = _SKILL_TEXT_CACHE.get(key)
         if hit is not None and hit[0] == identity and isinstance(hit[1], str):
             return hit[1]
     try:
-        # Read only one bounded regular file, even if it changed after discovery.
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-        with os.fdopen(os.open(path, flags), "rb") as stream:
-            opened = os.fstat(stream.fileno())
-            if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(st, opened):
-                return None
-            text = stream.read(MAX_SKILL_MARKDOWN_CHARS * 4 + 1).decode("utf-8")
+        text = _read_regular(path, st, MAX_SKILL_MARKDOWN_CHARS * 4 + 1)
         if not text.strip() or len(text) > MAX_SKILL_MARKDOWN_CHARS:
             return None
     except (OSError, UnicodeError):
@@ -291,17 +250,7 @@ def read_text_mtime_cached(path: Path) -> str | None:
 
 
 def normalize_person_key(raw_key: str) -> str:
-    clean = (raw_key or "").strip()
-    if not clean or clean.lower() in {"owner", "eigenaar", "gezinshoofd"}:
-        return "owner"
-    if clean.startswith("owner-") or clean == "dashboard:owner":
-        return "owner"
-    slug = re.sub(r"[^a-z0-9_:-]+", "_", clean.lower()).strip("_:")
-    if not slug or slug == "owner":
-        return "owner"
-    if not slug.startswith("person:"):
-        slug = f"person:{slug}"
-    return slug[:72]
+    return engine().working_person_key(raw_key or "")
 
 
 def resolve_principal_person_key(principal_id: str, mp_dir: Path) -> str | None:
@@ -347,15 +296,15 @@ def resolve_principal_person_key(principal_id: str, mp_dir: Path) -> str | None:
 def guest_file_blocks_private_view(path: Path, group: str, flag: str) -> bool:
     """Optional before setup. A damaged or unreadable switch grants no access."""
     try:
-        mode = path.lstat().st_mode
+        info = path.lstat()
     except FileNotFoundError:
         return False
     except OSError:
         return True
-    if not stat.S_ISREG(mode):
+    if not stat.S_ISREG(info.st_mode):
         return True
     try:
-        doc = json.loads(path.read_text(encoding="utf-8"))
+        doc = json.loads(_read_regular(path, info))
     except (OSError, ValueError, RecursionError):
         return True
     if not isinstance(doc, dict):
@@ -388,42 +337,15 @@ class HermesWorkingMemoryStore:
     # Working Memory (2 compact cards)
     # ------------------------------------------------------------------
 
-    def _default_memory_doc(self) -> dict[str, Any]:
-        return {
-            "contract": "EvaHermesWorkingMemory/v1",
-            "updated_at": _utc_now_iso(),
-            "environment_and_active_jobs": [],
-            "person_preferences": {},
-        }
-
     def load_working_memory(self) -> dict[str, Any]:
         raw = read_json_mtime_cached(self.memory_file)
         if not isinstance(raw, dict):
-            return self._default_memory_doc()
-        env_raw = raw.get("environment_and_active_jobs")
-        env_items = [
-            str(x).strip()
-            for x in (env_raw if isinstance(env_raw, list) else [])
-            if isinstance(x, str) and str(x).strip()
-        ][:MAX_ENV_CARD_ITEMS]
-        prefs_raw = raw.get("person_preferences")
-        prefs: dict[str, list[str]] = {}
-        if isinstance(prefs_raw, dict):
-            for k, v in prefs_raw.items():
-                if not isinstance(k, str) or not isinstance(v, list):
-                    continue
-                pkey = normalize_person_key(k)
-                cleaned_v = [
-                    str(item).strip()
-                    for item in v
-                    if isinstance(item, str) and str(item).strip()
-                ][:MAX_PERSON_CARD_ITEMS]
-                if cleaned_v:
-                    prefs[pkey] = cleaned_v
+            raw = {}
+        env, prefs = engine().working_cards(raw, MAX_ENV_CARD_ITEMS, MAX_PERSON_CARD_ITEMS)
         return {
             "contract": "EvaHermesWorkingMemory/v1",
             "updated_at": str(raw.get("updated_at") or _utc_now_iso()),
-            "environment_and_active_jobs": env_items,
+            "environment_and_active_jobs": env,
             "person_preferences": prefs,
         }
 
@@ -433,95 +355,19 @@ class HermesWorkingMemoryStore:
         encoded = (json.dumps(doc, indent=2, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
         write_private_state(self.memory_file, encoded)
 
-    @staticmethod
-    def _joined_chars(items: list[str]) -> int:
-        return sum(len(x) for x in items) + max(0, len(items) - 1) * 3
-
-    def _mutate_card_items(
-        self,
-        existing: list[str],
-        *,
-        operation: str,
-        entry_text: str,
-        match_or_replace: str,
-        max_chars: int,
-        max_items: int,
-    ) -> tuple[bool, list[str], str]:
-        clean_entry = re.sub(r"\s+", " ", (entry_text or "")).strip()
-        clean_match = re.sub(r"\s+", " ", (match_or_replace or "")).strip().lower()
-        if clean_entry and _contains_raw_secret(clean_entry):
-            return False, existing, "Geweigerd: sla nooit ruwe API-sleutels, tokens of wachtwoorden op in het werkgeheugen (gebruik de kluis)."
-
-        items = list(existing)
-        if operation == "verwijder_regel":
-            target = clean_match or clean_entry.lower()
-            if not target:
-                return False, existing, "Geef een zoekterm of tekst op om een regel uit de kaart te verwijderen."
-            kept = [x for x in items if target not in x.lower()]
-            if len(kept) == len(items):
-                return False, existing, f"Geen regel gevonden met '{target[:60]}'."
-            return True, kept, f"{len(items) - len(kept)} regel(s) opgeschoond."
-
-        if operation == "vervang_hele_kaart":
-            raw_lines = [
-                re.sub(r"\s+", " ", ln.lstrip("-*• ").strip())
-                for ln in (entry_text or "").splitlines()
-                if ln.strip()
-            ]
-            deduped: list[str] = []
-            seen: set[str] = set()
-            for ln in raw_lines[:max_items]:
-                if _contains_raw_secret(ln):
-                    return False, existing, "Geweigerd: ruwe secret gedetecteerd."
-                if ln.lower() not in seen:
-                    seen.add(ln.lower())
-                    deduped.append(ln)
-            used = self._joined_chars(deduped)
-            if used > max_chars:
-                return (
-                    False,
-                    existing,
-                    f"Kaart overschrijdt de limiet ({used}/{max_chars} tekens). Maak de punten compacter.",
-                )
-            return True, deduped, f"Kaart vervangen ({len(deduped)} regels, {used}/{max_chars} tekens)."
-
-        # Default: voeg_toe_of_werk_bij
-        if not clean_entry:
-            return False, existing, "Geef een concrete tekst op voor het werkgeheugen."
-
-        replaced = False
-        topic_prefix = clean_entry.split(":", 1)[0].strip().lower() if ":" in clean_entry else ""
-        new_items: list[str] = []
-        for cur in items:
-            cur_low = cur.lower()
-            cur_prefix = cur.split(":", 1)[0].strip().lower() if ":" in cur else ""
-            if not replaced and (
-                (clean_match and clean_match in cur_low)
-                or (topic_prefix and len(topic_prefix) >= 4 and cur_prefix == topic_prefix)
-                or cur_low == clean_entry.lower()
-            ):
-                new_items.append(clean_entry)
-                replaced = True
-            else:
-                new_items.append(cur)
-        if not replaced:
-            if len(new_items) >= max_items:
-                return (
-                    False,
-                    existing,
-                    f"Kaart telt al het maximum van {max_items} regels. Verwijder of bundel eerst afgeronde punten.",
-                )
-            new_items.append(clean_entry)
-
-        used = self._joined_chars(new_items)
-        if used > max_chars:
-            return (
-                False,
-                existing,
-                f"Limiet bereikt ({used}/{max_chars} tekens). Schoon eerst afgeronde klussen op of formuleer korter.",
-            )
-        verb = "bijgewerkt" if replaced else "toegevoegd"
-        return True, new_items, f"Werkgeheugen {verb} ({used}/{max_chars} tekens in gebruik)."
+    def _edit_card(
+        self, person: str | None, operation: str, entry: str, match: str,
+    ) -> dict[str, Any]:
+        limits = (
+            (MAX_ENV_CARD_ITEMS, MAX_ENV_CARD_CHARS) if person is None
+            else (MAX_PERSON_CARD_ITEMS, MAX_PERSON_CARD_CHARS)
+        )
+        with self._lock:
+            doc = self.load_working_memory()
+            result = engine().working_edit(doc, operation, entry or "", match or "", limits, _contains_raw_secret, person)
+            if result["ok"]:
+                self._save_working_memory_unlocked(doc)
+            return result
 
     def update_environment_card(
         self,
@@ -530,29 +376,7 @@ class HermesWorkingMemoryStore:
         entry_text: str = "",
         match_or_replace: str = "",
     ) -> dict[str, Any]:
-        with self._lock:
-            doc = self.load_working_memory()
-            ok, updated, msg = self._mutate_card_items(
-                doc["environment_and_active_jobs"],
-                operation=operation,
-                entry_text=entry_text,
-                match_or_replace=match_or_replace,
-                max_chars=MAX_ENV_CARD_CHARS,
-                max_items=MAX_ENV_CARD_ITEMS,
-            )
-            if ok:
-                doc["environment_and_active_jobs"] = updated
-                self._save_working_memory_unlocked(doc)
-            used = self._joined_chars(doc["environment_and_active_jobs"])
-            return {
-                "ok": ok,
-                "card": "environment_and_active_jobs",
-                "items": doc["environment_and_active_jobs"],
-                "used_chars": used,
-                "max_chars": MAX_ENV_CARD_CHARS,
-                "summary_nl": msg,
-                "message_nl": msg,
-            }
+        return self._edit_card(None, operation, entry_text, match_or_replace)
 
     def update_person_card(
         self,
@@ -562,76 +386,12 @@ class HermesWorkingMemoryStore:
         entry_text: str = "",
         match_or_replace: str = "",
     ) -> dict[str, Any]:
-        pkey = normalize_person_key(person_key)
-        with self._lock:
-            doc = self.load_working_memory()
-            prefs = dict(doc.get("person_preferences") or {})
-            cur_list = list(prefs.get(pkey) or [])
-            ok, updated, msg = self._mutate_card_items(
-                cur_list,
-                operation=operation,
-                entry_text=entry_text,
-                match_or_replace=match_or_replace,
-                max_chars=MAX_PERSON_CARD_CHARS,
-                max_items=MAX_PERSON_CARD_ITEMS,
-            )
-            if ok:
-                if updated:
-                    prefs[pkey] = updated
-                else:
-                    prefs.pop(pkey, None)
-                doc["person_preferences"] = prefs
-                self._save_working_memory_unlocked(doc)
-            final_list = list(prefs.get(pkey) or [])
-            used = self._joined_chars(final_list)
-            return {
-                "ok": ok,
-                "card": "person_preferences",
-                "person_key": pkey,
-                "items": final_list,
-                "used_chars": used,
-                "max_chars": MAX_PERSON_CARD_CHARS,
-                "summary_nl": msg,
-                "message_nl": msg,
-            }
+        return self._edit_card(person_key or "owner", operation, entry_text, match_or_replace)
 
     def status_snapshot(self, *, person_key: str | None = None) -> dict[str, Any]:
-        doc = self.load_working_memory()
-        env_items = doc["environment_and_active_jobs"]
-        prefs = doc["person_preferences"]
-        if person_key is not None:
-            pkey = normalize_person_key(person_key)
-            scoped_prefs = {pkey: list(prefs.get(pkey) or [])}
-        else:
-            scoped_prefs = prefs
-        skills = self.list_skills()
-        return {
-            "ok": True,
-            "contract": "EvaHermesWorkingMemory/v1",
-            "environment_and_active_jobs": {
-                "items": env_items,
-                "used_chars": self._joined_chars(env_items),
-                "max_chars": MAX_ENV_CARD_CHARS,
-            },
-            "person_preferences": {
-                k: {
-                    "items": v,
-                    "used_chars": self._joined_chars(v),
-                    "max_chars": MAX_PERSON_CARD_CHARS,
-                }
-                for k, v in scoped_prefs.items()
-            },
-            "skills_count": len(skills),
-            "skills": skills,
-            "summary_nl": (
-                f"Werkgeheugen geladen ({len(env_items)} klus/omgevingsregels, "
-                f"{len(skills)} herbruikbare skills)."
-            ),
-        }
-
-    # ------------------------------------------------------------------
-    # Self-Learning On-Demand Skills Library (`agentskills.io` `SKILL.md` + legacy `*.md`)
-    # ------------------------------------------------------------------
+        return engine().working_status(
+            self.load_working_memory(), self.list_skills(), MAX_ENV_CARD_CHARS, MAX_PERSON_CARD_CHARS, person_key,
+        )
 
     def _resolve_skill_md_path(self, sid: str) -> Path | None:
         if not isinstance(sid, str) or not _SKILL_ID_RE.fullmatch(sid):
@@ -656,21 +416,23 @@ class HermesWorkingMemoryStore:
     def _discover_dropin_skill_dirs(self) -> dict[str, dict[str, Any]]:
         """Mtime-cached discovery of drop-in open-source `learned-skills/<slug>/SKILL.md` directories."""
         try:
-            if self.skills_dir.is_symlink() or not self.skills_dir.is_dir():
+            dir_st = self.skills_dir.lstat()
+            if not stat.S_ISDIR(dir_st.st_mode):
                 return {}
-            dir_st = self.skills_dir.stat()
             subdirs: list[tuple[str, Path, os.stat_result]] = []
             for child in sorted(self.skills_dir.iterdir(), key=lambda p: p.name):
                 name = child.name
-                if not _SKILL_ID_RE.fullmatch(name) or child.is_symlink() or not child.is_dir():
+                if not _SKILL_ID_RE.fullmatch(name):
                     continue
-                skill_md = child / "SKILL.md"
-                if skill_md.is_symlink() or not skill_md.is_file():
+                try:
+                    if not stat.S_ISDIR(child.lstat().st_mode):
+                        continue
+                    skill_md = child / "SKILL.md"
+                    st = skill_md.lstat()
+                except (FileNotFoundError, NotADirectoryError):
                     continue
-                st = skill_md.stat()
-                if st.st_size <= 0 or st.st_size > MAX_SKILL_MARKDOWN_CHARS * 4:
-                    continue
-                subdirs.append((name, skill_md, st))
+                if stat.S_ISREG(st.st_mode) and 0 < st.st_size <= MAX_SKILL_MARKDOWN_CHARS * 4:
+                    subdirs.append((name, skill_md, st))
         except OSError:
             return {}
 
@@ -679,7 +441,7 @@ class HermesWorkingMemoryStore:
 
         sig = (
             dir_st.st_mtime_ns,
-            tuple((name, _skill_identity(info)) for name, _, info in subdirs),
+            tuple((name, _file_identity(info)) for name, _, info in subdirs),
         )
         cache_key = str(self.skills_dir)
         with _MTIME_CACHE_LOCK:
@@ -697,44 +459,24 @@ class HermesWorkingMemoryStore:
             if _contains_raw_secret(raw_text):
                 continue
             fm, body = parse_skill_md_frontmatter(raw_text)
-            if _skill_doc_contains_raw_secret(raw_text, fm):
+            if fm and _mapping_contains_raw_secret(fm):
                 continue
-            title_val = fm.get("title")
-            name_val = fm.get("name")
-            desc_val = fm.get("description")
-            title_cand = title_val if isinstance(title_val, str) else None
-            name_cand = name_val if isinstance(name_val, str) else None
-            raw_title = (title_cand or name_cand or sid).strip()
-            clean_title = re.sub(r"\s+", " ", raw_title)[:100] or sid
-            raw_desc = desc_val.strip() if isinstance(desc_val, str) else ""
-            if not raw_desc:
-                first_line = next((ln.lstrip("# ").strip() for ln in body.splitlines() if ln.strip()), clean_title)
-                raw_desc = first_line
-            clean_summary = re.sub(r"\s+", " ", raw_desc)[:200] or clean_title
-            raw_trigs = fm.get("triggers")
-            trigs: list[str] = []
-            if isinstance(raw_trigs, list):
-                trigs = [t.strip().lower()[:60] for t in raw_trigs[:10] if isinstance(t, str) and t.strip()]
-            elif isinstance(raw_trigs, str):
-                trigs = [t.strip().lower()[:60] for t in re.split(r"[,;\n]+", raw_trigs) if t.strip()][:10]
-            if not trigs:
-                trigs = [
-                    w for w in re.split(r"\W+", f"{clean_title} {clean_summary}".lower())
-                    if len(w) >= 3 and w not in _STOPWORDS_NL
-                ][:5]
-            if (
-                _contains_raw_secret(clean_title)
-                or _contains_raw_secret(clean_summary)
-                or any(_contains_raw_secret(t) for t in trigs)
-            ):
+            title, name, desc = fm.get("title"), fm.get("name"), fm.get("description")
+            fields = engine().working_skill_fields(
+                (title if isinstance(title, str) else "") or (name if isinstance(name, str) else "") or sid,
+                desc if isinstance(desc, str) else "", body, sid, fm.get("triggers"), True,
+                _STOPWORDS_NL, _contains_raw_secret,
+            )
+            if fields is None:
                 continue
+            clean_title, clean_summary, trigs = fields
             ver_raw = fm.get("version", 1)
             version = int(ver_raw) if isinstance(ver_raw, int) and not isinstance(ver_raw, bool) and ver_raw >= 1 else 1
             updated_iso = datetime.fromtimestamp(info.st_mtime_ns / 1_000_000_000, tz=UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
             discovered[sid] = {
                 "skill_id": sid,
                 "title": clean_title,
-                "triggers": list(dict.fromkeys(trigs)),
+                "triggers": trigs,
                 "summary": clean_summary,
                 "version": version,
                 "usage_count": 0,
@@ -789,28 +531,7 @@ class HermesWorkingMemoryStore:
         write_private_state(self.skills_index_file, encoded)
 
     def list_skills(self) -> list[dict[str, Any]]:
-        return self._listed_skills(self._load_skills_index())
-
-    @staticmethod
-    def _listed_skills(skills_map: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
-        rows = sorted(
-            skills_map.values(),
-            key=lambda x: str(x.get("updated_at") or ""),
-            reverse=True,
-        )
-        return [
-            {
-                "skill_id": str(r.get("skill_id") or ""),
-                "title": str(r.get("title") or ""),
-                "triggers": list(r.get("triggers") or []),
-                "summary": str(r.get("summary") or ""),
-                "version": int(r.get("version") or 1),
-                "usage_count": int(r.get("usage_count") or 0),
-                "updated_at": str(r.get("updated_at") or ""),
-            }
-            for r in rows
-            if r.get("skill_id")
-        ]
+        return engine().working_list(self._load_skills_index())
 
     def save_skill(
         self,
@@ -822,8 +543,6 @@ class HermesWorkingMemoryStore:
         content_md: str,
     ) -> dict[str, Any]:
         sid = skill_id if skill_id else _slugify_skill_id(title)
-        clean_title = re.sub(r"\s+", " ", (title or sid)).strip()[:100]
-        clean_summary = re.sub(r"\s+", " ", (summary or clean_title)).strip()[:200]
         clean_md = (content_md or "").strip()
         if not _SKILL_ID_RE.fullmatch(sid) or not clean_md:
             return {"ok": False, "message_nl": "Geef een naam van 1 tot 64 tekens en een concreet stappenplan op."}
@@ -832,29 +551,15 @@ class HermesWorkingMemoryStore:
                 "ok": False,
                 "message_nl": f"Skill-inhoud is te groot ({len(clean_md)}/{MAX_SKILL_MARKDOWN_CHARS} tekens). Houd het recept compact.",
             }
-        if isinstance(triggers, str):
-            raw_trigs = [t.strip() for t in re.split(r"[,;\n]+", triggers) if t.strip()]
-        else:
-            raw_trigs = [str(t).strip() for t in triggers if str(t).strip()]
-        if (
-            _skill_doc_contains_raw_secret(clean_md)
-            or _contains_raw_secret(clean_summary)
-            or _contains_raw_secret(clean_title)
-            or any(_contains_raw_secret(t) for t in raw_trigs)
-        ):
+        fields = engine().working_skill_fields(
+            title or sid, summary or "", "", sid, triggers, False, _STOPWORDS_NL, _contains_raw_secret,
+        )
+        if fields is None or _skill_doc_contains_raw_secret(clean_md):
             return {
                 "ok": False,
                 "message_nl": "Geweigerd: sla geen ruwe wachtwoorden of API-sleutels op in een skill (verwijs naar het kluis-ID).",
             }
-        norm_trigs: list[str] = []
-        seen_t: set[str] = set()
-        for t in raw_trigs[:10]:
-            tl = t.lower()[:60]
-            if tl and tl not in seen_t:
-                seen_t.add(tl)
-                norm_trigs.append(tl)
-        if not norm_trigs:
-            norm_trigs = [w for w in re.split(r"\W+", clean_title.lower()) if len(w) >= 3 and w not in _STOPWORDS_NL][:5]
+        clean_title, clean_summary, norm_trigs = fields
 
         with self._lock:
             skills_map = self._load_skills_index()
@@ -934,13 +639,15 @@ class HermesWorkingMemoryStore:
             skills_map = self._load_skills_index()
             meta = skills_map.get(target.lower()) or skills_map.get(sid_candidate)
             if meta is None:
-                matches = self.match_skills_for_text(target, limit=1, max_chars_per_skill=MAX_SKILL_MARKDOWN_CHARS)
+                matches = self.match_skills_for_text(
+                    target, limit=1, max_chars_per_skill=MAX_SKILL_MARKDOWN_CHARS, _skills_map=skills_map,
+                )
                 if matches:
                     meta = skills_map.get(matches[0]["skill_id"])
             if meta is None:
                 return {
                     "ok": False,
-                    "available_skills": [s["skill_id"] for s in self.list_skills()[:16]],
+                    "available_skills": [s["skill_id"] for s in engine().working_list(skills_map)[:16]],
                     "message_nl": f"Geen skill gevonden voor '{target[:60]}'.",
                 }
             sid = str(meta["skill_id"])
@@ -990,26 +697,16 @@ class HermesWorkingMemoryStore:
         msg = f"Skill '{removed.get('title', target_id)}' verwijderd."
         return {"ok": True, "removed_skill_id": target_id, "summary_nl": msg, "message_nl": msg}
 
-    @staticmethod
-    def _compact_catalog_line(skills: list[dict[str, Any]]) -> str:
-        if not skills:
-            return ""
-        parts = []
-        for s in skills:
-            trigs = ", ".join((s.get("triggers") or [])[:3])
-            parts.append(f"{s['skill_id']} ({s['title']}{': ' + trigs if trigs else ''})")
-        return (
-            "Zelfgeleerde on-demand Skills-bibliotheek (laad volledig stappenplan alleen wanneer nodig via "
-            "`beheer_werkgeheugen_en_skills(actie='laad_skill', doel_of_skill_id=...)`): "
-            + " ; ".join(parts)
-        )
-
     def iter_prompt_skill_lines(self, query_text: str) -> Iterator[str]:
         """Use one index snapshot for the catalog and this turn's on-demand matches."""
         skills_map = self._load_skills_index()
-        catalog = self._compact_catalog_line(self._listed_skills(skills_map)[:12])
+        catalog = engine().working_catalog(skills_map)
         if catalog:
-            yield catalog
+            yield (
+                "Zelfgeleerde on-demand Skills-bibliotheek (laad volledig stappenplan alleen wanneer nodig via "
+                "`beheer_werkgeheugen_en_skills(actie='laad_skill', doel_of_skill_id=...)`): "
+                + catalog
+            )
         for match in self.match_skills_for_text(
             query_text, limit=2, max_chars_per_skill=1500, _skills_map=skills_map,
         ):
@@ -1026,65 +723,21 @@ class HermesWorkingMemoryStore:
         max_chars_per_skill: int = 1600,
         _skills_map: dict[str, dict[str, Any]] | None = None,
     ) -> list[dict[str, Any]]:
-        """Fast `<0.2ms` mtime-cached trigger matcher; loads `.md` ONLY for genuinely matching skills."""
-        q_low = (query_text or "").strip().lower()
-        if len(q_low) < 4:
-            return []
-        q_tokens = {
-            w
-            for w in re.split(r"\W+", q_low)
-            if len(w) >= 3 and w not in _STOPWORDS_NL
-        }
-        if not q_tokens:
-            return []
-
-        skills_map = self._load_skills_index() if _skills_map is None else _skills_map
-        if not skills_map:
-            return []
-
-        scored: list[tuple[int, dict[str, Any]]] = []
-        for sid, meta in skills_map.items():
-            score = 0
-            title_low = str(meta.get("title") or "").lower()
-            summary_low = str(meta.get("summary") or "").lower()
-            sid_words = set(re.split(r"[_-]+", sid.lower()))
-            if sid in q_low and (len(sid) >= 3 or re.search(rf"\b{re.escape(sid)}\b", q_low)):
-                score += 80
-            if title_low and len(title_low) >= 4 and title_low in q_low:
-                score += 70
-            for trig in meta.get("triggers") or []:
-                trig_low = str(trig).strip().lower()
-                if not trig_low:
-                    continue
-                if trig_low in q_low and (len(trig_low) >= 3 or re.search(rf"\b{re.escape(trig_low)}\b", q_low)):
-                    score += 45 if " " in trig_low else 30
-                else:
-                    trig_toks = {w for w in re.split(r"\W+", trig_low) if len(w) >= 3 and w not in _STOPWORDS_NL}
-                    overlap = len(q_tokens & trig_toks)
-                    if overlap >= 2:
-                        score += overlap * 18
-            hay_toks = (
-                {w for w in re.split(r"\W+", f"{title_low} {summary_low}") if len(w) >= 3 and w not in _STOPWORDS_NL}
-                | sid_words
-            )
-            score += len(q_tokens & hay_toks) * 12
-            if score >= 28:
-                scored.append((score, meta))
-
-        if not scored:
-            return []
-        scored.sort(key=lambda pair: (-pair[0], str(pair[1].get("updated_at") or "")))
+        """Only open the Markdown files selected by the native ranker."""
+        scored = engine().working_rank(
+            query_text or "", max(1, limit), _STOPWORDS_NL, self._load_skills_index, _skills_map,
+        )
         results: list[dict[str, Any]] = []
-        for score, meta in scored[: max(1, limit)]:
+        for score, meta in scored:
             sid = str(meta["skill_id"])
             md_path = self._resolve_skill_md_path(sid)
             if md_path is None:
                 continue
             md = (read_text_mtime_cached(md_path) or "").strip()
-            if not md or _skill_doc_contains_raw_secret(md):
+            if not md or _contains_raw_secret(md):
                 continue
-            _, body = parse_skill_md_frontmatter(md)
-            if not body.strip():
+            fm, body = parse_skill_md_frontmatter(md)
+            if (fm and _mapping_contains_raw_secret(fm)) or not body.strip():
                 continue
             results.append(
                 {
@@ -1112,32 +765,7 @@ def render_prompt_prefix_working_memory(*, mp_dir: Path, principal_id: str, audi
     if not isinstance(raw, dict):
         return ""
 
-    sections: list[str] = []
-    if person_key == "owner":
-        env_raw = raw.get("environment_and_active_jobs")
-        if isinstance(env_raw, list):
-            env_lines = [str(x).strip()[:280] for x in env_raw[:MAX_ENV_CARD_ITEMS] if isinstance(x, str) and str(x).strip()]
-            if env_lines:
-                sections.append(
-                    "Kaart 1 — Omgeving & lopende klussen (door jou zelf actueel gehouden via `beheer_werkgeheugen_en_skills`):\n"
-                    + "\n".join(f"  - {ln}" for ln in env_lines)
-                )
-
-    prefs_map = raw.get("person_preferences")
-    if isinstance(prefs_map, dict):
-        person_list = prefs_map.get(person_key)
-        if isinstance(person_list, list):
-            pref_lines = [
-                str(x).strip()[:240]
-                for x in person_list[:MAX_PERSON_CARD_ITEMS]
-                if isinstance(x, str) and str(x).strip()
-            ]
-            if pref_lines:
-                sections.append(
-                    f"Kaart 2 — Werkvoorkeuren voor deze persoon ({person_key}, strikt persoonlijk):\n"
-                    + "\n".join(f"  - {ln}" for ln in pref_lines)
-                )
-
+    sections = engine().working_prefix(raw, person_key, MAX_ENV_CARD_ITEMS, MAX_PERSON_CARD_ITEMS)
     if not sections:
         return ""
-    return "Parate Hermes-werkgeheugenkaarten (stabiel prefix):\n" + "\n".join(sections) + "\n\n"
+    return "Parate werkgeheugenkaarten (stabiel prefix):\n" + sections + "\n\n"

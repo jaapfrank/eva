@@ -15,8 +15,8 @@ Exposes:
 from __future__ import annotations
 
 import asyncio
-import base64
 from dataclasses import dataclass
+from datetime import UTC, datetime
 import json
 import os
 from pathlib import Path
@@ -29,6 +29,7 @@ from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 
 from eva.adapters.local_tokenizer import native_text
+from eva.application.task_runtime import engine
 from eva.adapters.api.dashboard_access import DashboardAccess
 from eva.adapters.api.dashboard_conversation import grounded_reply_wire, record_conversation_failure
 from eva.adapters.api.dashboard_voice import DashboardVoice
@@ -227,6 +228,10 @@ def __getattr__(name: str) -> str:
 _StageQueue = SimpleQueue[dict[str, Any] | None]
 
 
+def _private_reply(body: Any) -> JSONResponse:
+    return JSONResponse(body, headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
+
+
 def _stage_stream(
     produce: Callable[[_StageQueue], None], *, vision: bool = False,
     shield_notice: Callable[[], dict[str, Any] | None] | None = None,
@@ -263,6 +268,40 @@ def _stage_stream(
     )
 
 
+def _viewer_state(mgr: HoloStageManager, viewer: _StageViewer, mode: StageFormFactor,
+                  *, redacted: bool = False) -> dict[str, Any]:
+    return mgr.build_stage_state(
+        viewer_kind="ambient_stage" if redacted else viewer.kind, viewer_label=viewer.label,
+        form_factor=mode, allow_owner_voice=viewer.allow_owner_voice and not redacted,
+    )
+
+
+def _record_stage_observation(ledger: Any, mgr: HoloStageManager, viewer: _StageViewer, mode: StageFormFactor,
+                              effects: list[str], latency_ms: float, *, shield: bool, model: bool,
+                              speaker: dict[str, Any] | None = None, principal: str | None = None) -> None:
+    if ledger is None:
+        return
+    try:
+        if effects:
+            ledger.record_reflex_hit(latency_ms=latency_ms)
+        if shield:
+            return
+        if not principal:
+            try:
+                active = mgr.biometrics.speaker._active_household_map(datetime.now(UTC).replace(microsecond=0))
+            except Exception:
+                active = {}
+            principal = engine().stage_select_member(
+                active, speaker, viewer.kind == "owner" or viewer.allow_owner_voice,
+                viewer.kind == "private_stage" and mode == "pocket",
+            )
+        if principal:
+            ledger.record_turn(principal_id=principal, channel="holostage", used_model=model)
+    except Exception:
+        # Optional diagnostics cannot interrupt the current turn.
+        pass
+
+
 def _owner_stage_stream(
     runtime: Any, mgr: HoloStageManager, viewer: _StageViewer, mode: StageFormFactor,
     *, prompt: str, speaker_text: str, effects: list[str], obs_ledger: Any,
@@ -287,14 +326,6 @@ def _owner_stage_stream(
                     mgr.clear_ephemeral_visual_context()
             return interrupted
 
-    def stage(*, redacted: bool = False) -> dict[str, Any]:
-        return mgr.build_stage_state(
-            viewer_kind="ambient_stage" if redacted else viewer.kind,
-            viewer_label=viewer.label,
-            form_factor=mode,
-            allow_owner_voice=viewer.allow_owner_voice and not redacted,
-        )
-
     def shield_notice() -> dict[str, Any] | None:
         if not blocked():
             return None
@@ -303,7 +334,7 @@ def _owner_stage_stream(
             + ("Het antwoord en de cameracontext zijn direct afgeschermd." if vision
                else "Het persoonlijke antwoord is direct afgeschermd.")
         )
-        return {"type": "final", "text": message, "shield_interrupted": True, "stage": stage(redacted=True)}
+        return {"type": "final", "text": message, "shield_interrupted": True, "stage": _viewer_state(mgr, viewer, mode, redacted=True)}
 
     def produce(queue: _StageQueue) -> None:
         started = time.monotonic()
@@ -332,7 +363,7 @@ def _owner_stage_stream(
                 if speaker_match is not None:
                     queue.put({"type": "speaker_candidate", "match": speaker_match})
                 if effects:
-                    initial = stage()
+                    initial = _viewer_state(mgr, viewer, mode)
                     if blocked(initial):
                         return
                     queue.put({"type": "stage_state", "effects": effects, "stage": initial})
@@ -348,7 +379,7 @@ def _owner_stage_stream(
                     eva_text=reply.text, speaker_text=speaker_text, privacy_level="private_household",
                 )
                 speak(chunker.flush())
-                final_stage = stage()
+                final_stage = _viewer_state(mgr, viewer, mode)
                 if not blocked(final_stage):
                     queue.put({"type": "final", "text": reply.text, "reply": grounded_reply_wire(reply),
                                "stage": final_stage})
@@ -379,6 +410,12 @@ def install_dashboard_holostage(
     voice_config: DashboardVoice | None = None,
 ) -> None:
     _ = voice_config
+
+    def admitted_post(request: Request) -> tuple[HoloStageManager, _StageViewer]:
+        mgr = _resolve_holostage_manager(runtime)
+        viewer = _authenticate_stage_viewer(request, access=access, runtime=runtime, mgr=mgr)
+        _enforce_post_csrf_and_framing(request, used_cookie=viewer.used_cookie)
+        return mgr, viewer
 
     @app.get("/internal/v1/dashboard/holostage")
     def holostage_page(request: Request) -> HTMLResponse:
@@ -413,19 +450,14 @@ def install_dashboard_holostage(
         if grant is None:
             raise HTTPException(status_code=401, detail="Schermkoppeling is ongeldig of ingetrokken")
 
-        resp = JSONResponse(
-            {
-                "contract": "EvaHoloStageSession/v1",
-                "grant_id": grant["grant_id"],
-                "form_factor": grant["form_factor"],
-                "label": grant["label"],
-            },
-            headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
-        )
+        resp = _private_reply({
+            "contract": "EvaHoloStageSession/v1", "grant_id": grant["grant_id"],
+            "form_factor": grant["form_factor"], "label": grant["label"],
+        })
         is_https = (
-            (request.url.scheme == "https")
-            or (request.headers.get("x-forwarded-proto", "").lower() == "https")
-            or (request.headers.get("x-holostage-https") == "1")
+            request.url.scheme == "https"
+            or request.headers.get("x-forwarded-proto", "").lower() == "https"
+            or request.headers.get("x-holostage-https") == "1"
         )
         resp.set_cookie(
             key=_COOKIE_NAME,
@@ -486,10 +518,7 @@ def install_dashboard_holostage(
                 status_code=403,
                 detail="Privéschild is actief: live eigenaarsspraak is tijdelijk afgeschermd",
             )
-        return JSONResponse(
-            {"voice_allowed": True, "viewer_kind": viewer.kind, "label": viewer.label},
-            headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
-        )
+        return _private_reply({"voice_allowed": True, "viewer_kind": viewer.kind, "label": viewer.label})
 
     @app.get("/internal/v1/dashboard/holostage/state")
     async def holostage_state(request: Request, mode: str = "cockpit") -> JSONResponse:
@@ -501,12 +530,7 @@ def install_dashboard_holostage(
         can_include_obs = viewer.kind == "owner" and _has_explicit_owner_authority(access, runtime)
 
         def _build_sync() -> dict[str, Any]:
-            payload = mgr.build_stage_state(
-                viewer_kind=viewer.kind,
-                viewer_label=viewer.label,
-                form_factor=req_mode,
-                allow_owner_voice=viewer.allow_owner_voice,
-            )
+            payload = _viewer_state(mgr, viewer, req_mode)
             if can_include_obs:
                 obs_ledger = getattr(runtime, "_household_observation", None)
                 if obs_ledger is not None:
@@ -517,18 +541,12 @@ def install_dashboard_holostage(
                         payload["household_observation_summary"] = None
             return payload
 
-        body = await asyncio.to_thread(_build_sync)
-        return JSONResponse(
-            body,
-            headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
-        )
+        return _private_reply(await asyncio.to_thread(_build_sync))
 
     @app.post("/internal/v1/dashboard/holostage/speech-audio")
     async def holostage_speech_audio(request: Request) -> Response:
         """Synthesize neural Dutch speech (`FennaNeural`/`ColetteNeural`/`Piper`) for TV Cast & typed stage replies."""
-        mgr = _resolve_holostage_manager(runtime)
-        viewer = _authenticate_stage_viewer(request, access=access, runtime=runtime, mgr=mgr)
-        _enforce_post_csrf_and_framing(request, used_cookie=viewer.used_cookie)
+        admitted_post(request)
         payload = await read_small_json_request(request, 8192, "holostage_speech_audio")
         text = str(payload.get("text") or "").strip() if isinstance(payload, dict) else ""
         if not 1 <= len(text) <= 1500:
@@ -549,16 +567,11 @@ def install_dashboard_holostage(
     @app.post("/internal/v1/dashboard/holostage/stt")
     async def holostage_local_stt(request: Request) -> JSONResponse:
         """Offline local Dutch Vosk STT for HoloStage microphone capture when LiveKit/WebRTC is unavailable."""
-        mgr = _resolve_holostage_manager(runtime)
-        viewer = _authenticate_stage_viewer(request, access=access, runtime=runtime, mgr=mgr)
-        _enforce_post_csrf_and_framing(request, used_cookie=viewer.used_cookie)
+        admitted_post(request)
         payload = await read_small_json_request(request, 524_288, "holostage_stt")
         pcm_b64 = str(payload.get("audio_pcm_b64") or "").strip() if isinstance(payload, dict) else ""
         if not pcm_b64:
-            return JSONResponse(
-                {"ok": True, "transcript": ""},
-                headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
-            )
+            return _private_reply({"ok": True, "transcript": ""})
         stt_daemon = getattr(runtime, "_holostage_local_stt", None)
         if stt_daemon is None:
             from eva.data_paths import runtime_data_dir
@@ -570,16 +583,11 @@ def install_dashboard_holostage(
             except Exception:
                 pass
         result = await asyncio.to_thread(stt_daemon.transcribe_pcm16_b64, pcm_b64)
-        return JSONResponse(
-            result,
-            headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
-        )
+        return _private_reply(result)
 
     @app.post("/internal/v1/dashboard/holostage/action")
     async def holostage_action(request: Request) -> JSONResponse:
-        mgr = _resolve_holostage_manager(runtime)
-        viewer = _authenticate_stage_viewer(request, access=access, runtime=runtime, mgr=mgr)
-        _enforce_post_csrf_and_framing(request, used_cookie=viewer.used_cookie)
+        mgr, viewer = admitted_post(request)
         payload = await read_small_json_request(request, 524_288, "holostage_action")
         if not isinstance(payload, dict):
             raise HTTPException(status_code=422, detail="Ongeldig verzoek")
@@ -592,10 +600,7 @@ def install_dashboard_holostage(
                 MAX_PCM_BYTES, query_or_launch_approved_cast_device, DASHCAST_WEB_RECEIVER_APP_ID,
                 DEFAULT_MEDIA_RECEIVER_APP_ID,
             )
-            state = mgr.build_stage_state(
-                viewer_kind=viewer.kind, viewer_label=viewer.label, form_factor=viewer.form_factor,
-                allow_owner_voice=viewer.allow_owner_voice,
-            )
+            state = _viewer_state(mgr, viewer, viewer.form_factor)
             return message, extra, state
 
         try:
@@ -605,125 +610,47 @@ def install_dashboard_holostage(
         except (ValueError, RuntimeError, TimeoutError, OSError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-        return JSONResponse(
-            {"message": message_nl, "stage": stage_payload, **extra_out},
-            headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
-        )
+        return _private_reply({"message": message_nl, "stage": stage_payload, **extra_out})
 
     @app.post("/internal/v1/dashboard/holostage/turn-stream")
     async def holostage_turn_stream(request: Request) -> StreamingResponse:
         """Fase 4C — Low-latency (~250ms first clause) multimodal turn stream with strict bystander & ambient isolation."""
-        mgr = _resolve_holostage_manager(runtime)
-        viewer = _authenticate_stage_viewer(request, access=access, runtime=runtime, mgr=mgr)
-        _enforce_post_csrf_and_framing(request, used_cookie=viewer.used_cookie)
+        mgr, viewer = admitted_post(request)
         payload = await read_small_json_request(request, 524_288, "holostage_turn")
         if not isinstance(payload, dict):
             raise HTTPException(status_code=422, detail="Ongeldig verzoek")
 
-        raw_text = str(payload.get("text") or "").strip()
-        if not 1 <= len(raw_text) <= 4096:
-            raise HTTPException(status_code=422, detail="Berichttekst moet tussen 1 en 4096 tekens zijn")
         req_mode = _parse_mode(str(payload.get("mode") or viewer.form_factor), viewer.form_factor)
-        pcm_b64 = payload.get("audio_pcm_b64")
+        try:
+            raw_text, pcm = engine().stage_turn_request(payload, viewer.kind in ("owner", "private_stage"), MAX_PCM_BYTES)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+        finally:
+            del payload
+        started = time.monotonic()
+        obs_ledger = getattr(runtime, "_household_observation", None)
 
-        def _prepare_turn_sync() -> tuple[dict[str, Any] | None, bool, list[str], float]:
+        def _prepare_turn_sync() -> tuple[dict[str, Any] | None, bool, list[str], bool]:
             sp_match: dict[str, Any] | None = None
-            if viewer.kind in ("owner", "private_stage") and isinstance(pcm_b64, str) and pcm_b64.strip():
+            if pcm is not None:
                 try:
-                    pcm_bytes = base64.b64decode(pcm_b64, validate=True)
-                    if 6400 <= len(pcm_bytes) <= MAX_PCM_BYTES:
-                        sp_match = mgr.biometrics.observe_voice_pcm(pcm_bytes)
+                    sp_match = mgr.biometrics.observe_voice_pcm(pcm)
                 except Exception:
                     sp_match = None
 
-            sh_active, _ = mgr.biometrics.is_privacy_shield_active()
-            sp_label = (
-                str(sp_match["display_name"])
-                if viewer.kind in ("owner", "private_stage")
-                and isinstance(sp_match, dict)
-                and sp_match.get("status") == "household_voice_candidate"
-                else viewer.label
+            shield, effects, elapsed = engine().stage_effects(mgr, viewer, raw_text, sp_match, False)
+            owner_runtime = (
+                (viewer.kind == "owner" or viewer.allow_owner_voice) and not shield
+                and _has_explicit_owner_authority(access, runtime) and hasattr(runtime, "dashboard_turn")
             )
-            t_fx = time.monotonic()
-            effects = mgr.apply_spoken_stage_side_effects(
-                raw_text,
-                speaker_name=sp_label,
-                allow_private=(viewer.kind in ("owner", "private_stage") and not sh_active),
+            _record_stage_observation(
+                obs_ledger, mgr, viewer, req_mode, effects, elapsed,
+                shield=shield, model=owner_runtime, speaker=sp_match,
             )
-            fx_ms = (time.monotonic() - t_fx) * 1000.0
-            return sp_match, sh_active, effects, fx_ms
+            return sp_match, shield, effects, owner_runtime
 
-        speaker_match, shield_active, side_effects, reflex_ms = await asyncio.to_thread(_prepare_turn_sync)
-
-        can_use_owner_runtime = (
-            (viewer.kind == "owner" or viewer.allow_owner_voice)
-            and _has_explicit_owner_authority(access, runtime)
-            and not shield_active
-            and hasattr(runtime, "dashboard_turn")
-        )
-
-        obs_ledger = getattr(runtime, "_household_observation", None)
-        if obs_ledger is not None:
-            def _record_holostage_obs() -> None:
-                try:
-                    if side_effects:
-                        obs_ledger.record_reflex_hit(latency_ms=reflex_ms)
-                    if shield_active:
-                        return
-                    active_hh_map: dict[str, dict[str, Any]] = {}
-                    try:
-                        from datetime import UTC, datetime
-
-                        active_hh_map = mgr.biometrics.speaker._active_household_map(
-                            datetime.now(UTC).replace(microsecond=0)
-                        )
-                    except Exception:
-                        active_hh_map = {}
-
-                    matched_member: str | None = None
-                    if (
-                        isinstance(speaker_match, dict)
-                        and speaker_match.get("status") == "household_voice_candidate"
-                    ):
-                        raw_mid = str(speaker_match.get("member_id") or "").strip()
-                        if raw_mid in active_hh_map:
-                            matched_member = raw_mid
-                        elif raw_mid:
-                            raw_low = raw_mid.lower()
-                            for cand_id, cand_info in active_hh_map.items():
-                                cand_disp = str(cand_info.get("display_name") or "").strip().lower()
-                                cand_short = cand_id.removeprefix("owner-").removeprefix("family-").lower()
-                                if raw_low in {cand_disp, cand_short}:
-                                    matched_member = cand_id
-                                    break
-                            if matched_member is None and raw_mid.startswith(("owner-", "family-")):
-                                matched_member = raw_mid
-                    elif viewer.kind == "owner" or viewer.allow_owner_voice:
-                        matched_member = next(
-                            (
-                                cid
-                                for cid, cinfo in active_hh_map.items()
-                                if cinfo.get("role") in ("gezinshoofd", "owner") or cid.startswith("owner-")
-                            ),
-                            next(iter(active_hh_map), None),
-                        )
-                    elif viewer.kind == "private_stage" and req_mode == "pocket":
-                        matched_member = next(
-                            (cid for cid in active_hh_map if cid.startswith("family-")),
-                            None,
-                        )
-                    if matched_member is not None:
-                        obs_ledger.record_turn(
-                            principal_id=matched_member,
-                            channel="holostage",
-                            used_model=can_use_owner_runtime,
-                        )
-                except Exception:
-                    pass
-
-            await asyncio.to_thread(_record_holostage_obs)
-
-        if can_use_owner_runtime:
+        speaker_match, shield_active, side_effects, owner_runtime = await asyncio.to_thread(_prepare_turn_sync)
+        if owner_runtime:
             return _owner_stage_stream(
                 runtime, mgr, viewer, req_mode, prompt=raw_text, speaker_text=raw_text,
                 effects=side_effects, obs_ledger=obs_ledger, speaker_match=speaker_match,
@@ -731,14 +658,9 @@ def install_dashboard_holostage(
 
         def _produce_shared_stage_stream(queue: _StageQueue) -> None:
             spoken = native_text().display_shared(mgr, viewer, req_mode, raw_text, side_effects, shield_active)
-            st = mgr.build_stage_state(
-                viewer_kind=viewer.kind,
-                viewer_label=viewer.label,
-                form_factor=req_mode,
-                allow_owner_voice=viewer.allow_owner_voice,
-            )
+            st = _viewer_state(mgr, viewer, req_mode)
             queue.put({"type": "stage_delta", "text": spoken})
-            queue.put({"type": "speech_clause", "text": spoken, "elapsed_ms": 4})
+            queue.put({"type": "speech_clause", "text": spoken, "elapsed_ms": round((time.monotonic() - started) * 1000)})
             queue.put({"type": "stage_state", "effects": side_effects, "stage": st})
             queue.put({"type": "final", "text": spoken, "stage": st})
 
@@ -747,9 +669,7 @@ def install_dashboard_holostage(
     @app.post("/internal/v1/dashboard/holostage/vision-turn", response_model=None)
     async def holostage_vision_turn(request: Request) -> Response:
         """Fase 4B(3) — Zero-retention camera co-pilot (`Eva Ziet Echt Mee`) grounded in Eva's Single Core."""
-        mgr = _resolve_holostage_manager(runtime)
-        viewer = _authenticate_stage_viewer(request, access=access, runtime=runtime, mgr=mgr)
-        _enforce_post_csrf_and_framing(request, used_cookie=viewer.used_cookie)
+        mgr, viewer = admitted_post(request)
 
         if (
             not (viewer.kind == "owner" or viewer.allow_owner_voice)
@@ -777,23 +697,12 @@ def install_dashboard_holostage(
                 detail="Privéschild is actief: camerabeeld wordt niet verwerkt zolang er een omstander aanwezig is",
             )
 
-        raw_b64 = payload.get("image_b64")
-        if not isinstance(raw_b64, str) or not 64 <= len(raw_b64.strip()) <= 1_750_000:
-            raise HTTPException(status_code=422, detail="Ongeldig of te groot camerabeeld")
         try:
-            frame_bytes = base64.b64decode(raw_b64.strip(), validate=True)
-        except Exception as exc:
-            raise HTTPException(status_code=422, detail="Ongeldige base64-afbeelding") from exc
-        if not 64 <= len(frame_bytes) <= 1_250_000:
-            raise HTTPException(status_code=422, detail="Camerabeeld valt buiten de toegestane grootte (max 1.25 MB)")
-
-        media_type = str(payload.get("media_type") or "image/jpeg").strip().lower()
-        if media_type not in ("image/jpeg", "image/png"):
-            raise HTTPException(status_code=422, detail="Alleen JPEG- en PNG-camerabeelden worden ondersteund")
-
-        user_text = str(payload.get("text") or "").strip()[:2000]
-        source_label = str(payload.get("source_label") or "Eva Pocket camera").strip()[:64] or "Eva Pocket camera"
-        context_only = payload.get("context_only") is True
+            frame_bytes, media_type, user_text, source_label, context_only = engine().stage_frame_request(payload)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+        finally:
+            del payload
 
         vision_bridge = getattr(runtime, "_holostage_vision", None)
         if vision_bridge is None or not getattr(vision_bridge, "available", False):
@@ -821,10 +730,9 @@ def install_dashboard_holostage(
         finally:
             frame_bytes = b""
 
-        def _store_and_check_sync() -> tuple[dict[str, Any] | None, list[str], float, dict[str, Any]]:
-            if mgr.biometrics.is_privacy_shield_active()[0]:
-                mgr.clear_ephemeral_visual_context()
-                return None, [], 0.0, {}
+        obs_ledger = getattr(runtime, "_household_observation", None)
+
+        def _store_and_check_sync() -> tuple[dict[str, Any] | None, list[str], dict[str, Any]]:
             try:
                 vis_ctx = mgr.record_ephemeral_visual_context(
                     summary_nl=receipt.summary_nl,
@@ -834,67 +742,33 @@ def install_dashboard_holostage(
                 )
             except PermissionError:
                 mgr.clear_ephemeral_visual_context()
-                return None, [], 0.0, {}
-            t_fx = time.monotonic()
-            effects = (
-                mgr.apply_spoken_stage_side_effects(
-                    user_text,
-                    speaker_name=viewer.label,
-                    allow_private=True,
-                )
-                if user_text
-                else []
+                return None, [], {}
+            shield, effects, elapsed = engine().stage_effects(mgr, viewer, user_text, None, True)
+            if shield:
+                mgr.clear_ephemeral_visual_context()
+                return None, [], {}
+            state = _viewer_state(mgr, viewer, req_mode)
+            _record_stage_observation(
+                obs_ledger, mgr, viewer, req_mode, effects, elapsed,
+                shield=state["privacy_shield"]["active"], model=True,
+                principal=getattr(runtime, "_dashboard_owner_principal_id", None),
             )
-            fx_ms = (time.monotonic() - t_fx) * 1000.0
-            st = mgr.build_stage_state(
-                viewer_kind=viewer.kind,
-                viewer_label=viewer.label,
-                form_factor=req_mode,
-                allow_owner_voice=viewer.allow_owner_voice,
-            )
-            return vis_ctx, effects, fx_ms, st
+            return vis_ctx, effects, state
 
-        vis_ctx, side_effects, reflex_ms, initial_stage = await asyncio.to_thread(_store_and_check_sync)
+        vis_ctx, side_effects, initial_stage = await asyncio.to_thread(_store_and_check_sync)
         if vis_ctx is None:
             raise HTTPException(
                 status_code=403,
                 detail="Privéschild geactiveerd tijdens camerawaarneming — beeldcontext direct gewist",
             )
-
-        obs_ledger = getattr(runtime, "_household_observation", None)
-        if obs_ledger is not None:
-            def _record_vis_obs() -> None:
-                try:
-                    if side_effects:
-                        obs_ledger.record_reflex_hit(latency_ms=reflex_ms)
-                    obs_ledger.record_turn(
-                        principal_id="owner-jaap",
-                        channel="holostage",
-                        used_model=True,
-                    )
-                except Exception:
-                    pass
-
-            await asyncio.to_thread(_record_vis_obs)
-
+        ack = engine().stage_vision_ack(vis_ctx, receipt, initial_stage, side_effects, context_only)
         if context_only:
             if initial_stage["privacy_shield"]["active"] or (
                 await asyncio.to_thread(mgr.biometrics.is_privacy_shield_active)
             )[0]:
                 await asyncio.to_thread(mgr.clear_ephemeral_visual_context)
                 raise HTTPException(status_code=403, detail="Privéschild geactiveerd tijdens camerawaarneming — beeldcontext direct gewist")
-            return JSONResponse(
-                {
-                    "contract": "EvaHoloStageVisionTurn/v1",
-                    "context_only": True,
-                    "observation_id": vis_ctx["observation_id"],
-                    "expires_at": vis_ctx["expires_at"],
-                    "vision_backend": receipt.backend,
-                    "vision_latency_ms": receipt.latency_ms,
-                    "stage": initial_stage,
-                },
-                headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
-            )
+            return _private_reply(ack)
 
         if not hasattr(runtime, "dashboard_turn"):
             raise HTTPException(status_code=503, detail="Eigenaarsgesprek is niet beschikbaar")
@@ -908,15 +782,7 @@ def install_dashboard_holostage(
             runtime, mgr, viewer, req_mode,
             prompt=turn_prompt, speaker_text=user_text or "[Camerabeeld getoond]",
             effects=side_effects, obs_ledger=obs_ledger,
-            vision_ack={
-                "type": "vision_ack",
-                "observation_id": vis_ctx["observation_id"],
-                "expires_at": vis_ctx["expires_at"],
-                "vision_backend": receipt.backend,
-                "vision_latency_ms": receipt.latency_ms,
-                "effects": side_effects,
-                "stage": initial_stage,
-            },
+            vision_ack=ack,
         )
 
 

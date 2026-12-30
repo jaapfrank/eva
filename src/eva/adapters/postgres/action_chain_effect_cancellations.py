@@ -21,7 +21,7 @@ from uuid import UUID
 import sqlalchemy as sa
 from eva.adapters.postgres.scope import _ScopedIds
 
-from eva.adapters.postgres.action_chain_validation_common import select_scoped
+from eva.adapters.postgres.action_chain_validation_common import chain_checkpoint, select_scoped
 
 from eva.adapters.postgres.action_chain_effects import ActionChainEffectConflict
 from eva.adapters.postgres.action_chain_ledger import (
@@ -33,7 +33,6 @@ from eva.adapters.postgres.action_chain_leases import write_action_chain_attenti
 from eva.adapters.postgres.catalog import metadata
 from eva.adapters.postgres.operational_timeline import (
     TimelineScope,
-    operational_checkpoints,
     operational_events,
     transition_timeline_thread,
 )
@@ -116,7 +115,7 @@ class PostgresActionChainEffectCanceller(PostgresActionChainStore):
                 connection, self._scope_value, effect_intent_id, ActionChainEffectCancellationConflict
             )
             chain = self._ledger.load_in_transaction(connection, step_row.plan_id)
-            intent = _intent(intent_row)
+            intent = effect_intent(intent_row, ActionChainEffectCancellationConflict)
             cancellation_owner = self._validate_owner(
                 connection,
                 episode_id=chain.storage_episode_id,
@@ -206,12 +205,7 @@ class PostgresActionChainEffectCanceller(PostgresActionChainStore):
             if intent_update.rowcount != 1 or step_update.rowcount != 1:
                 raise ActionChainEffectCancellationConflict("effect cancellation raced")
 
-            checkpoint = connection.execute(
-                select_scoped(operational_checkpoints, self._scope_value).where(
-                    operational_checkpoints.c.thread_id == operation_id,
-                )
-                .with_for_update()
-            ).one()
+            checkpoint = chain_checkpoint(connection, self._scope_value, operation_id, lock=True)
             cancellation_context = {
                 "binding_verification_evidence_id": str(
                     cancellation_owner.binding_verification_evidence_id
@@ -263,9 +257,6 @@ class PostgresActionChainEffectCanceller(PostgresActionChainStore):
                 chain,
                 attention_row,
                 state="completed",
-                worker_id=None,
-                lease_expires_at=None,
-                not_before=now,
                 now=now,
                 reason="Actie door eigenaar geannuleerd.",
                 root_event_type="ACTION_CHAIN_EFFECT_CANCELLED",
@@ -368,22 +359,7 @@ def validate_action_chain_effect_owner(
         )
         .with_for_update(read=True)
     )
-    binding = connection.execute(
-        sa.select(
-            principal_bindings.c.principal_id,
-            principal_bindings.c.verification_evidence_id,
-            principal_bindings.c.external_subject_sha256,
-            principal_bindings.c.revision,
-            principal_bindings.c.verified_at,
-        )
-        .where(
-            principal_bindings.c.tenant_id == scope.tenant_id,
-            principal_bindings.c.principal_binding_id == principal_binding_id,
-            principal_bindings.c.principal_id == owner_principal_id,
-            principal_bindings.c.status == "verified",
-        )
-        .with_for_update(read=True)
-    ).one_or_none()
+    binding = effect_owner_binding(connection, scope, principal_binding_id, owner_principal_id, current=True)
     principal = connection.scalar(
         sa.select(principals.c.principal_id)
         .where(
@@ -397,10 +373,6 @@ def validate_action_chain_effect_owner(
         not generation_exists
         or episode_owner != owner_principal_id
         or binding is None
-        or binding.principal_id != owner_principal_id
-        or binding.verification_evidence_id is None
-        or binding.external_subject_sha256 is None
-        or binding.verified_at is None
         or principal != owner_principal_id
     ):
         raise conflict("effect cancellation owner authority is not current")
@@ -414,13 +386,34 @@ def validate_action_chain_effect_owner(
     )
 
 
-def _intent(row: sa.Row) -> EffectIntent:
+def effect_owner_binding(
+    connection: sa.Connection, scope: TimelineScope, binding_id: UUID,
+    owner_id: UUID, *, current: bool,
+) -> sa.Row | None:
+    """A new control request needs a locked current grant. A past receipt needs its original identity."""
+    columns = principal_bindings.c
+    statement = sa.select(
+        columns.principal_id, columns.verification_evidence_id,
+        columns.external_subject_sha256, columns.revision, columns.verified_at,
+    ).where(
+        columns.tenant_id == scope.tenant_id, columns.principal_binding_id == binding_id,
+    )
+    if current:
+        statement = statement.where(
+            columns.principal_id == owner_id, columns.status == "verified",
+        ).with_for_update(read=True)
+    row = connection.execute(statement).one_or_none()
+    if (row is None or row.principal_id != owner_id or row.verification_evidence_id is None
+            or row.external_subject_sha256 is None or row.verified_at is None):
+        return None
+    return row
+
+
+def effect_intent(row: sa.Row, conflict: type[ActionChainEffectConflict]) -> EffectIntent:
     try:
         return EffectIntent.model_validate(row.payload)
     except ValueError as error:
-        raise ActionChainEffectCancellationConflict(
-            "effect intent payload is invalid"
-        ) from error
+        raise conflict("effect intent payload is invalid") from error
 
 
 __all__ = [

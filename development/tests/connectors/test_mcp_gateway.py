@@ -951,7 +951,6 @@ def _read_spec(**overrides: object) -> McpGatewayToolSpec:
 
 
 def test_v3_read_calls_provider_once_and_delivers_result_to_existing_receipt() -> None:
-    import sqlalchemy as sa
     from eva.adapters.postgres.external_conversation_tools import PostgresExternalConversationTools
     from eva.adapters.postgres.operational_timeline import TimelineEvent
 
@@ -1462,3 +1461,44 @@ def test_cancelled_waiter_does_not_leak_verify_lock(
 
 
 
+
+
+def test_ambiguous_sdk_failure_never_replays_via_rpc(monkeypatch: pytest.MonkeyPatch) -> None:
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+    from collections.abc import AsyncIterator
+
+    adapter = _adapter("http://gateway.invalid")
+    calls: list[str] = []
+
+    async def accepted(name: str, arguments: dict[str, object]) -> object:
+        calls.append(name)
+        return object()
+
+    @asynccontextmanager
+    async def interrupted_close() -> AsyncIterator[SimpleNamespace]:
+        yield SimpleNamespace(call_tool=accepted)
+        raise ValueError("provider closed after accepting an action")
+
+    monkeypatch.setattr(adapter, "_sdk_session", interrupted_close)
+    monkeypatch.setattr(adapter, "_request_json", lambda *args: pytest.fail("unsafe replay"))
+    with pytest.raises(mcp_gateway_module.McpGatewayUnavailable):
+        adapter._call_tool("proof-echo", {"message": "single attempt"}, "id-1")
+    assert calls == ["proof-echo"]
+
+
+def test_legacy_rpc_retains_effect_identity(monkeypatch: pytest.MonkeyPatch) -> None:
+    adapter = _adapter("http://gateway.invalid")
+
+    async def unsupported(*args: object, **kwargs: object) -> None:
+        raise mcp_gateway_module._BeforeToolCall()
+
+    def legacy(method: str, path: str, body: dict) -> dict:
+        assert (method, path) == ("POST", "/rpc")
+        assert body["params"]["_meta"] == {"eva_effect_key": canonical_sha256({"rpc_id": "id-2"})}
+        return {"jsonrpc": "2.0", "id": "id-2", "result": {
+            "content": [{"text": "ok", "type": "text"}], "isError": False}}
+
+    monkeypatch.setattr(adapter, "call_tool_mcp", unsupported)
+    monkeypatch.setattr(adapter, "_request_json", legacy)
+    assert adapter._call_tool("proof-echo", {"message": "ok"}, "id-2") == {"text": "ok"}

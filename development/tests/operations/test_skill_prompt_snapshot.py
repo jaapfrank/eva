@@ -320,3 +320,17 @@ def test_agentskills_security_hardening_and_dropin_freshness_106(tmp_path: Path)
         assert outside.read_text(encoding="utf-8") == "outside"
 
 
+def test_card_snapshot_refreshes_after_atomic_replacement_with_preserved_mtime(tmp_path: Path) -> None:
+    import os
+
+    path = tmp_path / "cards.json"
+    path.write_text('{"person_preferences":{"owner":["old"]}}', encoding="utf-8")
+    initial = path.stat()
+    assert memory.read_json_mtime_cached(path) == {"person_preferences": {"owner": ["old"]}}
+    replacement = tmp_path / "replacement.json"
+    replacement.write_text('{"person_preferences":{"owner":["new"]}}', encoding="utf-8")
+    os.utime(replacement, ns=(initial.st_atime_ns, initial.st_mtime_ns))
+    replacement.replace(path)
+    assert path.stat().st_size == initial.st_size
+    assert path.stat().st_mtime_ns == initial.st_mtime_ns
+    assert memory.read_json_mtime_cached(path) == {"person_preferences": {"owner": ["new"]}}

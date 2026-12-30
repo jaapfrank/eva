@@ -17,6 +17,7 @@ from eva.application.conversation import (
     ConversationToolDescriptor,
 )
 from eva.application.schema_validation import validate_schema_value
+from eva.application.task_runtime import engine as _native
 from eva.contracts.canonical_json import canonical_sha256
 
 NAME = "save_work_progress"
@@ -67,18 +68,16 @@ def _thread(spec):
     return "work-progress:" + canonical_sha256(_identity(spec))
 
 
-def _events(engine, spec):
-    events = _timeline(engine, spec).events(_thread(spec))
-    for event in events:
-        data = event.payload.get("data", {})
-        if (event.event_type != "WORK_PROGRESS_SAVED" or data.get("identity") != _identity(spec)):
-            raise ConversationConflict("task progress identity differs")
-    return events
+def _events(engine, spec, step_index=None, arguments=None):
+    identity = _identity(spec)
+    events = _timeline(engine, spec).events("work-progress:" + canonical_sha256(identity))
+    replay = _native().storage_progress(events, identity, step_index, arguments)
+    return events, replay
 
 
 def load_work_progress(engine, spec):
     """Call only after authorizing access to the owning stored task."""
-    events = _events(engine, spec)
+    events, _ = _events(engine, spec)
     if not events:
         return None
     latest = events[-1]
@@ -89,14 +88,17 @@ def load_work_progress(engine, spec):
             **latest.payload["data"]["arguments"]}
 
 
-class BackgroundWorkProgress:
-    action_names = (NAME,)
+class IndexedWorkAction:
     supports_indexed_steps = True
 
     def __init__(self, engine, spec, source, authorize, dispatch, clock=None):
         self.engine, self.spec, self.source = engine, spec, source
         self.authorize, self.dispatch = authorize, dispatch
         self.clock = clock or (lambda: datetime.now(UTC).replace(microsecond=0))
+
+
+class BackgroundWorkProgress(IndexedWorkAction):
+    action_names = (NAME,)
 
     def available_for(self, turn):
         self.authorize(turn)
@@ -119,12 +121,13 @@ class BackgroundWorkProgress:
 
     def pending(self, turn, *, step_index=0):
         self.authorize(turn)
-        for event in _events(self.engine, self.spec):
-            data = event.payload["data"]
-            if data["step_index"] == step_index:
-                call = ConversationActionCall(data["call_id"], NAME, data["arguments"])
-                return self._receipt(call, event.sequence)
-        return None
+        _, event = _events(self.engine, self.spec, step_index)
+        return self._saved_receipt(event) if event is not None else None
+
+    def _saved_receipt(self, event):
+        data = event.payload["data"]
+        call = ConversationActionCall(data["call_id"], NAME, data["arguments"])
+        return self._receipt(call, event.sequence)
 
     @staticmethod
     def _receipt(call, revision):
@@ -137,23 +140,16 @@ class BackgroundWorkProgress:
         if turn != self.source or call.name != NAME or type(step_index) is not int or step_index < 0:
             raise ConversationConflict("task progress action differs")
         validate_schema_value(call.arguments, _SCHEMA, "work_progress")
-        ids = [item["id"] for item in call.arguments["steps"]]
-        if len(ids) != len(set(ids)) or any(not item.strip() for item in ids):
-            raise ConversationConflict("task progress step identities must be unique")
-        if any(item["state"] in {"done", "blocked", "skipped"} and not item["evidence"].strip()
-               for item in call.arguments["steps"]):
-            raise ConversationConflict("completed or blocked steps require an explanation")
-        replay = self.pending(turn, step_index=step_index)
-        if replay is not None:
+        # Replay and append use the same validated snapshot. The transition
+        # compares its revision and a race is resolved by a fresh read below.
+        self.authorize(turn)
+        events, existing = _events(self.engine, self.spec, step_index, call.arguments)
+        if existing is not None:
+            replay = self._saved_receipt(existing)
             if replay.call != call:
                 raise ConversationConflict("task progress replay differs")
             return replay
         timeline, thread = _timeline(self.engine, self.spec), _thread(self.spec)
-        events = _events(self.engine, self.spec)
-        if events and not {item["id"] for item in events[-1].payload["data"]["arguments"]["steps"]}.issubset(ids):
-            raise ConversationConflict("task progress must retain earlier steps; mark obsolete steps skipped")
-        if events and step_index <= events[-1].payload["data"]["step_index"]:
-            raise ConversationConflict("task progress cannot overwrite a later step")
         data = {"identity": _identity(self.spec), "work_id": self.spec.work_id,
                 "step_index": step_index, "call_id": call.call_id,
                 "arguments": call.arguments}

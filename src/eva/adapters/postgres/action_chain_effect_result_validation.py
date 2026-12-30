@@ -12,7 +12,7 @@ import sqlalchemy as sa
 from eva.adapters.postgres.catalog import metadata
 from eva.adapters.postgres.action_chain_validation_common import (
     connector_envelope,
-    latest_event,
+    chain_head,
     select_scoped,
     parse_provider_result,
 )
@@ -25,7 +25,6 @@ from eva.adapters.postgres.action_chain_effect_advance_validation import (
 )
 from eva.adapters.postgres.operational_timeline import (
     TimelineScope,
-    operational_checkpoints,
     operational_events,
 )
 from eva.application.task_runtime import engine as _native
@@ -83,6 +82,17 @@ class ReconstructedActionChainEffectState:
     cancelled_before_call: bool = False
 
 
+def _previous_event(
+    connection: sa.Connection, scope: TimelineScope, thread: str | UUID, sequence: int,
+) -> sa.Row | None:
+    return connection.execute(
+        select_scoped(operational_events, scope).where(
+            operational_events.c.thread_id == thread,
+            operational_events.c.sequence == int(sequence) - 1,
+        )
+    ).one_or_none()
+
+
 def validate_action_chain_effect_history(
     connection: sa.Connection,
     scope: TimelineScope,
@@ -108,29 +118,17 @@ def validate_action_chain_effect_history(
 ) -> None:
     """Validate authorization, call claim and any terminal provider result."""
 
-    latest = connection.execute(
-        latest_event(scope, operation_id)
-    ).one()
-    checkpoint = connection.execute(
-        select_scoped(operational_checkpoints, scope).where(
-            operational_checkpoints.c.thread_id == operation_id,
-        )
-    ).one()
+    latest, checkpoint = chain_head(connection, scope, operation_id)
     verification_latest = None
     terminal_latest = latest
     terminal_checkpoint = checkpoint
     if state.verified:
         verification_latest = latest
-        terminal_latest = connection.execute(
-            select_scoped(operational_events, scope).where(
-                operational_events.c.thread_id == operation_id,
-                operational_events.c.sequence == int(latest.sequence) - 1,
-            )
-        ).one_or_none()
+        terminal_latest = _previous_event(connection, scope, operation_id, latest.sequence)
         terminal_payload = (
             None if terminal_latest is None else terminal_latest.payload.get("checkpoint")
         )
-        if not isinstance(terminal_payload, dict):
+        if terminal_latest is None or not isinstance(terminal_payload, dict):
             raise corrupt("verified effect provider checkpoint is absent")
         try:
             terminal_checkpoint = SimpleNamespace(
@@ -209,12 +207,7 @@ def validate_action_chain_effect_history(
         return
     previous = None
     if state.cancelled_before_call or latest.event_type == "ACTION_CHAIN_EFFECT_PROVIDER_CALL_STARTED":
-        previous = connection.execute(
-            select_scoped(operational_events, scope).where(
-                operational_events.c.thread_id == operation_id,
-                operational_events.c.sequence == int(latest.sequence) - 1,
-            )
-        ).one_or_none()
+        previous = _previous_event(connection, scope, operation_id, latest.sequence)
     _native().journal_effect_history(
         state, intent_row, attempt_row, expected_authorization_data, latest, checkpoint, previous, corrupt,
     )
@@ -288,12 +281,7 @@ def validate_action_chain_effect_terminal(
     except (TypeError, ValueError) as error:
         raise corrupt("terminal effect provider projection is invalid") from error
 
-    previous = connection.execute(
-        select_scoped(operational_events, scope).where(
-            operational_events.c.thread_id == latest.thread_id,
-            operational_events.c.sequence == int(latest.sequence) - 1,
-        )
-    ).one_or_none()
+    previous = _previous_event(connection, scope, latest.thread_id, latest.sequence)
     _native().journal_effect_terminal(
         projected, result, current_event_data, expected_authorization_data, latest, checkpoint,
         previous, observed_at, recorded_at, verified, verified_at, intent_row, attempt_row,

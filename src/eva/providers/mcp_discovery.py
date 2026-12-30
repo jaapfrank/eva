@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from eva.application.task_runtime import engine
+
 import asyncio
 from dataclasses import dataclass, replace
 from threading import Lock
@@ -16,9 +18,9 @@ from eva.adapters.connectors.mcp_gateway import (
 from eva.application.connector_receipts import (
     CONNECTOR_ACTION_NAME as _USE_ACTION,
     CONNECTOR_ARGUMENT_MAX_BYTES as _MAX_ARGUMENT_BYTES,
-    parse_connector_arguments as _arguments,
+    parse_connector_arguments as _arguments,  # noqa: F401 - native routing
 )
-from eva.application.background_execution import background_execution_namespace
+from eva.application.background_execution import background_execution_namespace  # noqa: F401 - native routing
 from eva.application.cancellation import check_cancellation, run_cancellable
 from eva.application.conversation import (
     ConversationActionCall,
@@ -32,7 +34,7 @@ from eva.application.orchestration import ToolDispatchResult, ToolProofObservati
 from eva.contracts.base import JsonValue
 from eva.contracts.canonical_json import canonical_sha256
 from eva.adapters.local_tokenizer import native_text
-from eva.application.schema_validation import validate_schema_value
+from eva.application.schema_validation import validate_schema_value  # noqa: F401 - native routing
 from eva.adapters.connectors.browser_autostart import ManagedBrowserAutostart, managed_browser_session_id
 
 
@@ -78,13 +80,7 @@ class McpExecutionBinding:
     tool_id: str
 
     def __post_init__(self) -> None:
-        if (
-            not isinstance(self.spec, McpGatewayToolSpec)
-            or not isinstance(self.config, McpGatewayConfig)
-            or any(not isinstance(value, str) or not value.strip() or len(value) > 240
-                   for value in (self.connector_id, self.tool_id))
-        ):
-            raise ValueError("MCP connector execution binding is invalid")
+        engine().discovery_binding(globals(), self)
 
 
 class McpConnectorNotFound(ConversationConflict):
@@ -117,33 +113,14 @@ class McpArgumentFieldsRejected(ConversationConflict):
                        "and add missing required keys. " + hint)
 
     def accepts(self, call: ConversationActionCall, history: list[ConversationActionReceipt]) -> bool:
-        if call.name != _USE_ACTION or call.arguments.get("tool_id") != self.tool_id:
-            return False
-        # Reordering JSON must not cause a second dispatch of a prior effect.
         try:
-            _, corrected = _arguments(call)
-            if set(corrected) != self._expected or self._retained_sha256 != canonical_sha256(
-                    {key: corrected[key] for key in self._retained}):
-                return False
-            return not any(
-                item.call.name == _USE_ACTION and item.call.arguments.get("tool_id") == self.tool_id
-                and _arguments(item.call)[1] == corrected for item in history
-            )
+            return engine().discovery_accepts(globals(), self, call, history)
         except ConversationConflict:
             return False
 
 
 def _check_delegated_fields(binding: McpExecutionBinding, arguments: dict[str, JsonValue]) -> None:
-    schema = binding.spec.descriptor.input_schema
-    required, properties = schema.get("required"), schema.get("properties")
-    if (schema.get("type") != "object" or schema.get("additionalProperties") is not False
-            or not isinstance(required, list) or not isinstance(properties, dict)
-            or not all(isinstance(key, str) and key in properties for key in required)):
-        return  # Configuration errors remain hard conflicts in the ordinary validator.
-    missing = {key for key in required if isinstance(key, str) and key not in arguments}
-    if missing or not arguments.keys() <= properties.keys():
-        raise McpArgumentFieldsRejected(binding.tool_id, missing,
-                                        {k: v for k, v in arguments.items() if k in properties})
+    engine().discovery_fields(globals(), binding, arguments)
 
 
 class McpDiscoveryToolPlanner:
@@ -154,20 +131,9 @@ class McpDiscoveryToolPlanner:
         self._adapter = adapter
 
     async def prepare(self, turn: ConversationTurn, call: ConversationActionCall) -> ConversationToolPreparation:
-        tool_id, arguments = _arguments(call)
-        binding = self._registry.resolve_for_turn(turn, tool_id)
-        if binding.tool_id != tool_id:
-            raise ConversationConflict("connector registry returned another tool")
-        if background_execution_namespace(turn) is not None:
-            _check_delegated_fields(binding, arguments)
-        if (self._adapter._browser_autostart is not None
-                and self._adapter._browser_autostart.matches(binding.connector_id)):
-            # Reject invalid inputs before a task can start its configured browser.
-            validate_schema_value(arguments, binding.spec.descriptor.input_schema, "arguments")
+        binding, projected = engine().discovery_plan(globals(), self, turn, call)
         adapter = await self._adapter._verified_adapter(binding, prepare_browser=True)
-        prepared = await adapter.planner().prepare(
-            turn, ConversationActionCall(call.call_id, binding.spec.descriptor.name, arguments),
-        )
+        prepared = await adapter.planner().prepare(turn, projected)
         return replace(
             prepared,
             receipt_output={**prepared.receipt_output,
@@ -269,42 +235,9 @@ class McpDiscoveryToolAdapter:
     async def _adapter_for_request(
         self, command: ToolRequest, *, phase: Literal["execute", "observe"]
     ) -> McpGatewayToolAdapter:
-        digest = command.tool_configuration_sha256
-        if digest is None:
-            raise RuntimeError("connector durable configuration binding is missing")
-        binding = self._registry.resolve_configuration(digest, phase=phase)
-        if (binding.spec.configuration_sha256 != digest
-                or binding.spec.execute_tool_name != command.tool_name):
-            raise RuntimeError("connector durable configuration binding differs")
-        if phase == "observe" and binding.spec.operation_kind == "invoke":
-            # Recovery only reads the immutable dispatch receipt, even when the
-            # provider is offline or its current catalog has changed.
+        binding, receipt_only, prepare_browser = engine().discovery_route(globals(), self, command, phase)
+        if receipt_only:
             return McpGatewayToolAdapter(binding.config, (binding.spec,))
-        prepare_browser = False
-        if (self._browser_autostart is not None
-                and self._browser_autostart.matches(binding.connector_id)):
-            # Validate durable requests too: resume need not pass through the planner.
-            McpGatewayToolAdapter._validate_request_binding(command, binding.spec)
-            arguments = command.arguments
-            bindings = binding.spec.execute_argument_bindings
-            if phase == "observe":
-                arguments = command.observation_arguments or {}
-                bindings = binding.spec.observe_argument_bindings
-            schema = binding.spec.descriptor.input_schema
-            projected_schema = {
-                **schema,
-                "properties": {item.provider_name: schema["properties"][item.argument_name]
-                               for item in bindings},
-                "required": [item.provider_name for item in bindings
-                             if item.argument_name in schema["required"]],
-            }
-            validate_schema_value(arguments, projected_schema, "arguments")
-            prepare_browser = True
-            if binding.spec.operation_kind in {"read", "invoke"}:
-                from eva.adapters.postgres.connector_results import recovered_result
-                # Sealed replay and uncertain captures must not start infrastructure.
-                kind = "invoke" if binding.spec.operation_kind == "invoke" else "read"
-                prepare_browser = recovered_result(command, kind) is None
         return await self._verified_adapter(binding, prepare_browser=prepare_browser, phase=phase)
 
     async def execute(self, command: ToolRequest) -> ToolDispatchResult:

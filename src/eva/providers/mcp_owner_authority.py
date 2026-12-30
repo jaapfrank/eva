@@ -7,8 +7,9 @@ and cancellation continue to apply to every invocation.
 """
 from __future__ import annotations
 
+from eva.application.task_runtime import engine as native
+
 from datetime import UTC, datetime
-import hashlib
 import ipaddress
 import json
 import socket
@@ -16,18 +17,18 @@ from urllib.parse import urlsplit
 
 from sqlalchemy.engine import Engine
 
-from eva.adapters.connectors.mcp_gateway import mcp_gateway_catalog_binding
+from eva.adapters.connectors.mcp_gateway import mcp_gateway_catalog_binding  # noqa: F401 - native catalog policy
 from eva.adapters.connectors.mcp_registration import canonical_mcp_endpoint
 from eva.adapters.credentials.runtime_files import read_runtime_secret_file
 from eva.adapters.postgres.operational_timeline import (
     CheckpointConflict, PostgresOperationalTimeline, TimelineNotFound,
     external_timeline_scope,
 )
-from eva.application.guest_conversation import guest_turn
+from eva.application.guest_conversation import guest_turn  # noqa: F401 - native catalog policy
 from eva.application.conversation import ConversationConflict, ConversationTurn
 from eva.contracts.canonical_json import canonical_sha256
 from eva.contracts.connector_mandate import CONNECTOR_MANDATE as _CONTRACT, parse_connector_mandate
-from eva.providers.mcp_gateway import parse_mcp_gateway_catalog
+from eva.providers.mcp_gateway import parse_mcp_gateway_catalog  # noqa: F401 - native catalog policy
 
 
 _POLICY = (
@@ -131,33 +132,13 @@ class McpOwnerAuthority:
         raise ConversationConflict("connector mandate changed concurrently")
 
     def canonical_owner(self, turn: ConversationTurn) -> str:
-        if guest_turn(turn):
-            raise ConversationConflict("connector mandate is unavailable for guests")
-        principal = (turn.principal_id if self._private_owner_resolver is None
-                     else self._private_owner_resolver(turn))
-        if (principal != self.owner_principal_id
-                or turn.audience.kind != "private_person"
-                or turn.audience.principal_id != turn.principal_id
-                or external_timeline_scope(turn.tenant_id, turn.installation_id,
-                                           "connector scope is required") != self.scope):
-            raise ConversationConflict("connector mandate belongs to another owner or installation")
-        return self.owner_principal_id
+        return native().connector_owner(globals(), self, turn)
 
     def authorize_turn(self, turn: ConversationTurn) -> None:
         self.canonical_owner(turn)
 
     def authorize_current(self, *, phase: str, operation_kind: str) -> None:
-        if phase not in {"execute", "observe"} or operation_kind not in {"read", "effect", "invoke"}:
-            raise ConversationConflict("connector mandate operation is invalid")
-        state = self._state()
-        # An old effect may be read back; invoke observation only reads the
-        # already saved response. Neither route starts a new effect.
-        if phase == "observe" and operation_kind in {"effect", "invoke"}:
-            return
-        current = self._read()
-        if (canonical_sha256(self._identity(current)) != self.configuration_sha256
-                or not current["enabled"] or state.phase != "active"):
-            raise ConversationConflict("connector owner mandate is stopped or changed")
+        native().connector_current(globals(), self, phase, operation_kind)
 
     def authorize_endpoint(self, turn: ConversationTurn, endpoint: str) -> None:
         self.authorize_turn(turn)
@@ -197,41 +178,7 @@ class McpOwnerAuthority:
     def admit_catalog(self, turn: ConversationTurn, endpoint: str,
                       rows: list[dict], provenance: dict) -> dict:
         self.authorize_endpoint(turn, endpoint)
-        if (not isinstance(provenance, dict)
-                or not isinstance(provenance.get("documentation_url"), str)
-                or not isinstance(rows, list) or not 1 <= len(rows) <= 128):
-            raise ConversationConflict("connector documentation or discovered catalog is missing")
-        # The broad owner grant authorizes invocation, NOT a claim that a tool
-        # is read-only. We preserve/pin actual schemas and conservatively use
-        # one-shot invocation semantics for every newly discovered capability.
-        catalog = {"contract": "EvaMcpGatewayProvider/v4", "tools": []}
-        for row in rows:
-            binding = mcp_gateway_catalog_binding(row, contract=catalog["contract"])
-            schema = json.loads(json.dumps(binding["input_schema"]))
-            if schema.get("type") != "object":
-                raise ConversationConflict("connector input schema is unsupported")
-            # JSON Schema permits an object without declared properties. Expose
-            # its empty-argument projection while pinning the original binding.
-            schema.setdefault("properties", {})
-            if not isinstance(schema["properties"], dict):
-                raise ConversationConflict("connector input schema is unsupported")
-            schema.setdefault("required", [])
-            schema["additionalProperties"] = False
-            name = binding["name"]
-            digest = canonical_sha256(binding)
-            description = str(row.get("description") or name).encode("utf-8")[:3500].decode("utf-8", "ignore")
-            arguments = [{"argument_name": key, "provider_name": key}
-                         for key in schema["properties"]]
-            catalog["tools"].append({
-                "eva_name": "connector_" + hashlib.sha256((endpoint + "\0" + name).encode()).hexdigest()[:32],
-                "description": description, "completion_guidance": _POLICY,
-                "input_schema": schema, "execute_tool_name": name, "observe_tool_name": name,
-                "execute_catalog_name": name, "observe_catalog_name": name,
-                "execute_catalog_sha256": digest, "observe_catalog_sha256": digest,
-                "execute_argument_bindings": arguments, "observe_argument_bindings": arguments,
-                "proof_bindings": [], "operation_kind": "invoke"})
-        parse_mcp_gateway_catalog(json.dumps(catalog))
-        return catalog
+        return native().connector_catalog(globals(), endpoint, rows, provenance)
 
     def managed_endpoints(self, turn: ConversationTurn) -> list[str]:
         """Expose only host-admitted endpoint references to the verified owner."""

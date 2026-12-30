@@ -33,7 +33,7 @@ import urllib.request
 from urllib.parse import urlparse
 from typing import Any, AsyncIterator, Iterator, Literal
 
-from pydantic_ai import Agent, UnexpectedModelBehavior
+from pydantic_ai import Agent
 from pydantic_ai.models import Model
 from pydantic_ai.usage import UsageLimits
 
@@ -333,23 +333,11 @@ class PydanticConversationModel:
         discoverable_action_names: tuple[str, ...] = (),
         context_archive=None,
     ) -> None:
-        if not model.strip():
-            raise ValueError("conversation model is required")
-        if not endpoint.startswith("https://") and not endpoint.startswith("http://"):
-            raise ValueError("conversation endpoint must be absolute HTTP(S)")
-        if not 1 <= timeout_seconds <= 120:
-            raise ValueError("conversation timeout must be 1..120 seconds")
-        if not 10 <= research_timeout_seconds <= 180:
-            raise ValueError("research timeout must be 10..180 seconds")
-        if reasoning_effort not in {"none", "low", "medium", "high", "xhigh", "max"}:
-            raise ValueError("conversation reasoning effort is invalid")
-        external_names = [descriptor.name for descriptor in conversation_tools]
-        if (
-            len(set(external_names)) != len(external_names)
-            or MEMORY_SEARCH_ACTION in external_names
-            or set(external_names) & (_registry()["_ACTION_TOOLS"].keys() | _GOAL_TOOLS.keys())
-        ):
-            raise ValueError("conversation tool catalog contains duplicate names")
+        engine().provider_conversation_settings(
+            model, endpoint, timeout_seconds, research_timeout_seconds, reasoning_effort, conversation_tools,
+            _registry()["_ACTION_TOOLS"].keys() | _GOAL_TOOLS.keys() | {MEMORY_SEARCH_ACTION},
+            research_maximum_tool_calls,
+        )
         self._auth_file = auth_file
         # Deployment-owned civil time; never infer a calendar date from UTC
         # alone or from an older recalled conversation.
@@ -357,8 +345,6 @@ class PydanticConversationModel:
         self._model = model
         self._endpoint = endpoint
         self._timeout_seconds = timeout_seconds
-        if research_maximum_tool_calls is not None and (type(research_maximum_tool_calls) is not int or not 1 <= research_maximum_tool_calls <= 64):
-            raise ValueError("research tool-call limit must be 1..64")
         self._research_maximum_tool_calls = research_maximum_tool_calls
         self._research_timeout_seconds = research_timeout_seconds
         self._reasoning_effort = reasoning_effort
@@ -589,25 +575,8 @@ class PydanticConversationModel:
             except (AssertionError, TypeError, ValueError) as error:
                 raise ConversationModelError("conversation deferred action is invalid") from error
 
-            reported = result.usage
-            if reported.requests != 1:
-                raise ConversationModelError(
-                    "conversation provider request count is invalid"
-                )
-            usage = ConversationModelUsage.measured(
-                model_attempts=reported.requests,
-                tool_calls=int(action_call is not None),
-                input_tokens=reported.input_tokens,
-                output_tokens=reported.output_tokens,
-            )
-            completed_ms = max(0, round((monotonic() - phase_started_at) * 1000))
-            if text and first_content_ms is None:
-                first_content_ms = completed_ms
-            return (
-                text,
-                action_call,
-                usage,
-                ConversationModelTiming(first_content_ms, completed_ms),
+            return engine().ProviderAttempt.phase(
+                result.usage, text, action_call, first_content_ms, monotonic() - phase_started_at,
             )
 
         async def execute() -> _PhaseResult:
@@ -635,36 +604,18 @@ class PydanticConversationModel:
                 stream = native_text().PromptStream(bool(tools))
                 session = None
                 request_id = None
-                raw_usage = None
-                raw_usage_consumed = False
+                evidence = engine().ProviderAttempt(attempt, completed_action is not None)
 
                 def record_failure(error: BaseException, *, retry_empty: bool = False) -> None:
-                    nonlocal raw_usage, raw_usage_consumed
                     _log_model_failure(error, request_id, getattr(session, "observation", None))
                     if request_id is None and not retry_empty:
                         return
-                    usage = getattr(error, "model_usage", None)
-                    if usage is None and session is not None:
-                        if not raw_usage_consumed:
-                            raw_usage_consumed = True
-                            try:
-                                raw_usage = session.consume_raw_usage()
-                            except CodexProviderError:
-                                pass  # No unique terminal provider usage was attested.
-                        if raw_usage is not None:
-                            # Reuse an attestation consumed before a validation failure.
-                            # Tokens are known; failed parsing may leave tool count unknown.
-                            usage = ConversationModelUsage.partial(
-                                model_attempts=1, tool_calls=0,
-                                input_tokens=raw_usage.input_tokens, output_tokens=raw_usage.output_tokens,
-                            )
-                    # A direct caller also needs the first provider attestation
-                    # when the second request succeeds without a journal.
+                    usage = evidence.failure_usage(error, session)
                     if request_id is None:
                         return
                     try:
                         complete_current_model_request(
-                            request_id, usage or ConversationModelUsage.unmeasured(),
+                            request_id, usage,
                             outcome="failed",
                             local_stream_closed=getattr(session, "local_stream_closed", None),
                         )
@@ -700,17 +651,8 @@ class PydanticConversationModel:
                                 session.model, stream, maximum_output_tokens,
                                 force_plain_text=retry_force_plain_text,
                             )
-                            raw_usage_consumed = True
-                            raw_usage = session.consume_raw_usage()
-                        usage = phase[2]
-                        if (
-                            usage.measurement != "measured"
-                            or usage.input_tokens != raw_usage.input_tokens
-                            or usage.output_tokens != raw_usage.output_tokens
-                        ):
-                            raise ConversationModelError(
-                                "conversation provider usage attestation differs"
-                            )
+                            evidence.capture(session)
+                        evidence.verify(phase[2])
                 except CodexProviderError as error:
                     record_failure(error)
                     if (
@@ -720,39 +662,17 @@ class PydanticConversationModel:
                     ):
                         with self._credential_lock:
                             self._rejected_token_sha256 = session.access_token_sha256
-                    if (
-                        attempt == 0
-                        and error.category == "unavailable"
-                        and not stream.started
-                    ):
-                        unavailable_failure = error
-                        continue
-                    if error.category == "deadline":
-                        raise ConversationModelDeadlineExceeded(
-                            "conversation provider deadline exceeded"
-                        ) from error
-                    elif error.category == "rate_limited":
-                        from eva.adapters.model.contracts import ConversationModelRateLimited
-                        raise ConversationModelRateLimited("conversation provider rate limited") from error
-                    elif error.category == "credentials_rejected":
-                        message = "conversation credentials were rejected"
-                    elif error.category == "unavailable":
-                        raise _ProviderUnavailable("conversation provider is unavailable") from error
-                    else:
-                        message = "conversation provider returned an invalid response"
-                    raise ConversationModelError(message) from error
+                    failure = evidence.provider_failure(error.category, stream.started)
+                    if failure is not None:
+                        raise failure from error
+                    unavailable_failure = error
+                    continue
                 except (Exception, asyncio.CancelledError) as error:
-                    retry_empty = (
-                        attempt == 0
-                        and (session is not None or completed_action is not None or stream.thinking)
-                        and not stream.started
-                        and isinstance(error, ConversationModelError)
-                        and isinstance(error.__cause__, UnexpectedModelBehavior)
-                    )
+                    retry_empty = evidence.retry_empty(error, session, stream)
                     record_failure(error, retry_empty=retry_empty)
                     if retry_empty:
                         unavailable_failure = error
-                        prior_raw_usage = raw_usage
+                        prior_raw_usage = evidence.raw
                         # Without a receipt the requested action has not happened.
                         # Keep exactly the tools authorized for this first phase.
                         retry_force_plain_text = completed_action is not None
@@ -1334,17 +1254,10 @@ class PydanticConversationModel:
         provider_managed_research_input: bool = False,
         output_tokens_limit: int | None = None,
     ) -> Any:
-        if provider_managed_research_input and (
-            parser != self._parse_research_sse or not include_usage or autonomous
-            or body.get("tools") != [{"search_context_size": "low", "type": "web_search"}]
-            or self._endpoint != "https://chatgpt.com/backend-api/codex/responses"
-        ):
-            raise ConversationModelError("provider-managed research input scope is invalid")
-        if output_tokens_limit is not None and (
-            not provider_managed_research_input or type(output_tokens_limit) is not int
-            or output_tokens_limit <= 0
-        ):
-            raise ConversationModelError("task research output allowance is invalid")
+        engine().provider_request_scope(
+            provider_managed_research_input, parser == self._parse_research_sse, include_usage,
+            autonomous, body, self._endpoint == _CODEX_SUBSCRIPTION_ENDPOINT, output_tokens_limit,
+        )
         self._admit_request(body, autonomous=autonomous)
         last_auth: tuple[str, str] | None = None
         research_deadline = (

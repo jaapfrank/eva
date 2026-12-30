@@ -1168,7 +1168,7 @@ def test_multi_camera_vision_other_cameras_and_core_memory_continuity(tmp_path: 
     from types import SimpleNamespace
     from eva.adapters.connectors.camera_snapshot_buffer import CameraSnapshotRingBuffer
     from eva.adapters.model.holostage_vision import HoloStageVisionBridge
-    from eva.application.conversation import ConversationActionCall, ConversationTurn
+    from eva.application.conversation import ConversationTurn
     from eva.bootstrap.camera_photo_runtime import CameraPhotoConversationActions
 
     service = _service(tmp_path)
@@ -2791,8 +2791,6 @@ def test_live_task_steps_aide2_source_search_session_close_and_long_continuation
 
 def test_live_runtime_findings_20261130_end_to_end(tmp_path: Path, monkeypatch) -> None:
     """Regression suite for all live-runtime findings in bevindingen-live-runtime-20261130.md."""
-    import os
-    import subprocess
     import sys
     import threading
     import time
@@ -2957,8 +2955,6 @@ def test_live_runtime_findings_20261130_end_to_end(tmp_path: Path, monkeypatch) 
 def test_geheugen_stem_en_runtime_20261201_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify all 9 live runtime audit findings from bevindingen-geheugen-stem-en-runtime-20261201.md."""
     from fastapi.testclient import TestClient
-    from eva.operations.aide2_engine import Aide2SelfEvolutionEngine
-    from eva.operations.appliance_mcp_gateway import UniversalIntegrationHub
 
     svc = _service(tmp_path / "dec01")
     client = _paired_client(svc)
@@ -4238,7 +4234,7 @@ def test_stage_turn_reads_service_registry_only_for_connection_options(tmp_path,
             assert (hub.get_pending_connection() or {}).get("service_id") == "gezins_agenda"
             assert requests == [("/internal/v1/dashboard/conversation/respond", {"text": text})
                                 for text in (greeting, connect, connect_missing)]
-            assert (normal_reads, linked_reads, missing_reads) == (4, 4, 4)
+            assert (normal_reads, linked_reads, missing_reads) == (2, 2, 2)
         finally:
             server.shutdown()
             worker.join(5)
