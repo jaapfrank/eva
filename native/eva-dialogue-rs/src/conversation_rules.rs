@@ -37,6 +37,7 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(conversation_artifact, m)?)?;
     m.add_function(wrap_pyfunction!(conversation_event, m)?)?;
     m.add_function(wrap_pyfunction!(conversation_intent, m)?)?;
+    m.add_function(wrap_pyfunction!(conversation_link, m)?)?;
     m.add_function(wrap_pyfunction!(conversation_claim, m)?)?;
     m.add_function(wrap_pyfunction!(conversation_usage, m)?)?;
     m.add_function(wrap_pyfunction!(conversation_committed, m)?)?;

@@ -5,13 +5,13 @@ const PG: &str = "eva.adapters.postgres.initiative_execution";
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     expose!(m, mandate_profile, mandate_patterns, mandate_validate, mandate_repair_profile, mandate_recovery)
 }
-fn denied(py: Python<'_>, message: &str) -> PyErr {
+pub(super) fn denied(py: Python<'_>, message: &str) -> PyErr {
     match py.import(PG).and_then(|module| module.getattr("InitiativeMandateDenied")) {
         Ok(class) => custom(&class, message),
         Err(e) => e,
     }
 }
-fn valid_hash(obj: &Obj<'_>) -> bool {
+pub(super) fn valid_hash(obj: &Obj<'_>) -> bool {
     obj.extract::<String>().is_ok_and(|s| digest(&s))
 }
 fn contains_only(d: &Dict<'_>, required: &[&str], optional: &[&str]) -> PyResult<bool> {
@@ -417,7 +417,7 @@ fn mandate_validate(owner: &Obj<'_>, value: &Obj<'_>) -> PyResult<()> {
 }
 
 #[pyfunction]
-fn mandate_recovery(data: &Obj<'_>, fingerprint: &Obj<'_>) -> PyResult<bool> {
+pub(super) fn mandate_recovery(data: &Obj<'_>, fingerprint: &Obj<'_>) -> PyResult<bool> {
     let proof = get(data, "rate_limit_evidence")?;
     let Ok(d) = proof.cast::<PyDict>() else {
         return Ok(false);

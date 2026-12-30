@@ -6,6 +6,7 @@ from eva.application.task_runtime import engine as _actions
 
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import replace
 from datetime import UTC as UTC, datetime, timedelta
 import hashlib
 import time as time
@@ -554,22 +555,11 @@ class PostgresConversationActions:
     ) -> None:
         timeline = self._timeline(turn)
         thread_id = f"conversation:{turn.message_id}"
-        data: dict[str, JsonValue] = {
-            "action_name": receipt.call.name,
-            "conversation_id": turn.conversation_id,
-            "intent_id": str(receipt.output["intent_id"]),
-            "kind": "conversation_action_link",
-            "message_id": turn.message_id,
-            "principal_id": turn.principal_id,
-        }
-        for event in timeline.events(thread_id):
-            if event.event_type != "PERSONAL_INTENT_LINKED":
-                continue
-            durable = self._event_data(event)
-            if durable != data:
-                raise ConversationConflict("conversation action link differs")
+        # Bind the link check and expected revision to one statement snapshot.
+        state, history = timeline.load_with_events(thread_id)
+        data = _actions().conversation_link(turn, receipt, history)
+        if data is None:
             return
-        state = timeline.load(thread_id)
         try:
             timeline.transition(
                 thread_id=thread_id,
@@ -583,12 +573,8 @@ class PostgresConversationActions:
                 data=data,
             )
         except CheckpointConflict:
-            for event in timeline.events(thread_id):
-                if (
-                    event.event_type == "PERSONAL_INTENT_LINKED"
-                    and self._event_data(event) == data
-                ):
-                    return
+            if _actions().conversation_link(turn, receipt, timeline.events(thread_id)) is None:
+                return
             raise ConversationConflict(
                 "conversation action link raced without a matching event"
             ) from None
@@ -737,36 +723,33 @@ class PostgresPersonalInterestStore:
     def claim_next(
         self, *, tenant_id: str, installation_id: str, now: datetime
     ) -> PersonalInterestClaim | None:
-        phases = ("intent_adopted", "exploration_claimed")
-        statuses = ("active", "failed", "waiting_for_proof")
-        event_type = "PERSONAL_EXPLORATION_CLAIMED"
         timeline = self._actions._timeline_for(tenant_id, installation_id)
         candidates = timeline.list_checkpoints(
             thread_prefix=self._PREFIX,
-            phases=phases,
-            statuses=statuses,
-            updated_before=now,
+            phases=("intent_adopted", "exploration_claimed"),
+            statuses=("active", "failed", "waiting_for_proof"),
+            updated_before=now, waiting_expired_at=now,
         )
         for state in candidates:
             if state.status == "waiting_for_proof":
                 if state.deadline is None or state.deadline > now:
                     continue
-                failed = timeline.record_recovery_failure(
-                    thread_id=state.thread_id,
-                    expected_revision=state.revision,
-                    checkpoint_id=f"{state.thread_id}:lease-expired:{state.revision + 1}",
-                    operation_id=state.operation_id,
-                    error_text="personal exploration lease expired",
-                    occurred_at=now,
-                )
-                if failed.status == "needs_help":
+                try:
+                    state = timeline.record_recovery_failure(
+                        thread_id=state.thread_id, expected_revision=state.revision,
+                        checkpoint_id=f"{state.thread_id}:lease-expired:{state.revision + 1}",
+                        operation_id=state.operation_id, error_text="personal exploration lease expired",
+                        occurred_at=now,
+                    )
+                except CheckpointConflict:
+                    # A stop, a completed result or another recovery won this lease.
                     continue
-                state = failed
+                if state.status == "needs_help":
+                    continue
             events = timeline.events(state.thread_id)
             source = self._claim_from_events(
                 tenant_id, installation_id, events, state.revision + 1
             )
-            operation_id = source.intent_id
             data = {
                 "intent_id": source.intent_id,
                 "question": source.question,
@@ -777,10 +760,10 @@ class PostgresPersonalInterestStore:
                     thread_id=state.thread_id,
                     expected_revision=state.revision,
                     checkpoint_id=f"{state.thread_id}:exploration:{state.revision + 1}",
-                    operation_id=operation_id,
+                    operation_id=source.intent_id,
                     phase="exploration_claimed",
                     status="waiting_for_proof",
-                    event_type=event_type,
+                    event_type="PERSONAL_EXPLORATION_CLAIMED",
                     occurred_at=now,
                     deadline=now + timedelta(seconds=self._lease_seconds),
                     retry_count=state.retry_count,
@@ -789,14 +772,7 @@ class PostgresPersonalInterestStore:
                 )
             except CheckpointConflict:
                 continue
-            return PersonalInterestClaim(
-                **{
-                    field: getattr(source, field)
-                    for field in source.__dataclass_fields__
-                    if field != "revision"
-                },
-                revision=claimed.revision,
-            )
+            return source if source.revision == claimed.revision else replace(source, revision=claimed.revision)
         return None
 
     def _transition(
@@ -845,18 +821,11 @@ class PostgresPersonalInterestStore:
         )
 
     def record_failure(self, claim: PersonalInterestClaim, error: Exception, *, now: datetime) -> None:
-        interest = claim
-        timeline = self._actions._timeline_for(
-            interest.tenant_id, interest.installation_id
-        )
+        timeline = self._actions._timeline_for(claim.tenant_id, claim.installation_id)
         timeline.record_recovery_failure(
-            thread_id=interest.thread_id,
-            expected_revision=claim.revision,
-            checkpoint_id=(
-                f"{interest.thread_id}:exploration-failed:{claim.revision + 1}"
-            ),
-            operation_id=interest.intent_id,
-            error_text=f"{type(error).__name__}: {error}",
+            thread_id=claim.thread_id, expected_revision=claim.revision,
+            checkpoint_id=f"{claim.thread_id}:exploration-failed:{claim.revision + 1}",
+            operation_id=claim.intent_id, error_text=f"{type(error).__name__}: {error}",
             occurred_at=now,
         )
 
@@ -868,11 +837,15 @@ class PostgresPersonalInterestStore:
             thread_prefix=self._PREFIX,
             phases=("exploration_completed",),
             statuses=("active",),
-            updated_before=now,
+            updated_before=now, limit=1,
         )
         if not states:
             return None
-        return states[0], timeline.events(states[0].thread_id)
+        state, history = timeline.load_with_events(states[0].thread_id)
+        # Another worker may have projected this result after selection.
+        if state != states[0]:
+            return None
+        return state, history
 
     def complete_native(self, claim, reply, *, now):
         if reply.provider in {"runtime:conversation-limit", "runtime:conversation-stop"}:

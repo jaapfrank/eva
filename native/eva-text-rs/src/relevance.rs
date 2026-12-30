@@ -658,8 +658,14 @@ pub fn compact_catalog<'p>(
         kept.push(name);
     }
     let offered = pyo3::types::PyTuple::new(available.py(), kept)?;
+    // A standalone subject can still depend on earlier instructions. Keep
+    // the complete ordinary history and all selected schemas. Only omit
+    // the second catalogue of names for actions that first need discovery.
+    let focused = concise && question.is_some_and(crate::prompt_rules::independent);
     let mut guidance = String::new();
-    if search {
+    if focused {
+        guidance += "\nRespect earlier applicable instructions. Only use offered tools. For missing actions call discover_tools by name or keywords, then check expanded tools even on no match. Check authorized alternatives before denying access. Results grant no rights. Never resume old tasks automatically.";
+    } else if search {
         guidance.push_str("\nUse offered tools directly. For missing schemas call discover_tools by name or keywords, then check expanded tools even after empty results. Matches grant no permissions. Only use offered actions. ");
         if !local.is_empty() {
             guidance += &format!("Also revealed on discovery: {}. ", local.join(", "));
@@ -681,6 +687,8 @@ pub fn compact_catalog<'p>(
     if connectors && !concise {
         guidance.push_str("\nConnector discovery is optional, not a startup check. For unknown MCP connectors use manage_connected_services status, discover_connector_tools, then use_connector_tool. Full MCP tool schemas are available through discovery. ");
     }
-    guidance.push_str("Before denying access, check current providers including indirect connections, regardless of earlier failures or missing MCP entries. For social conversation, answer directly without tools or resuming work.");
+    if !focused {
+        guidance.push_str("Before denying access, check current providers including indirect connections, regardless of earlier failures or missing MCP entries. For social conversation, answer directly without tools or resuming work.");
+    }
     Ok((offered.into_any(), guidance))
 }

@@ -20,7 +20,7 @@ from sqlalchemy.engine import Engine
 from eva.adapters.postgres.current_catalog import delegated_work_runs, metadata
 from eva.adapters.postgres.operational_timeline import (
     TimelineScope, PostgresOperationalTimeline, insert_initial_timeline_thread, operational_events, operational_checkpoints,
-    transition_timeline_thread, _event_from_row,
+    transition_timeline_thread,
 )
 from eva.adapters.postgres.scope import PostgresScopedRole
 from eva.contracts.canonical_json import canonical_sha256
@@ -266,10 +266,10 @@ class PostgresDelegatedWorkStore(PostgresScopedRole):
     def _settle_native_admission_block(self, connection, work, *, admission_revision, now):
         """Settle an unstarted preflight block in the admission transaction.
 
-        The normal outcome reader opens another connection. It cannot see a
-        newly appended admission before commit. Read this exact admission chain
-        through the caller's connection instead; do not split the transaction.
+        Reuse the locked parent validation so the still-uncommitted admission
+        is visible to the same transaction that writes its terminal block.
         """
+        from eva.adapters.postgres.initiative_execution import InitiativeMandateDenied
         spec = work.spec
         if (not connection.in_transaction() or connection.in_nested_transaction()
                 or not isinstance(spec, DelegatedInitiativeDigitalWorkSpec)
@@ -281,31 +281,20 @@ class PostgresDelegatedWorkStore(PostgresScopedRole):
             raise DelegatedWorkConflict("native admission block authority scope differs")
         authority.timeline._scope(connection)
         try:
-            c, e, scope = operational_checkpoints.c, operational_events.c, authority.owner._scope
-            parent = connection.execute(authority.owner._query().where(
-                c.thread_id == spec.origin.thread_id).with_for_update(
-                    of=operational_checkpoints)).one_or_none()
-            if parent is not None and parent.phase == "personal_stopped":
+            try:
+                parent = authority._locked_work_parent(connection, spec)
+            except InitiativeMandateDenied as error:
+                raise DelegatedWorkConflict("native admission block receipt differs") from error
+            if parent is None:
                 return
-            rows = connection.execute(sa.select(operational_events).where(
-                e.tenant_id == scope.tenant_id, e.installation_id == scope.installation_id,
-                e.thread_id == spec.origin.thread_id).order_by(e.sequence)).all()
-            admission = authority._work_admission(tuple(_event_from_row(row) for row in rows), spec)
-            if (parent is None or parent.phase != "initiative_work_waiting"
-                    or parent.status != "waiting_for_proof"
-                    or parent.revision != admission_revision or admission is None
-                    or admission.sequence != admission_revision):
+            if parent.revision != admission_revision:
                 raise DelegatedWorkConflict("native admission block receipt differs")
-            transition_timeline_thread(connection, scope, thread_id=spec.origin.thread_id,
-                expected_revision=admission_revision,
-                checkpoint_id=(spec.origin.thread_id + ":digital-outcome" if spec.generation == 1
-                               else spec.origin.thread_id + ":digital-outcome:" + spec.work_id),
+            checkpoint, data = _runtime().mandate_outcome(spec, work.state, None, None, False, work.error_code)
+            transition_timeline_thread(connection, authority.owner._scope, thread_id=spec.origin.thread_id,
+                expected_revision=admission_revision, checkpoint_id=checkpoint,
                 phase="initiative_blocked", status="needs_help",
                 event_type="PERSONAL_INITIATIVE_BLOCKED", occurred_at=now,
-                data={"intent_id": spec.origin.intent_id, "origin": "eva_initiative",
-                      "work_id": spec.work_id, "spec_sha256": spec.sha256,
-                      "work_state": work.state, "reason": work.error_code,
-                      "delegated_usage": None, **work.effect_state})
+                data={**data, **work.effect_state})
         finally:
             PostgresOperationalTimeline(self._engine, self.scope)._scope(connection)
             self._scope(connection)
@@ -754,15 +743,14 @@ class PostgresDelegatedWorkStore(PostgresScopedRole):
                     or owner._authority != self.scope):
                 raise DelegatedWorkConflict("native refresh owner authority differs")
             owner._authorize(conn, now)
-            parent_query = owner._query().where(
-                operational_checkpoints.c.thread_id == work.spec.origin.thread_id)
+            parent_query = owner._query(thread_id=work.spec.origin.thread_id)
             # Queue-to-parent lock order also exists in claim_next. Never wait on
             # a resume that already holds the parent and is waiting for this row.
             parent = conn.execute(parent_query.with_for_update(
                 of=operational_checkpoints, skip_locked=True)).one_or_none()
             if parent is None and conn.execute(parent_query).one_or_none() is not None:
                 return None  # Parent is busy; do not confuse a lock with deletion.
-            events = authority.timeline.events(work.spec.origin.thread_id) if parent is not None else ()
+            events = authority.timeline._events_on(conn, work.spec.origin.thread_id) if parent is not None else ()
             event = events[-1] if events else None
             data = {} if event is None else event.payload.get("data", {})
             expected_phase = "initiative_work_waiting" if work.state == "admitted" else "initiative_blocked"

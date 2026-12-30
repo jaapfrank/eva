@@ -6,6 +6,7 @@ use pyo3::types::{PyDict, PyList, PyTuple};
 use std::collections::{BTreeSet, HashSet};
 
 type Obj<'p> = Bound<'p, PyAny>;
+mod presentation;
 mod research;
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -13,6 +14,7 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(model_catalog, m)?)?;
     m.add_function(wrap_pyfunction!(model_history, m)?)?;
     m.add_function(wrap_pyfunction!(model_tools, m)?)?;
+    presentation::register(m)?;
     research::register(m)
 }
 

@@ -498,3 +498,26 @@ pub(crate) fn conversation_checkpoint<'p>(
     };
     Ok((d, event))
 }
+
+/// A competing adoption may have linked the same intent while this worker
+/// waited for a revision. Only a single matching durable link is a replay.
+#[pyfunction]
+pub(super) fn conversation_link<'p>(
+    turn: &Obj<'p>, receipt: &Obj<'p>, history: &Obj<'p>,
+) -> PyResult<Option<Dict<'p>>> {
+    let py = turn.py();
+    let data = PyDict::new(py);
+    attrs(&data, turn, &["conversation_id", "message_id", "principal_id"])?;
+    data.set_item("action_name", receipt.getattr("call")?.getattr("name")?)?;
+    data.set_item("intent_id", receipt.getattr("output")?.get_item("intent_id")?.str()?)?;
+    data.set_item("kind", "conversation_action_link")?;
+    let mut linked = false;
+    for event in history.try_iter()? {
+        let event = event?;
+        if event.getattr("event_type")?.eq("PERSONAL_INTENT_LINKED")? {
+            require(!linked && conversation_event(&event)?.eq(&data)?, py, "conversation action link differs")?;
+            linked = true;
+        }
+    }
+    Ok((!linked).then_some(data))
+}

@@ -526,16 +526,18 @@ class PostgresOperationalTimeline:
             transaction = connection.begin()
             try:
                 self._scope(connection)
-                rows = connection.execute(
-                    sa.select(operational_events)
-                    .where(
-                        thread_filter(operational_events, self._scope_value, thread_id),
-                    )
-                    .order_by(operational_events.c.sequence)
-                ).all()
-                return _timeline().timeline_history(rows, False)
+                return self._events_on(connection, thread_id)
             finally:
                 transaction.rollback()
+
+    def _events_on(self, connection: sa.Connection, thread_id: str) -> tuple[TimelineEvent, ...]:
+        """Read verified history on the caller's already scoped transaction."""
+        rows = connection.execute(
+            sa.select(operational_events)
+            .where(thread_filter(operational_events, self._scope_value, thread_id))
+            .order_by(operational_events.c.sequence)
+        ).all()
+        return _timeline().timeline_history(rows, False)
 
     def _event_groups(self, connection, states):
         event_columns = operational_events.c
@@ -614,6 +616,7 @@ class PostgresOperationalTimeline:
         last_error_fingerprint: str | None = None,
         limit: int = 32,
         oldest_first: bool = False,
+        waiting_expired_at: datetime | None = None,
     ) -> tuple[CheckpointState, ...]:
         """List scoped work cursors for a background recovery worker."""
 
@@ -633,6 +636,13 @@ class PostgresOperationalTimeline:
             == self._scope_value.installation_id,
             operational_checkpoints.c.thread_id.startswith(thread_prefix),
         )
+        if waiting_expired_at is not None:
+            # Exclude live leases before LIMIT. A missing deadline cannot prove expiry.
+            _require_utc_second(waiting_expired_at, "waiting_expired_at")
+            statement = statement.where(sa.or_(
+                operational_checkpoints.c.status != "waiting_for_proof",
+                operational_checkpoints.c.deadline <= waiting_expired_at,
+            ))
         if phases:
             statement = statement.where(operational_checkpoints.c.phase.in_(phases))
         if statuses:

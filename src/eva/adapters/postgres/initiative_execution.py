@@ -16,7 +16,7 @@ from eva.adapters.postgres.operational_timeline import (
 )
 from eva.application.conversation import ConversationConflict, ConversationTurn
 from eva.application.memory_audience import MemoryAudience
-from eva.application.initiative_execution import unstarted_profile_refresh, certified_preparation_evidence, valid_preparation_evidence
+from eva.application.initiative_execution import unstarted_profile_refresh, certified_preparation_evidence
 from eva.contracts.canonical_json import canonical_sha256
 
 
@@ -99,24 +99,23 @@ class PostgresInitiativeAuthority:
         with self.owner._engine.begin() as conn:
             self.owner._authorize(conn, now)
         try:
-            state = self.timeline.load(self.thread)
+            state, events = self.timeline.load_with_events(self.thread)
         except TimelineNotFound:
             try:
-                state = self.timeline.create_thread(thread_id=self.thread,
+                self.timeline.create_thread(thread_id=self.thread,
                     checkpoint_id=self.thread + ":admitted", occurred_at=now,
                     data={"mandate_sha256": digest, "authorization_source": data["authorization_source"]})
             except CheckpointConflict:
-                state = self.timeline.load(self.thread)
+                pass  # The winning admission still needs the checks below.
+            state, events = self.timeline.load_with_events(self.thread)
         if state.phase == "initiative_mandate_revoked":
             raise InitiativeMandateDenied("initiative mandate was durably revoked")
-        latest = self.timeline.events(self.thread)[-1].payload["data"]
+        latest = events[-1].payload["data"]
         if latest.get("mandate_sha256") != digest:
             raise InitiativeMandateDenied("initiative mandate revision changed; owner admission required")
         if not data["enabled"]:
             self.revoke()
             raise InitiativeMandateDenied("initiative mandate revoked")
-        if state.phase == "initiative_mandate_revoked":
-            raise InitiativeMandateDenied("initiative mandate was durably revoked")
         return data, digest
 
     def _admitted_digest(self, conn):
@@ -196,20 +195,7 @@ class PostgresInitiativeAuthority:
     def digital_grant(self, profile, *, repair=False):
         from eva.contracts.delegated_digital_work import DelegatedDigitalWorkGrant
         policy, _ = self.policy()
-        if repair and policy.get("self_repair", {}).get("enabled") is not True:
-            raise InitiativeMandateDenied("automatic repair is disabled")
-        digital = _work_profile(policy, repair=repair)
-        if (digital is None or digital["worker_profile_release_sha256"]
-                != profile.release.worker_profile_release_sha256):
-            raise InitiativeMandateDenied("digital initiative host profile is not admitted")
-        permitted = set(digital["capability_ids"]) | {c["action_name"] for c in policy["capabilities"]}
-        grant = profile.grant().to_payload()
-        grant["capability_ids"] = [name for name in grant["capability_ids"] if name in permitted]
-        if (repair and policy["self_repair"].get("digital_work")
-                and set(grant["capability_ids"]) != permitted):
-            raise InitiativeMandateDenied("installed repair tools differ from the separate grant")
-        if not grant["capability_ids"]:
-            raise InitiativeMandateDenied("digital initiative has no installed admitted capability")
+        grant = task_engine().mandate_grant(policy, _work_profile(policy, repair=repair), profile, repair)
         return DelegatedDigitalWorkGrant.model_validate(grant)
 
     def bind_work(self, spec):
@@ -225,94 +211,33 @@ class PostgresInitiativeAuthority:
             raise InitiativeMandateDenied("native digital owner binding differs")
         claim = PostgresPersonalInterestStore._claim_from_events(owner._tenant_id,
             owner._installation_id, self.timeline.events(origin.thread_id), origin.claim_revision)
-        guard, turn = self.bind(claim, work_spec=spec)
-        expected = {key: getattr(turn, key) for key in (
-            "tenant_id", "installation_id", "principal_id", "conversation_id", "message_id")}
-        expected["audience"] = {"kind": "private_person", "principal_id": turn.principal_id}
-        if (spec.source.model_dump(mode="json") != expected
-                or canonical_sha256(PostgresConversationJournal._ingress_data(turn)) != spec.source_ingress_sha256
-                or origin.intent_id != claim.intent_id or self._work_mandate(spec) != guard.mandate_sha):
+        _, digest = self.policy()
+        guard, turn = self._bind_durable(claim, digest, work_spec=spec)
+        if not task_engine().mandate_source(spec, turn, claim, PostgresConversationJournal._ingress_data(turn)):
             raise InitiativeMandateDenied("native digital source differs from its durable initiative")
-        policy, _ = self.policy()
+        # check_locked already matched the admission and revision against this
+        # exact guard. Recheck the live host policy before exposing its grant.
+        policy, digest = self.policy()
         digital = _work_profile(policy, repair=guard._repair_incident_id is not None)
-        if (digital is None or digital["worker_profile_release_sha256"] != spec.worker_profile_release_sha256
-                or not set(spec.grant.capability_ids).issubset(
-                    set(digital["capability_ids"]) | {c["action_name"] for c in policy["capabilities"]})):
+        if digest != guard.mandate_sha or not task_engine().mandate_capabilities(policy, digital, spec):
             raise InitiativeMandateDenied("native digital capability binding differs")
         return guard, turn
 
     @staticmethod
     def _work_admission(events, spec):
         """Validate the immutable host admission chain, including old same-policy resumes."""
-        admitted = {}
-        for event in events:
-            data = event.payload.get("data", {})
-            digest = data.get("mandate_sha256")
-            if (event.event_type not in {"PERSONAL_INITIATIVE_WORK_ADMITTED", "PERSONAL_INITIATIVE_WORK_RESUMED"}
-                    or canonical_sha256(event.payload) != event.payload_sha256
-                    or data.get("intent_id") != spec.origin.intent_id
-                    or not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None
-                    or not isinstance(data.get("spec_sha256"), str)
-                    or re.fullmatch(r"[0-9a-f]{64}", data["spec_sha256"]) is None):
-                continue
-            if event.event_type == "PERSONAL_INITIATIVE_WORK_ADMITTED":
-                if (event.sequence != spec.origin.claim_revision + 1
-                        or digest != spec.origin.mandate_sha256
-                        or data.get("work_id") != "work:eva-initiative:" + spec.origin.intent_id.removeprefix("personal-interest:")):
-                    continue
-                generation = 1
-            else:
-                prior = admitted.get((data.get("previous_work_id"), data.get("previous_spec_sha256")))
-                if (prior is None or type(data.get("generation")) is not int
-                        or data["generation"] != prior[1] + 1
-                        or data.get("source_ingress_sha256") != spec.source_ingress_sha256
-                        or data.get("recovery_kind") not in {"explicit_private_owner_native_resume",
-                            "host_unstarted_profile_refresh", "host_certified_prepare_recovery",
-                             NATIVE_REPAIR_RATE_LIMIT_RECOVERY}
-                        or (data.get("recovery_kind") == NATIVE_REPAIR_RATE_LIMIT_RECOVERY
-                            and not valid_repair_rate_limit_recovery(data))
-                        or (data.get("recovery_kind") == "host_unstarted_profile_refresh"
-                            and (data.get("previous_mandate_sha256") != digest
-                                or data.get("unstarted_evidence_sha256") != canonical_sha256({
-                                    "work_id": data.get("previous_work_id"),
-                                    "spec_sha256": data.get("previous_spec_sha256"),
-                                    "claim_count": 0, "call_id": None, "call_started_at": None,
-                                    "error_code": "unstarted_profile_superseded"})))
-                        or (data.get("recovery_kind") == "host_certified_prepare_recovery"
-                            and (data.get("previous_mandate_sha256") != digest
-                                or not valid_preparation_evidence(data.get("preparation_evidence"),
-                                    work_id=data.get("previous_work_id"), spec_sha256=data.get("previous_spec_sha256"))
-                                or data.get("preparation_evidence_sha256") != canonical_sha256(data.get("preparation_evidence"))))
-                        or not isinstance(data.get("recovery_ingress_sha256"), str)
-                        or re.fullmatch(r"[0-9a-f]{64}", data["recovery_ingress_sha256"]) is None):
-                    continue
-                previous_digest = prior[0].payload["data"]["mandate_sha256"]
-                # Legacy resume admissions had no revision field and were restricted
-                # to the original mandate. Do not reinterpret them as revision grants.
-                if "previous_mandate_sha256" in data:
-                    if data["previous_mandate_sha256"] != previous_digest:
-                        continue
-                elif digest != spec.origin.mandate_sha256 or digest != previous_digest:
-                    continue
-                generation = data["generation"]
-            admitted[(data.get("work_id"), data["spec_sha256"])] = (event, generation)
-        matched = admitted.get((spec.work_id, spec.sha256))
-        if matched is None or matched[1] != spec.generation:
-            return None
-        event = matched[0]
-        if spec.generation > 1 and event.payload["data"].get("previous_work_id") != spec.parent_task_id:
-            return None
-        return event
+        return task_engine().mandate_admission(events, spec, RATE_LIMIT_FINGERPRINT)
 
-    def _work_mandate(self, spec):
-        admission = self._work_admission(self.timeline.events(spec.origin.thread_id), spec)
+    def _work_mandate(self, spec, *, events=None):
+        if events is None:
+            events = self.timeline.events(spec.origin.thread_id)
+        admission = self._work_admission(events, spec)
         if admission is None:
             raise InitiativeMandateDenied("native work has no exact host admission")
         return admission.payload["data"]["mandate_sha256"]
 
     def bind_resume_work(self, previous, spec, *, now, _connection=None):
         """Admission-only guard; resume never invents another native source claim."""
-        from eva.adapters.postgres.conversation_actions import PostgresPersonalInterestStore
         from eva.contracts.delegated_digital_work import DelegatedInitiativeDigitalWorkSpec
         if (type(previous.spec) is not DelegatedInitiativeDigitalWorkSpec
                 or type(spec) is not DelegatedInitiativeDigitalWorkSpec
@@ -324,11 +249,9 @@ class PostgresInitiativeAuthority:
                 or spec.source_ingress_sha256 != previous.spec.source_ingress_sha256
                 or spec.execution_id != previous.spec.execution_id or spec.grant != previous.spec.grant):
             raise InitiativeMandateDenied("native resume requires its retained known failed attempt")
-        self._retained_work_source(previous, now=now, _connection=_connection)
-        claim = PostgresPersonalInterestStore._claim_from_events(self.owner._tenant_id,
-            self.owner._installation_id, self.timeline.events(spec.origin.thread_id),
-            spec.origin.claim_revision)
-        return self.bind(claim, work_spec=spec, resume_work=previous, _connection=_connection)
+        _, claim = self._retained_work_binding(previous, now=now, _connection=_connection)
+        _, digest = self.policy()
+        return self._bind_durable(claim, digest, work_spec=spec, resume_work=previous, _connection=_connection)
 
     def work_memory_source(self, work, *, now):
         """Read-only outcome-memory compatibility; no new execution authority."""
@@ -336,6 +259,10 @@ class PostgresInitiativeAuthority:
 
     def _retained_work_source(self, work, *, now, _connection=None):
         """Read a retained outcome's original intent; never grant another action."""
+        turn, _ = self._retained_work_binding(work, now=now, _connection=_connection)
+        return turn
+
+    def _retained_work_binding(self, work, *, now, _connection=None):
         from eva.adapters.postgres.conversation_actions import PostgresPersonalInterestStore
         from eva.adapters.postgres.conversation_journal import PostgresConversationJournal
         from eva.contracts.delegated_digital_work import DelegatedInitiativeDigitalWorkSpec
@@ -350,29 +277,19 @@ class PostgresInitiativeAuthority:
             from contextlib import nullcontext
             with (owner._engine.begin() if _connection is None else nullcontext(_connection)) as conn:
                 owner._authorize(conn, now)
-                row = conn.execute(owner._query().where(
-                    operational_checkpoints.c.thread_id == spec.origin.thread_id)
+                row = conn.execute(owner._query(thread_id=spec.origin.thread_id)
                     .with_for_update(of=operational_checkpoints)).one_or_none()
                 if row is None:
                     raise InitiativeMandateDenied("initiative memory source is absent")
-                events = self.timeline.events(spec.origin.thread_id)
+                events = self.timeline._events_on(conn, spec.origin.thread_id)
         except (RuntimeError, TimelineNotFound) as error:
             raise InitiativeMandateDenied("initiative memory source is unavailable") from error
         claim = PostgresPersonalInterestStore._claim_from_events(
             owner._tenant_id, owner._installation_id, events, spec.origin.claim_revision)
         turn = execution_turn(claim)
-        expected = {key: getattr(turn, key) for key in (
-            "tenant_id", "installation_id", "principal_id", "conversation_id", "message_id")}
-        expected["audience"] = {"kind": "private_person", "principal_id": turn.principal_id}
-        admission = self._work_admission(events, spec)
-        bound = {} if admission is None else admission.payload.get("data", {})
-        if (claim.principal_id != str(owner._owner) or claim.intent_id != spec.origin.intent_id
-                or spec.source.model_dump(mode="json") != expected
-                or canonical_sha256(PostgresConversationJournal._ingress_data(turn))
-                    != spec.source_ingress_sha256
-                or bound.get("work_id") != spec.work_id
-                or bound.get("spec_sha256") != spec.sha256
-                or admission is None):
+        if (claim.principal_id != str(owner._owner)
+                or not task_engine().mandate_source(spec, turn, claim, PostgresConversationJournal._ingress_data(turn))
+                or self._work_admission(events, spec) is None):
             raise InitiativeMandateDenied("initiative memory source binding differs")
         if work.state in {"succeeded", "verified"}:
             completion = next((event for event in reversed(events)
@@ -383,7 +300,7 @@ class PostgresInitiativeAuthority:
                     or completed.get("spec_sha256") != spec.sha256
                     or completed.get("result_sha256") != canonical_sha256(work.result.to_payload())):
                 raise InitiativeMandateDenied("initiative memory lacks its completed parent")
-        return turn
+        return turn, claim
 
     def _completed_work(self, conn, work_id, *, now):
         """Retained typed queue/result/parent provenance, without old execution rights."""
@@ -450,17 +367,16 @@ class PostgresInitiativeAuthority:
         spec = work.spec
         if not isinstance(spec, DelegatedInitiativeDigitalWorkSpec):
             raise InitiativeMandateDenied("review requires completed initiative work")
-        adopted = next((event for event in self.timeline.events(spec.origin.thread_id)
+        events = self.timeline.events(spec.origin.thread_id)
+        adopted = next((event for event in events
             if event.event_type == 'PERSONAL_INTENT_ADOPTED'), None)
         data = {} if adopted is None else adopted.payload["data"]
         if not isinstance(data, dict):
             raise InitiativeMandateDenied("invalid adoption receipt")
         incident = data.get("repair_incident_id")
         digital = _work_profile(policy, repair=incident is not None)
-        if (digest != self._work_mandate(spec) or digital is None
-                or digital["worker_profile_release_sha256"] != spec.worker_profile_release_sha256
-                or not set(spec.grant.capability_ids).issubset(
-                    set(digital["capability_ids"]) | {cap["action_name"] for cap in policy["capabilities"]})):
+        if (digest != self._work_mandate(spec, events=events)
+                or not task_engine().mandate_capabilities(policy, digital, spec)):
             raise InitiativeMandateDenied("completed native work mandate or grant changed")
         from eva.adapters.postgres.conversation_journal import PostgresConversationJournal
         PostgresConversationJournal(self.owner._engine, self.owner._scope).ensure_running(turn)
@@ -503,45 +419,44 @@ class PostgresInitiativeAuthority:
                 or datetime.fromisoformat(target["retention_until"].replace("Z", "+00:00")) <= now
                 or "apply_reviewed_component_improvement" not in work.spec.grant.capability_ids):
             raise InitiativeMandateDenied("reviewed native publication binding differs")
+        events = self.timeline.events(work.spec.origin.thread_id)
         claim = PostgresPersonalInterestStore._claim_from_events(self.owner._tenant_id,
-            self.owner._installation_id, self.timeline.events(work.spec.origin.thread_id),
-            work.spec.origin.claim_revision)
-        thread = "initiative-execution:" + claim.intent_id.removeprefix("personal-interest:")
-        # This is the original native execution thread; never create a terminal mandate.
-        self.timeline.load(thread)
-        expected = {"intent_id": claim.intent_id, "origin": "eva_initiative",
-            "mandate_sha256": work.spec.origin.mandate_sha256, "turn_sha256": canonical_sha256({
-                "principal_id": turn.principal_id, "conversation_id": turn.conversation_id,
-                "message_id": turn.message_id, "text": turn.text, "occurred_at": turn.occurred_at})}
-        if self.timeline.events(thread)[0].payload.get("data") != expected:
+            self.owner._installation_id, events, work.spec.origin.claim_revision)
+        thread, expected = task_engine().mandate_execution_binding(claim, turn, work.spec.origin.mandate_sha256)
+        # Reopen the original execution. This path cannot issue a new admission.
+        _, execution = self.timeline.load_with_events(thread)
+        if execution[0].payload.get("data") != expected:
             raise InitiativeMandateDenied("original native execution binding differs")
-        guard = ReviewedNativeSavedArtifactGuard(self, claim, turn, self._work_mandate(work.spec),
+        guard = ReviewedNativeSavedArtifactGuard(self, claim, turn, self._work_mandate(work.spec, events=events),
             thread, work=work, publication=publication, candidate_content=candidate_content)
         guard.check(turn)
         return guard, turn
+
+    def _locked_work_parent(self, conn, spec):
+        """Check the parent and the admitted work within the queue transaction."""
+        row = conn.execute(self.owner._query(thread_id=spec.origin.thread_id)
+            .with_for_update(of=operational_checkpoints)).one_or_none()
+        if row is None:
+            raise InitiativeMandateDenied("native parent is absent")
+        if row.phase == "personal_stopped":
+            return None
+        events = self.timeline._events_on(conn, spec.origin.thread_id)
+        admission = self._work_admission(events, spec)
+        if (row.phase != "initiative_work_waiting" or row.status != "waiting_for_proof"
+                or admission is None or row.revision != admission.sequence):
+            raise InitiativeMandateDenied("native parent outcome no longer matches")
+        # The hash-verified admission is the event at this exact revision.
+        if not events or events[-1] != admission:
+            raise InitiativeMandateDenied("native parent work receipt differs")
+        return row
 
     def settle_work(self, conn, spec, *, state, result, usage, now, guard=None):
         """Persist the real outcome on its original parent in the queue transaction."""
         owner = self.owner
         self.timeline._scope(conn)
-        c, e = operational_checkpoints.c, operational_events.c
-        row = conn.execute(owner._query().where(c.thread_id == spec.origin.thread_id)
-            .with_for_update(of=operational_checkpoints)).one_or_none()
+        row = self._locked_work_parent(conn, spec)
         if row is None:
-            raise InitiativeMandateDenied("native parent is absent")
-        if row.phase == "personal_stopped":
-            return  # Stop wins; a late result cannot manufacture completion.
-        admission = self._work_admission(self.timeline.events(spec.origin.thread_id), spec)
-        if (row.phase != "initiative_work_waiting" or row.status != "waiting_for_proof"
-                or admission is None or row.revision != admission.sequence):
-            raise InitiativeMandateDenied("native parent outcome no longer matches")
-        bound = conn.execute(sa.select(e.payload, e.payload_sha256).where(
-            e.tenant_id == owner._scope.tenant_id, e.installation_id == owner._scope.installation_id,
-            e.thread_id == row.thread_id, e.sequence == row.revision)).one()
-        if (canonical_sha256(bound.payload) != bytes(bound.payload_sha256).hex()
-                or bound.payload["data"].get("spec_sha256") != spec.sha256
-                or bound.payload["data"].get("work_id") != spec.work_id):
-            raise InitiativeMandateDenied("native parent work receipt differs")
+            return  # Stop wins over a late result.
         complete = state == "succeeded" and result is not None and guard is not None
         if complete:
             try:
@@ -552,38 +467,29 @@ class PostgresInitiativeAuthority:
                     complete = matches_saved_draft(guard, spec, result.output)
             except (InitiativeMandateDenied, RuntimeError):
                 complete = False
-        data = {"intent_id": spec.origin.intent_id, "origin": "eva_initiative",
-            "work_id": spec.work_id, "spec_sha256": spec.sha256, "work_state": state}
-        if complete:
-            data.update(content=result.output, content_sha256=result.output_sha256,
-                filename="initiatief-resultaat.md", provider="eva:delegated-digital-work",
-                conversation_id=spec.source.conversation_id, message_id=spec.source.message_id,
-                call_id=result.call_id, result_sha256=canonical_sha256(result.to_payload()),
-                delegated_usage=usage.to_payload(), semantic_verification=False)
-        else:
-            data.update(reason="Digitale uitvoering niet bevestigd onder het actuele initiatiefmandaat.",
-                delegated_usage=None if usage is None else usage.to_payload())
+        checkpoint, data = task_engine().mandate_outcome(spec, state, result, usage, complete,
+            "Digitale uitvoering niet bevestigd onder het actuele initiatiefmandaat.")
         transition_timeline_thread(conn, owner._scope, thread_id=row.thread_id,
-            expected_revision=row.revision, checkpoint_id=(row.thread_id + ":digital-outcome"
-                if spec.generation == 1 else row.thread_id + ":digital-outcome:" + spec.work_id),
+            expected_revision=row.revision, checkpoint_id=checkpoint,
             phase="initiative_completed" if complete else "initiative_blocked",
             status="completed" if complete else "needs_help",
             event_type="PERSONAL_INITIATIVE_COMPLETED" if complete else "PERSONAL_INITIATIVE_BLOCKED",
             occurred_at=now, data=data)
 
     def bind(self, claim, *, work_spec=None, resume_work=None, _connection=None):
-        policy, digest = self.policy()
         from eva.adapters.postgres.conversation_actions import PostgresPersonalInterestStore
+        _, digest = self.policy()
         durable = PostgresPersonalInterestStore._claim_from_events(
             claim.tenant_id, claim.installation_id, self.timeline.events(claim.thread_id), claim.revision)
         if durable != claim:
             raise InitiativeMandateDenied("initiative claim differs from its durable native source")
+        return self._bind_durable(durable, digest, work_spec=work_spec, resume_work=resume_work, _connection=_connection)
+
+    def _bind_durable(self, claim, digest, *, work_spec=None, resume_work=None, _connection=None):
+        """Use a claim already reconstructed from its verified durable events."""
         turn = execution_turn(claim)
-        thread = "initiative-execution:" + claim.intent_id.removeprefix("personal-interest:")
-        data = {"intent_id": claim.intent_id, "origin": "eva_initiative",
-                "mandate_sha256": (digest if work_spec is None else work_spec.origin.mandate_sha256), "turn_sha256": canonical_sha256({
-                    "principal_id": turn.principal_id, "conversation_id": turn.conversation_id,
-                    "message_id": turn.message_id, "text": turn.text, "occurred_at": turn.occurred_at})}
+        thread, data = task_engine().mandate_execution_binding(
+            claim, turn, digest if work_spec is None else work_spec.origin.mandate_sha256)
         if work_spec is not None:
             existing = self.timeline.events(thread)
             if not existing or existing[0].payload.get("data") != data:
@@ -648,7 +554,7 @@ class NativeInitiativeGuard:
                 principal_id=str(owner._owner), now=datetime.now(UTC).replace(microsecond=0))
         # Resolve repair ancestry before locking the current child. Every stage
         # uses mandate -> original intent -> source -> current intent order.
-        adopted = conn.execute(owner._query().where(c.thread_id == self.claim.thread_id)).one_or_none()
+        adopted = conn.execute(owner._query(thread_id=self.claim.thread_id)).one_or_none()
         repair = {} if adopted is None else adopted.adoption["data"]
         draft_policy = "save_private_draft" in policy.get("digital_work", {}).get("capability_ids", ())
         if draft_policy and repair.get("repair_incident_id") is not None:
@@ -689,11 +595,11 @@ class NativeInitiativeGuard:
             if (repair.get("repair_mandate_sha256") != binding["mandate_sha256"]
                     or self.repair_role not in (None, "original_behavior_oracle", "independent_review")):
                 raise InitiativeMandateDenied("automatic repair stage binding differs")
-        row = conn.execute(owner._query().where(c.thread_id == self.claim.thread_id)
+        row = conn.execute(owner._query(thread_id=self.claim.thread_id)
             .with_for_update(of=operational_checkpoints)).one_or_none()
         if self.resume_work is not None:
             previous = self.resume_work
-            events = self.authority.timeline.events(self.claim.thread_id)
+            events = self.authority.timeline._events_on(conn, self.claim.thread_id)
             outcome = events[-1] if events else None
             data = {} if outcome is None else outcome.payload.get("data", {})
             if (row is None or row.phase != "initiative_blocked" or row.status != "needs_help"
@@ -709,7 +615,7 @@ class NativeInitiativeGuard:
                 raise InitiativeMandateDenied("native failure was stopped, superseded or is uncertain")
             return row
         admission = (None if self.work_spec is None else self.authority._work_admission(
-            self.authority.timeline.events(self.claim.thread_id), self.work_spec))
+            self.authority.timeline._events_on(conn, self.claim.thread_id), self.work_spec))
         revision = self.claim.revision if self.work_spec is None else (
             None if admission is None else admission.sequence)
         phase = "initiative_work_waiting" if self.work_spec is not None else "exploration_claimed"
@@ -900,7 +806,7 @@ class ReviewedNativeSavedArtifactGuard(NativeInitiativeGuard):
         from eva.adapters.postgres.conversation_journal import PostgresConversationJournal
         PostgresConversationJournal(owner._engine, owner._scope).ensure_running(turn)
         self._check_target_source(now)
-        return conn.execute(owner._query().where(c.thread_id == self.claim.thread_id)).one()
+        return conn.execute(owner._query(thread_id=self.claim.thread_id)).one()
 
     def _check_target_source(self, now):
         from eva.adapters.postgres.memory_outbox import PostgresMemoryOutbox

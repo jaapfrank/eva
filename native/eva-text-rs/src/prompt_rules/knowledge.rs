@@ -6,7 +6,7 @@ use std::sync::LazyLock;
 
 // Closed subjects: an arbitrary proper name, device, quoted text or place
 // relative to the speaker must never pass as a public knowledge question.
-fn independent(raw: &str) -> bool {
+pub(crate) fn independent(raw: &str) -> bool {
     if raw.len() > 160 || raw.chars().any(char::is_control) {
         return false;
     }

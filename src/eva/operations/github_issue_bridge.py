@@ -54,74 +54,72 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 )
 
 _STOPWORDS = frozenset(
-    {
-        "de",
-        "het",
-        "een",
-        "en",
-        "van",
-        "op",
-        "in",
-        "te",
-        "voor",
-        "met",
-        "bij",
-        "naar",
-        "uit",
-        "aan",
-        "als",
-        "dat",
-        "die",
-        "dit",
-        "niet",
-        "wel",
-        "ook",
-        "nog",
-        "maar",
-        "kan",
-        "wordt",
-        "zijn",
-        "eva",
-        "bug",
-        "idee",
-        "issue",
-        "the",
-        "and",
-        "for",
-        "with",
-    }
+    "de het een en van op in te voor met bij naar uit aan als dat die dit niet wel ook "
+    "nog maar kan wordt zijn eva bug idee issue the and for with".split()
 )
 
 
-def sanitize_github_text(text: str, *, extra_redactions: Iterable[str] = ()) -> str:
-    """Strip secrets, credentials, private LAN/Tailscale addresses, and personal names before GitHub upload."""
-    cleaned = str(text or "")
-    for pattern, replacement in _SECRET_PATTERNS:
-        cleaned = pattern.sub(replacement, cleaned)
-    names = sorted(
-        {str(name).strip() for name in extra_redactions if len(str(name or "").strip()) >= 3},
-        key=len,
-        reverse=True,
+def _redactor(extra_redactions: Iterable[str]) -> Callable[[str], str]:
+    names = {str(name or "").strip() for name in extra_redactions}
+    personal = tuple(
+        (re.compile(rf"\b{re.escape(name)}\b", re.IGNORECASE), "[GEZINSLID]")
+        for name in sorted(names, key=len, reverse=True) if len(name) >= 3
     )
-    for name in names:
-        cleaned = re.sub(rf"\b{re.escape(name)}\b", "[GEZINSLID]", cleaned, flags=re.IGNORECASE)
-    return cleaned.strip()
+    patterns = _SECRET_PATTERNS + personal
+
+    def clean(text: str) -> str:
+        value = str(text or "")
+        for pattern, replacement in patterns:
+            value = pattern.sub(replacement, value)
+        return value.strip()
+
+    return clean
 
 
-def _significant_tokens(text: str) -> set[str]:
-    words = re.findall(r"[a-z0-9]{3,}", str(text or "").lower())
-    return {w for w in words if w not in _STOPWORDS}
+def sanitize_github_text(text: str, *, extra_redactions: Iterable[str] = ()) -> str:
+    """Strip credentials, private network addresses and household names before upload."""
+    return _redactor(extra_redactions)(text)
+
+
+def _terms(text: str) -> set[str]:
+    return set(re.findall(r"[a-z0-9]{3,}", text)) - _STOPWORDS
+
+
+def _similarity(left: set[str], right: set[str]) -> float:
+    shared = len(left & right)
+    return shared / (len(left) + len(right) - shared) if shared else 0.0
 
 
 def title_similarity(title_a: str, title_b: str) -> float:
     """Compute Jaccard similarity over significant keywords for issue deduplication."""
-    tok_a = _significant_tokens(title_a)
-    tok_b = _significant_tokens(title_b)
-    if not tok_a or not tok_b:
-        return 0.0
-    inter = len(tok_a & tok_b)
-    union = len(tok_a | tok_b)
-    return inter / union if union else 0.0
+    return _similarity(_terms(str(title_a or "").lower()), _terms(str(title_b or "").lower()))
+
+
+def _issue_match(title: str, titles: list[str], threshold: float) -> int | None:
+    if not titles:
+        return None
+    # The installer also runs with just the standard library.
+    try:
+        import eva_text_rs
+    except ModuleNotFoundError as exc:
+        if exc.name != "eva_text_rs":
+            raise
+        eva_text_rs = None
+    query = title.lower()
+    candidates = [s.lower() for s in titles]
+    match = getattr(eva_text_rs, "github_issue_match", None)
+    if match is not None and eva_text_rs.INTERFACE_VERSION == 1:
+        return match(query, candidates, threshold, _STOPWORDS)
+    tokens = _terms(query)
+    best = None
+    score = 0.0
+    for index, candidate in enumerate(candidates):
+        similarity = _similarity(tokens, _terms(candidate))
+        if similarity >= threshold and similarity > score:
+            best, score = index, similarity
+            if score == 1.0:
+                break
+    return best
 
 
 def _default_http_json(
@@ -215,7 +213,7 @@ class GitHubIssueBridge:
         cand = str(explicit_repo or os.environ.get("EVA_GITHUB_ISSUES_REPO") or "").strip()
         if cand and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", cand):
             return cand
-        for probe_dir in [self.repo_root, Path("/opt/eva2")]:
+        for probe_dir in dict.fromkeys((self.repo_root, Path("/opt/eva2"))):
             if probe_dir is None or not probe_dir.is_dir():
                 continue
             try:
@@ -286,8 +284,8 @@ class GitHubIssueBridge:
     def status(self, *, repo: str = "") -> dict[str, Any]:
         resolved_repo = self.resolve_repo(repo)
         token = self._load_token()
-        pending = self._read_pending_login()
         if not token:
+            pending = self._read_pending_login()
             return {
                 "ok": True,
                 "authenticated": False,
@@ -421,6 +419,17 @@ class GitHubIssueBridge:
             "message_nl": f"GitHub-koppeling nog niet afgerond: {payload.get('error_description') or err or f'HTTP {code}'}",
         }
 
+    def _open_issues(self, resolved_repo: str, token: str, limit: int) -> tuple[int, list[Mapping] | None]:
+        per_page = max(1, min(int(limit), 50))
+        url = f"https://api.github.com/repos/{resolved_repo}/issues?state=open&per_page={per_page}"
+        code, payload = self._http_json("GET", url, self._api_headers(token), None)
+        if code != 200 or not isinstance(payload, list):
+            return code, None
+        return code, [
+            item for item in payload
+            if isinstance(item, Mapping) and "pull_request" not in item and "number" in item
+        ]
+
     def list_open_issues(self, *, repo: str = "", limit: int = 30) -> dict[str, Any]:
         resolved_repo = self.resolve_repo(repo)
         if not resolved_repo:
@@ -432,10 +441,8 @@ class GitHubIssueBridge:
                 "needs_login": True,
                 "message_nl": "GitHub is nog niet gekoppeld. Gebruik eerst actie 'start_inloglink'.",
             }
-        per_page = max(1, min(int(limit), 50))
-        url = f"https://api.github.com/repos/{resolved_repo}/issues?state=open&per_page={per_page}"
-        code, payload = self._http_json("GET", url, self._api_headers(token), None)
-        if code != 200 or not isinstance(payload, list):
+        code, rows = self._open_issues(resolved_repo, token, limit)
+        if rows is None:
             return {"ok": False, "http_status": code, "message_nl": f"Kon open issues niet ophalen (HTTP {code})."}
         issues = [
             {
@@ -444,8 +451,7 @@ class GitHubIssueBridge:
                 "url": str(item.get("html_url") or ""),
                 "labels": [str(lb.get("name") or "") for lb in (item.get("labels") or []) if isinstance(lb, Mapping)],
             }
-            for item in payload
-            if isinstance(item, Mapping) and "pull_request" not in item and "number" in item
+            for item in rows
         ]
         return {
             "ok": True,
@@ -478,24 +484,22 @@ class GitHubIssueBridge:
                 "needs_login": True,
                 "message_nl": "GitHub is nog niet gekoppeld. Start eerst 'start_inloglink' om in te loggen.",
             }
-        redactions = self._redaction_terms()
-        clean_title = sanitize_github_text(title, extra_redactions=redactions)[:180]
-        clean_body = sanitize_github_text(body, extra_redactions=redactions)[:6000]
+        clean = _redactor(self._redaction_terms())
+        clean_title = clean(title)[:180]
+        clean_body = clean(body)[:6000]
         if not clean_title and issue_number is None:
             return {"ok": False, "message_nl": "Geef een duidelijke titel voor het GitHub-issue."}
 
         target_num = int(issue_number) if issue_number and int(issue_number) > 0 else None
         matched_title = ""
         if target_num is None:
-            listed = self.list_open_issues(repo=resolved_repo, limit=50)
-            if listed.get("ok"):
-                best_score = 0.0
-                for item in listed.get("issues") or []:
-                    score = title_similarity(clean_title, str(item.get("title") or ""))
-                    if score >= dedup_threshold and score > best_score:
-                        best_score = score
-                        target_num = int(item["number"])
-                        matched_title = str(item.get("title") or "")
+            _, rows = self._open_issues(resolved_repo, token, 50)
+            if rows:
+                titles = [str(row.get("title") or "") for row in rows]
+                index = _issue_match(clean_title, titles, dedup_threshold)
+                if index is not None:
+                    target_num = int(rows[index]["number"])
+                    matched_title = titles[index]
 
         if target_num is not None:
             comment_text = (
@@ -526,7 +530,7 @@ class GitHubIssueBridge:
         if priority in VALID_PRIORITIES:
             labels.append(priority)
         for lbl in extra_labels:
-            clean_lbl = str(lbl or "").strip()
+            clean_lbl = clean(lbl)
             if clean_lbl and clean_lbl not in labels and len(clean_lbl) <= 40:
                 labels.append(clean_lbl)
 
