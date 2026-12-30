@@ -18,7 +18,9 @@ for target in "$config" "$code" "$unit"; do
     fi
 done
 install -d -m 0755 "$code" "$code/eva" "$code/eva/operations"
+install -m 0644 ../../src/eva/private_files.py "$code/eva/"
 install -m 0644 ../../src/eva/operations/{programming_service,programming_transport,programming_workspace,private_file_owner}.py "$code/eva/operations/"
+(cd "$code" && /usr/bin/python3 -EsB -c 'import eva.operations.programming_service')
 install -d -m 0750 -g eva-runtime "$config"
 printf '%s\n' "$image" > "$config/image"
 /usr/bin/python3 -I -c 'import secrets; print(secrets.token_hex(32))' > "$config/token"

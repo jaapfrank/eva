@@ -429,6 +429,8 @@ jobs:
             development/tests/operations/test_briefing_idle_source.py \
             development/tests/operations/test_vault_calendar_read.py \
             development/tests/operations/test_calendar_read_budget.py \
+            development/tests/api/test_paid_speech_overlap.py \
+            development/tests/operations/test_programming_install.py \
             development/tests/api/test_api_rules.py \
             development/tests/application/test_sensory_claim_rules.py \
             development/tests/bootstrap/test_day_reference_batch.py \
