@@ -23,6 +23,27 @@ from eva.contracts.canonical_json import canonical_json_bytes, canonical_sha256
 
 
 living_metadata = sa.MetaData()
+TIMELINE_SCHEMA = "4e_0017_model_lookup"
+
+
+def require_timeline_schema(engine: Engine, *, runtime: bool = False) -> None:
+    """Check before a worker constructs a plan or the core accepts traffic."""
+    with engine.connect() as connection:
+        if runtime:
+            # The Compose runtime has no access to the migration ledger. Verify
+            # the required generated column without reading any tenant events.
+            ready = connection.scalar(sa.text("""
+                SELECT EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_attribute
+                    WHERE attrelid = 'eva_core.operational_events'::regclass
+                      AND attname = 'model_message_key' AND attgenerated = 's' AND NOT attisdropped
+                )
+            """))
+        else:
+            ready = connection.scalar(sa.text("SELECT version_num FROM public.eva_alembic_version")) == TIMELINE_SCHEMA
+        if not ready:
+            raise RuntimeError("timeline schema head differs; migrate before starting Eva")
+
 
 operational_events = sa.Table(
     "operational_events",
@@ -40,6 +61,12 @@ operational_events = sa.Table(
     sa.Column(
         "occurred_at", postgresql.TIMESTAMP(timezone=True, precision=0), nullable=False
     ),
+    # A bounded, indexable prefilter under row-level security. The journal
+    # still matches the complete three-part identity on the original payload.
+    sa.Column("model_message_key", sa.Text(collation="C"), sa.Computed(
+        "CASE WHEN event_type IN ('CONVERSATION_MODEL_ADMITTED','CONVERSATION_MODEL_RECORDED') "
+        "THEN left(payload->'data'->>'message_id', 120) END", persisted=True,
+    )),
     sa.PrimaryKeyConstraint(
         "tenant_id",
         "installation_id",
@@ -117,6 +144,13 @@ operational_checkpoints = sa.Table(
     schema="eva_core",
 )
 
+sa.Index(
+    "ix_operational_events__model_message",
+    operational_events.c.tenant_id,
+    operational_events.c.installation_id,
+    operational_events.c.model_message_key,
+    postgresql_where=operational_events.c.model_message_key.is_not(None),
+)
 sa.Index(
     "ix_operational_events__operation",
     operational_events.c.tenant_id,
@@ -307,12 +341,9 @@ class PostgresOperationalTimeline:
     def _scope(self, connection: sa.Connection) -> None:
         connection.exec_driver_sql(f"SET LOCAL ROLE {self._role}")
         connection.execute(
-            sa.text("SELECT set_config('eva.tenant_id', :value, true)"),
-            {"value": str(self._scope_value.tenant_id)},
-        )
-        connection.execute(
-            sa.text("SELECT set_config('eva.installation_id', :value, true)"),
-            {"value": str(self._scope_value.installation_id)},
+            sa.text("SELECT set_config('eva.tenant_id', :tenant, true), "
+                    "set_config('eva.installation_id', :installation, true)"),
+            {"tenant": str(self._scope_value.tenant_id), "installation": str(self._scope_value.installation_id)},
         )
 
     def create_thread(

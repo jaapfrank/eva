@@ -940,7 +940,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
     import { GLTFLoader } from '/internal/v1/appliance/stage-assets/GLTFLoader.js';
 
     const $ = id => document.getElementById(id);
-    let stage = null;
+    let stage = null, stageRevision = 0;
     let activeDrawer = null;
     let wizardStep = 1; // 1..6
     let audioEnabled = true;
@@ -2226,13 +2226,13 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
                 }
                 if (sharedVoiceWire !== wire || liveCallSession !== sess) return;
                 const r = await fetch('/internal/v1/appliance/living/turn', {
-                  method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({ text: verzoek, channel: '🎙️ Live Spraak', client_id: evaClientId, speaker_match: sess.currentSpeakerMatch || { status: 'unknown_voice' } })
+                  method: 'POST', headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ text: verzoek, channel: '🎙️ Live Spraak', client_id: evaClientId, defer_stage_snapshot: true, speaker_match: sess.currentSpeakerMatch || { status: 'unknown_voice' } })
                 });
                 const d = await r.json();
                 if (r.ok) {
                   if (d.stage) applyStageState(d.stage, { preserveDrawerInputs: !!activeDrawer });
+                  else if (d.stage_deferred && liveCallSession === sess) refreshStage().catch(() => {});
                   if (Array.isArray(d.applied_changes)) d.applied_changes.forEach(pushHeardCard);
                   if (d.conjure_preset) selectedIntegrationPreset = d.conjure_preset;
                   if (d.conjure_panel && (activeDrawer !== 'wizard' || d.conjure_panel === 'wizard')) {
@@ -4606,6 +4606,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
     }
 
     function applyStageState(nextStage, { preserveDrawerInputs = false } = {}) {
+      if (stage !== nextStage) stageRevision++;
       stage = nextStage;
       const eva = stage.eva || {};
       const hh = stage.household || {};
@@ -7823,14 +7824,13 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
     let passiveStageRefresh = null;
     const pollStage = () => passiveStageRefresh || (passiveStageRefresh = refreshStage().finally(() => { passiveStageRefresh = null; }));
     async function refreshStage() {
-      const res = await fetch('/internal/v1/appliance/living/state');
+      const revision = ++stageRevision, res = await fetch('/internal/v1/appliance/living/state');
       if (res.status === 401) { location.href = '/pair'; return null; }
       if (!res.ok) return null;
       const d = await res.json();
-      applyStageState(d, { preserveDrawerInputs: !!activeDrawer });
-      return d;
+      if (revision === stageRevision) applyStageState(d, { preserveDrawerInputs: !!activeDrawer });
+      return stage;
     }
-
     // Live server notifications for the shared Stage.
     const pageBootMs = Date.now() - 4000;
     const seenWorkOps = new Set();

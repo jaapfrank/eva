@@ -53,7 +53,7 @@ def engine() -> Engine:
                 sa.text("SELECT version_num FROM public.eva_alembic_version")
             ) is None
     receipt = install_schema(dsn, alembic_ini=ROOT / "deploy/alembic.ini")
-    assert receipt.final_revision == "4e_0016_sensor_inbox"
+    assert receipt.final_revision == "4e_0017_model_lookup"
     try:
         yield value
     finally:

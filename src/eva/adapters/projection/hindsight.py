@@ -48,7 +48,6 @@ from eva.application.memory_audience import (
     TelegramGroupConsentReference,
 )
 from eva.contracts.canonical_json import canonical_json_bytes, canonical_sha256
-from eva.contracts.memory import MemoryRecall
 from eva.application.preference_feedback import PrivateSources
 
 
@@ -524,27 +523,7 @@ class HindsightMemoryEngine:
 
     @staticmethod
     def _empty_presence(query: RecallCurrentFacts) -> PresenceMemory:
-        return PresenceMemory(
-            recall=MemoryRecall(
-                schema_version=1,
-                contract="MemoryRecall/v1",
-                recall_id=query.recall_id,
-                query_purpose=query.query_purpose,
-                tenant_id=query.tenant_id,
-                principal_id=query.principal_id,
-                conversation_id=query.conversation_id,
-                project_id=query.project_id,
-                requested_valid_at=query.requested_valid_at,
-                admitted_fact_ids_sha256=canonical_sha256([]),
-                selected=[],
-                excluded_reasons={},
-                projection_version=_PROJECTION_VERSION,
-                scope_sha256=canonical_sha256(query.scope),
-                created_at=query.requested_valid_at,
-            ),
-            confirmed_facts=(),
-            style_mirror=None,
-        )
+        return PresenceMemory(query.build_recall(projection_version=_PROJECTION_VERSION), ())
 
     @staticmethod
     def _fast_presence_key(query: RecallCurrentFacts) -> str:
@@ -1586,44 +1565,25 @@ class HindsightMemoryEngine:
         private_principals, audience_tag, observation_binding_sha256, global_bank_id, requests = plan
         group_recall = query.audience.kind == "telegram_group"
         household_recall = query.audience.kind == "household"
-        with ThreadPoolExecutor(max_workers=len(requests)) as executor:
-            batches = tuple(
-                executor.map(
-                    lambda request: self._recall_response(
-                        request[1],
-                        audience_tag,
-                        query,
-                        request[0],
-                        request[2],
-                        request[3],
-                    ),
-                    requests,
-                )
-            )
 
-        results, selected, confirmed, excluded_reasons = runtime.memory_recall_select(
+        def read(request):
+            text, bank_id, project, binding = request
+            return self._recall_response(bank_id, audience_tag, query, text, project, binding)
+
+        if len(requests) == 1:
+            batches = (read(requests[0]),)
+        else:
+            with ThreadPoolExecutor(max_workers=len(requests)) as executor:
+                batches = tuple(executor.map(read, requests))
+
+        results, selected, confirmed, excluded_reasons = runtime.memory_recall_rows(
             self, query, batches, private_principals, observation_binding_sha256
         )
 
         if household_recall and not self._household_admitted(query.audience):
             return self._empty_presence(query)
-        fact_ids = [item.fact_id for item in selected]
-        recall = MemoryRecall(
-            schema_version=1,
-            contract="MemoryRecall/v1",
-            recall_id=query.recall_id,
-            query_purpose=query.query_purpose,
-            tenant_id=query.tenant_id,
-            principal_id=query.principal_id,
-            conversation_id=query.conversation_id,
-            project_id=query.project_id,
-            requested_valid_at=query.requested_valid_at,
-            admitted_fact_ids_sha256=canonical_sha256(sorted(fact_ids)),
-            selected=[item.model_dump(mode="json") for item in selected],
-            excluded_reasons=excluded_reasons,
-            projection_version=_PROJECTION_VERSION,
-            scope_sha256=canonical_sha256(query.scope),
-            created_at=query.requested_valid_at,
+        recall = query.build_recall(
+            projection_version=_PROJECTION_VERSION, selected=selected, excluded_reasons=excluded_reasons
         )
         memory = PresenceMemory(
             recall=recall,
@@ -1638,6 +1598,12 @@ class HindsightMemoryEngine:
 
         if private_principals != self._private_recall_principals(query):
             return self._empty_presence(query)
+        if _LOGGER.isEnabledFor(logging.INFO):
+            self._log_selection(query, results, recall)
+        return self._with_private_sources(query, memory)
+
+    @staticmethod
+    def _log_selection(query, results, recall) -> None:
         # Preserve retrieval-versus-selection evidence without copying memory
         # text, queries, principals, source references or provider diagnostics.
         try:
@@ -1658,16 +1624,15 @@ class HindsightMemoryEngine:
                         item.get("_eva_source_metadata") if item.get("type") == "observation"
                         else item.get("metadata"), dict),
                 } for item in results],
-                "selected": [canonical_sha256(fact_id) for fact_id in fact_ids],
+                "selected": [canonical_sha256(row.fact_id) for row in recall.selected],
                 "explicit_exclusions": {
                     canonical_sha256(fact_id): reason
-                    for fact_id, reason in excluded_reasons.items()
+                    for fact_id, reason in recall.excluded_reasons.items()
                 },
             }, separators=(",", ":")))
         except Exception:
             # Diagnostics must never change a successful recall or expose errors.
             pass
-        return self._with_private_sources(query, memory)
 
     @staticmethod
     def _require_private_recall_audience(query: RecallCurrentFacts) -> None:

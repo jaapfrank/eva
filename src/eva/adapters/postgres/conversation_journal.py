@@ -227,6 +227,7 @@ class PostgresConversationJournal(PostgresScopedRole):
             admitted = connection.execute(sa.select(payload).where(
                 operational_events.c.tenant_id == self._scope_value.tenant_id,
                 operational_events.c.installation_id == self._scope_value.installation_id,
+                operational_events.c.model_message_key == identity["message_id"][:120],
                 operational_events.c.event_type == "CONVERSATION_MODEL_ADMITTED",
                 *(payload[key].astext == value for key, value in identity.items()),
             )).scalars().all()
@@ -307,6 +308,7 @@ class PostgresConversationJournal(PostgresScopedRole):
             ).where(
                 operational_events.c.tenant_id == self._scope_value.tenant_id,
                 operational_events.c.installation_id == self._scope_value.installation_id,
+                operational_events.c.model_message_key == identity["message_id"][:120],
                 operational_events.c.event_type.in_((
                     "CONVERSATION_MODEL_ADMITTED", "CONVERSATION_MODEL_RECORDED",
                 )),

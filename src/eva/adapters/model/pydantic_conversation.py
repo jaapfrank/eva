@@ -1628,22 +1628,22 @@ class PydanticConversationModel:
         direction = dialogue_direction(os.getenv("EVA_MODEL_PROVIDER_DIRECTORY", ""), _read_live_json_cached)
         prefix = native_text().prompt_intro(identity, identity_rules, direction, private_dialogue,
             voice, voice is not None and SPEAK_DESCRIPTOR.name in available_actions, compact,
-            bool(person_context) or "record_human_understanding" in available_actions)
-        # Memory-only rendering has no action or registered provider catalog.
+            bool(person_context.get("entries")) or "record_human_understanding" in available_actions)
         descriptors = self._conversation_tool_descriptors if completed_action is not None else {}
         action = native_text().prompt_action(completed_action, descriptors,
                                              available_actions, private_dialogue, compact)
+        stable = []
         durable_self, devices, work = native_text().prompt_context(
-            self_context, available_actions, compact, sizes is not None, original_actions)
-        profile = _live_eva_profile_instructions(memory, scene)
-        working_memory = _live_working_memory_instructions(memory)
+            self_context, available_actions, compact, sizes is not None, original_actions, stable)
+        fixed = "".join(rule + "\n" for rule in stable)
+        profile, working_memory = _live_eva_profile_instructions(memory, scene), _live_working_memory_instructions(memory)
         person = json.dumps(person_context, ensure_ascii=False, separators=(",", ":"))
         if sizes is not None:
             sizes.update(fixed=prefix.replace(identity_rules, "", 1), identity=identity_rules + profile,
                          working_memory=working_memory, history=recent, memory=memories + person + style_mirror_section,
                          task_policy=work + action, devices=devices)
         return (
-            f"{prefix}{profile}{working_memory}{style_mirror_section}"
+            f"{prefix}{profile}{fixed}{working_memory}{style_mirror_section}"
             f"Relevante herinneringen:\n{memories}\n\n"
             f"Jouw duurzame eigen toestand:\n{durable_self}\n\n"
             "Actuele brongebonden persoonscontext (alleen deze selectie; geen volledig profiel):\n"

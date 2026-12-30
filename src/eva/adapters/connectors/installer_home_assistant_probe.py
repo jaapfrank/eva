@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import http.client
 import ipaddress
-import json
 import re
 import socket
 import ssl
 from urllib.parse import urlsplit
 
+from eva.adapters.connectors.installer_probe_http import read_probe_json
 from eva.application.installer import (
     InstallerProviderProbeError,
     InstallerProviderProbeObservation,
@@ -20,9 +20,6 @@ _HOSTNAME_RE = re.compile(
     r"(?=.{1,253}\Z)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*"
     r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 )
-_MAX_RESPONSE_BYTES = 16_384
-_MIN_TOKEN_BYTES = 16
-_MAX_TOKEN_BYTES = 8_192
 
 
 def _local_address(value: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
@@ -103,67 +100,33 @@ class HomeAssistantInstallerReadOnlyProbe:
             raise InstallerProviderProbeError("unreachable")
         return addresses[0], self._port
 
-    def read_only_probe(
-        self, *, secret: memoryview, timeout_seconds: float
-    ) -> InstallerProviderProbeObservation:
-        raw_token = bytes(secret)
-        if not _MIN_TOKEN_BYTES <= len(raw_token) <= _MAX_TOKEN_BYTES or any(
-            value <= 0x20 or value == 0x7F for value in raw_token
-        ):
-            raise InstallerProviderProbeError("unauthorized")
-        try:
-            token = raw_token.decode("ascii", errors="strict")
-        except UnicodeDecodeError:
-            raise InstallerProviderProbeError("unauthorized") from None
+    def _connect(self, timeout_seconds: float) -> http.client.HTTPConnection:
         address = self._resolve()
         connection = http.client.HTTPConnection(
             self._hostname,
             port=self._port,
             timeout=timeout_seconds,
         )
-        connected: socket.socket | None = None
         try:
-            connected = socket.create_connection(address, timeout=timeout_seconds)
+            connection.sock = socket.create_connection(address, timeout=timeout_seconds)
             if self._scheme == "https":
-                connected = ssl.create_default_context().wrap_socket(
-                    connected,
-                    server_hostname=self._hostname,
+                connection.sock = ssl.create_default_context().wrap_socket(
+                    connection.sock, server_hostname=self._hostname
                 )
-            connection.sock = connected
-            connected = None
-            connection.request(
-                "GET",
-                "/api/",
-                headers={
-                    "Accept": "application/json",
-                    "Authorization": f"Bearer {token}",
-                    "User-Agent": "Eva2-Installer-Verification/1",
-                },
-            )
-            response = connection.getresponse()
-            status = response.status
-            content_type = response.getheader("Content-Type", "")
-            raw = response.read(_MAX_RESPONSE_BYTES + 1)
-        except (TimeoutError, socket.timeout):
-            raise InstallerProviderProbeError("timeout") from None
-        except (OSError, ssl.SSLError, http.client.HTTPException):
-            raise InstallerProviderProbeError("unreachable") from None
-        finally:
-            if connected is not None:
-                connected.close()
+        except BaseException:
             connection.close()
-        if status in {401, 403}:
-            raise InstallerProviderProbeError("unauthorized")
-        if status != 200:
-            raise InstallerProviderProbeError("unreachable")
-        if len(raw) > _MAX_RESPONSE_BYTES or not content_type.casefold().startswith(
-            "application/json"
-        ):
-            raise InstallerProviderProbeError("invalid_response")
-        try:
-            payload = json.loads(raw)
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            raise InstallerProviderProbeError("invalid_response") from None
+            raise
+        return connection
+
+    def read_only_probe(
+        self, *, secret: memoryview, timeout_seconds: float
+    ) -> InstallerProviderProbeObservation:
+        payload = read_probe_json(
+            self._connect,
+            secret=secret,
+            timeout_seconds=timeout_seconds,
+            path="/api/",
+        )
         if not isinstance(payload, dict) or payload.get("message") != "API running.":
             raise InstallerProviderProbeError("invalid_response")
         return InstallerProviderProbeObservation(

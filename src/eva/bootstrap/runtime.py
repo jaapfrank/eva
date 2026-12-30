@@ -41,8 +41,7 @@ from eva.adapters.postgres.telegram_group_consent import (
     PostgresTelegramGroupConsentStore,
 )
 from eva.adapters.postgres.operational_timeline import (
-    TimelineScope,
-    external_timeline_scope,
+    TimelineScope, external_timeline_scope, require_timeline_schema,
 )
 from eva.bootstrap.action_chain_effect_controls import (
     DashboardActionChainEffectController,
@@ -777,6 +776,7 @@ def create_runtime_app() -> FastAPI:
     )
     try:
         require_restore_activation(engine)
+        require_timeline_schema(engine, runtime=True)
     except BaseException:
         engine.dispose()
         raise

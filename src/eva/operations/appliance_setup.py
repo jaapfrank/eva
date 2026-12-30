@@ -4821,6 +4821,16 @@ class ApplianceSetupService:
             raise ApplianceSetupError("zeg of typ iets tegen Eva, of kies een karakterbol")
 
         model_selects_home_action = bool(payload.get("_voice_fast_only", False))
+
+        def with_stage(result: dict[str, Any]) -> dict[str, Any]:
+            if model_selects_home_action:
+                return result
+            # Changes and panel openings must render from the updated state.
+            controls = ("applied_changes", "conjure_panel", "open_spatial_tab", "voice_enrolled")
+            if payload.get("defer_stage_snapshot") is True and not any(result.get(key) for key in controls):
+                return dict(result, stage=None, stage_deferred=True)
+            return dict(result, stage=self.living_stage_snapshot(base_origin=base_origin))
+
         if audio_pcm_b64 and raw_text.startswith("/"):
             return self._guest_stage_reply(payload, raw_text)
         native = _appliance_engine()
@@ -4864,10 +4874,7 @@ class ApplianceSetupService:
             )
             if fast_early is not None and fast_early.get("reply_text"):
                 self.record_stage_activity()
-                out_early = native.setup_short_reply(fast_early, passed_spk, False, None, None)
-                if not model_selects_home_action:
-                    out_early["stage"] = self.living_stage_snapshot(base_origin=base_origin)
-                return out_early
+                return with_stage(native.setup_short_reply(fast_early, passed_spk, False, None, None))
 
         # Only the household projection is needed to validate a speaker. Avoid
         # enumerating devices, model connections and tasks before each reply.
@@ -5022,11 +5029,7 @@ class ApplianceSetupService:
 
         reply_view: Literal["reply"] = "reply"
         snap_now = self.living_stage_snapshot(base_origin=base_origin, _turn_context=reply_view)
-        if (
-            snap_now["ai_ready"]
-            and not snap_now["core_ready"]
-            and not self.dry_run_apply
-        ):
+        if snap_now["ai_ready"] and not snap_now["core_ready"] and not self.dry_run_apply:
             if not (self.runtime_root / "runtime.env").is_file():
                 try:
                     self.apply_installation()
@@ -5083,7 +5086,6 @@ class ApplianceSetupService:
                     conjure_panel, conjure_preset = "integrations", str(pend_fp_after.get("service_kind") or "auto")
                 if not bool(snap_now["household"].get("guest_mode_active", False)):
                     self.record_stage_activity()
-                snap_now = self.living_stage_snapshot(base_origin=base_origin, _turn_context=reply_view)
 
         core_error_detail: str | None = None
         if not reply_text and raw_text and snap_now["core_ready"] and not pure_local_preference:
@@ -5118,9 +5120,8 @@ class ApplianceSetupService:
                 conjure_panel or "", owner_nm, eva_nm, fam_members, bool(voice_res),
             )
 
-        return {
-            "ok": True,
-            "reply_text": reply_text,
+        return with_stage({
+            "ok": True, "reply_text": reply_text,
             "applied_changes": applied_changes,
             "conjure_panel": conjure_panel,
             "conjure_preset": conjure_preset,
@@ -5129,8 +5130,7 @@ class ApplianceSetupService:
             "navigate_url": navigate_url,
             "voice_enrolled": voice_res is not None,
             "speaker_match": speaker_match,
-            **({} if model_selects_home_action else {"stage": self.living_stage_snapshot(base_origin=base_origin)}),
-        }
+        })
 
     # ------------------------------------------------------------------
     # Personal 1-Scan Welcome Portal for Lola, Family & Guests (/welkom/{token})

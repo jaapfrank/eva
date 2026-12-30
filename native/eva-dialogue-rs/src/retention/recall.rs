@@ -101,7 +101,8 @@ pub(crate) fn append_recalled<'p>(
         },
     )?;
     ranked.set_item("ranking_reason", "hindsight_temporal_semantic_match")?;
-    selected.append(py.import("eva.contracts.memory")?.call_method("RecalledFact", (), Some(&ranked))?)?;
+    // Like SQL recollection, pass wire rows to MemoryRecall for validation in rank order.
+    selected.append(ranked)?;
     value.set_item("context", get(raw, "context")?)?;
     value.set_item("memory_type", kind)?;
     value.set_item("semantic_trust", trust)?;

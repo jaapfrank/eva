@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any, Literal, NamedTuple, Sequence, TypeVar
 from uuid import UUID, uuid5
 
@@ -19,6 +19,7 @@ from eva.application.action_chain import (
     action_chain_step_operation_id,
     action_chain_thread_id,
 )
+from eva.application.action_chain_exchange import ProviderResult
 from eva.application.task_runtime import engine
 from eva.contracts.canonical_json import canonical_sha256
 from eva.contracts.canonical_json import is_lowercase_sha256 as _is_sha256
@@ -40,11 +41,12 @@ from eva.contracts.execution import (
 )
 from eva.contracts.lifecycle import AttentionWake
 from eva.contracts.planning import ModelDecision, ProposedAction, ValidatedPlan
+from eva.contracts.timestamps import parse_utc_timestamp
 
 
 def parse_provider_result(
     value: object, *, kind: Literal["read", "effect"]
-) -> ConnectorInvokeSuccess | ConnectorErrorResponse | ConnectorProtocolFailure:
+) -> ProviderResult:
     if not isinstance(value, dict):
         detail = "absent" if kind == "read" else "not an object"
         raise ValueError(f"provider result is {detail}")
@@ -57,6 +59,38 @@ def parse_provider_result(
         detail = "not allowed" if kind == "read" else "unsupported"
         raise ValueError(f"provider result contract is {detail}")
     return result_type.model_validate(value)
+
+
+def parse_effect_timestamp(value: object) -> datetime:
+    if not isinstance(value, str):
+        raise TypeError("timestamp is not text")
+    return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
+
+
+def provider_event(
+    data: dict[str, object], *, kind: Literal["read", "effect"],
+) -> tuple[ProviderResult, datetime, datetime]:
+    result = parse_provider_result(data.get("provider_result"), kind=kind)
+    observed = data.get("provider_result_observed_at")
+    recorded = data.get("provider_result_recorded_at")
+    if kind == "effect":
+        # The effect journal checks the call start against the preceding event.
+        return result, parse_effect_timestamp(observed), parse_effect_timestamp(recorded)
+    started_at = parse_utc_timestamp(str(data.get("provider_call_started_at")))
+    observed_at = parse_utc_timestamp(str(observed))
+    recorded_at = parse_utc_timestamp(str(recorded))
+    if not started_at <= observed_at <= recorded_at:
+        raise ValueError("provider result times are outside the call window")
+    return result, observed_at, recorded_at
+
+
+def provider_evidence_row(
+    connection: sa.Connection, scope: TimelineScope, evidence_id: str,
+) -> sa.Row | None:
+    table = metadata.tables["eva_evidence.evidence_envelopes"]
+    return connection.execute(
+        select_scoped(table, scope).where(table.c.evidence_id == UUID(evidence_id))
+    ).one_or_none()
 
 
 def validate_prepared_claim(

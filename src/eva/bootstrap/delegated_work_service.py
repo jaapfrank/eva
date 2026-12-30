@@ -72,24 +72,13 @@ from eva.adapters.postgres.delegated_work import (
 )
 from eva.adapters.postgres.connection import sqlalchemy_postgres_dsn
 from eva.adapters.postgres.operational_timeline import (
-    TimelineScope,
-    external_timeline_scope,
+    TimelineScope, TIMELINE_SCHEMA as _SCHEMA_HEAD,
+    external_timeline_scope, require_timeline_schema,
 )
 from eva.adapters.credentials.runtime_files import read_runtime_secret_file
 from eva.operations.delegated_work_worker import ChildRunner, DelegatedWorkWorker
 from eva.bootstrap.worker_liveness import MAX_WORKER_LANES
 
-# These revisions preserve existing delegated work contracts.
-_SCHEMA_HEAD = "4e_0016_sensor_inbox"
-_COMPATIBLE_SCHEMA_HEADS = frozenset({
-    "4e_0010_memory_compaction",
-    "4e_0011_timeline_type_time",
-    "4e_0012_conversation_source_lock",
-    "4e_0013_agentmail_drafts",
-    "4e_0014_household_triggers",
-    "4e_0015_proactive_feedback",
-    _SCHEMA_HEAD,
-})
 
 
 def _provider_release() -> DelegatedWorkReleaseSelector:
@@ -278,7 +267,7 @@ def _research_composition(settings: OpenAIDelegatedWorkSettings):
 def _compute_health_cache_key(*, lease_file: str | Path, dsn_file: str | Path) -> str:
     lease_bytes = Path(lease_file).read_bytes()
     dsn_bytes = Path(dsn_file).read_bytes()
-    return hashlib.sha256(lease_bytes + b"\0" + dsn_bytes).hexdigest()
+    return hashlib.sha256(_SCHEMA_HEAD.encode() + b"\0" + lease_bytes + b"\0" + dsn_bytes).hexdigest()
 
 
 def _write_health_cache_atomic(cache_file: Path, cache_key: str) -> None:
@@ -315,12 +304,7 @@ def _probe_live_worker_health(
 
     try:
         validate_delegated_model_access_lease(lease_file)
-        with engine.connect() as connection:
-            revision = connection.scalar(
-                sa.text("SELECT version_num FROM public.eva_alembic_version")
-            )
-            if revision not in _COMPATIBLE_SCHEMA_HEADS:
-                raise RuntimeError("delegated worker schema head differs")
+        require_timeline_schema(engine)
         key = _compute_health_cache_key(lease_file=lease_file, dsn_file=dsn_file)
         _write_health_cache_atomic(cache_file, key)
         return True
@@ -631,6 +615,7 @@ async def serve_delegated_work_service(
     )
     try:
         require_restore_activation(engine)
+        require_timeline_schema(engine)
         workers = []
         native_slots = []
         selective = (selected.native_mode == "drain" and not once
@@ -809,12 +794,7 @@ def check_openai_delegated_work(
             digital = build_digital_runner(runtime_settings,
                 PostgresDelegatedWorkStore(engine, selected.service.scope), household_authority=household_authority)
             digital.profile.release  # Validate exact source pins without a model request.
-        with engine.connect() as connection:
-            revision = connection.scalar(
-                sa.text("SELECT version_num FROM public.eva_alembic_version")
-            )
-            if revision not in _COMPATIBLE_SCHEMA_HEADS:
-                raise RuntimeError("delegated worker schema head differs")
+        require_timeline_schema(engine)
         if use_cache and cache_key:
             with suppress(OSError):
                 _write_health_cache_atomic(cache_file, cache_key)

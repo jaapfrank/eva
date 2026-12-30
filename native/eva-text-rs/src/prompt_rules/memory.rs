@@ -112,6 +112,7 @@ pub(super) fn prompt_memory(memory: &Obj<'_>, projected: &Obj<'_>, compact: bool
     let mut out = Vec::new();
     // Explanations are fixed host text. Every item still carries its own
     // rank, time, trust, original text, truncation status and source evidence.
+    let mut originals = std::collections::HashMap::new();
     let mut explained = HashSet::new();
     let mut note = |rule: &'static str| if !compact || explained.insert(rule) { rule } else { "" };
     let preference = memory.getattr("preference_hint")?;
@@ -194,12 +195,19 @@ pub(super) fn prompt_memory(memory: &Obj<'_>, projected: &Obj<'_>, compact: bool
             let project = original.get_item("project_id")?;
             let project =
                 if project.is_truthy()? { text(&project)? } else { "geen afzonderlijk project".into() };
-            out.push(format!(
-                "  Oorspronkelijk bewaard privébericht op {}, project {project}: {}{fragment}{}",
-                original.get_item("occurred_at")?.extract::<String>()?,
-                original.get_item("text")?.extract::<String>()?,
-                note(ORIGINAL)
-            ));
+            let stamp = original.get_item("occurred_at")?.extract::<String>()?;
+            let body = original.get_item("text")?.extract::<String>()?;
+            // One source message can underpin several facts. Reference only an
+            // identical rendering within this request, including project and completeness.
+            if compact && body.len() >= 96 {
+                let key = (stamp.clone(), project.clone(), fragment, body.clone());
+                let rank = *originals.entry(key).or_insert(index + 1);
+                if rank != index + 1 {
+                    out.push(format!("  Zelfde oorspronkelijke privébericht als bij rang {rank}.{fragment}"));
+                    continue;
+                }
+            }
+            out.push(format!("  Oorspronkelijk bewaard privébericht op {stamp}, project {project}: {body}{fragment}{}", note(ORIGINAL)));
         }
     }
     Ok(out)

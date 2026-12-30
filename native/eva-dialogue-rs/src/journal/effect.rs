@@ -174,7 +174,9 @@ pub(super) fn journal_effect_terminal<'p>(
             && started.le(observed)?
             && observed.le(recorded)?
             && call.eq(authorization)?
-            && digest(result)?.eq(get(d, "provider_result_sha256")?)?
+            // The projector hashes this exact typed response before building evidence.
+            && projection.getattr("provider_result")?.is(result)
+            && projection.getattr("provider_result_sha256")?.eq(get(d, "provider_result_sha256")?)?
             && get(d, "effect_terminal_state")?.eq(&state)?
             && get(d, "effect_intent_terminal_payload_sha256")?.eq(&intent_hash)?
             && get(d, "effect_attempt_terminal_payload_sha256")?.eq(&attempt_hash)?,

@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(memory_observation_candidates, m)?)?;
-    m.add_function(wrap_pyfunction!(memory_recall_select, m)?)
+    m.add_function(wrap_pyfunction!(memory_recall_rows, m)?)
 }
 
 fn strings(data: &Obj<'_>) -> PyResult<bool> {
@@ -227,7 +227,7 @@ fn allowed_subject(
 }
 
 #[pyfunction]
-fn memory_recall_select<'p>(
+fn memory_recall_rows<'p>(
     py: Python<'p>,
     owner: &Obj<'p>,
     query: &Obj<'p>,
