@@ -3,7 +3,6 @@ from collections.abc import Mapping
 from contextlib import closing
 from functools import lru_cache
 from pathlib import Path
-import json
 import zlib
 
 from eva.adapters.local_tokenizer import native_text
@@ -56,15 +55,12 @@ def zone_town(row) -> str:
 
 def configured_home_town(root: Path) -> str:
     """Explicit private /woonplaats read without a subscription or a full inventory."""
-    from eva.adapters.connectors.home_assistant_rooms import ha_http_request
+    from eva.adapters.connectors.home_assistant_service_query import read_ha_entity_state
     from eva.operations.wall_dashboard_boards import resolve_runtime_ha_credentials
     try:
         url, token = resolve_runtime_ha_credentials(root)
         if url and token:
-            status, _, raw = ha_http_request(url, token, "GET", "/api/states/zone.home",
-                                             timeout=2, max_bytes=65536)
-            if status == 200:
-                return zone_town(json.loads(raw))
+            return zone_town(read_ha_entity_state(url, token, "zone.home", max_bytes=65536))
     except (OSError, ValueError, RuntimeError):
         pass
     return ""

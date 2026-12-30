@@ -74,7 +74,7 @@ def test_only_current_verified_resident_gets_town_without_sensor_data(tmp_path, 
 def test_private_command_reads_only_zone_and_rechecks_membership(tmp_path, monkeypatch):
     from datetime import UTC, datetime
     import json
-    from eva.adapters.connectors import home_assistant_rooms
+    from eva.adapters.connectors import home_assistant_service_query
     from eva.operations import wall_dashboard_boards
     monkeypatch.setenv("EVA_DATA_DIR", str(tmp_path))
     install(tmp_path / "geo", [place("Testdorp", 4)], minimum=1)
@@ -85,7 +85,7 @@ def test_private_command_reads_only_zone_and_rechecks_membership(tmp_path, monke
     monkeypatch.setattr(hh, "_read_readonly", current)
     monkeypatch.setattr(wall_dashboard_boards, "resolve_runtime_ha_credentials", lambda _: ("http://example.invalid", "test"))
     request = Mock(return_value=(200, {}, json.dumps(home(4.5)).encode()))
-    monkeypatch.setattr(home_assistant_rooms, "ha_http_request", request)
+    monkeypatch.setattr(home_assistant_service_query, "ha_http_request", request)
 
     def lookup(chat="101"):
         return hh.handle_member_telegram_command(telegram_user_id=101, chat_id=chat, text="/woonplaats",
