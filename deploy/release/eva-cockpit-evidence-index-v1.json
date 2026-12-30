@@ -202,7 +202,7 @@
         },
         {
           "path": "src/eva/application/soul_markdown.py",
-          "sha256": "ba5cc2773ebd8835648cb7fb29ee04765817459bba534d6c4cb8bfb1c8498c73"
+          "sha256": "f10bea5b1050ec63ecaeb9229efdeb625ff9602f10fe562f20a89b57949e3cf4"
         },
         {
           "path": "src/eva/bootstrap/action_chain_effect_controls.py",
@@ -404,15 +404,15 @@
         },
         {
           "path": "src/eva/adapters/connectors/installer_agentmail_probe.py",
-          "sha256": "f016c4e2e9fa850770b28f2d775224b0781bd19343225ecb4930e723c6f81709"
+          "sha256": "3af3c07f0a26f3a7dce4a15ed549e209212dad0ca33bd041533b1f91b38c2af4"
         },
         {
           "path": "src/eva/adapters/connectors/installer_home_assistant_probe.py",
-          "sha256": "88d0cd18dccc2e22a98b91f6af2a16eec24ab80799b42503a10338ecd130c59e"
+          "sha256": "e16cbc4ed07b2b07a0fb2fa2b39751efcd6163291c8f450c50227b9b4a028ca1"
         },
         {
           "path": "src/eva/application/soul_markdown.py",
-          "sha256": "ba5cc2773ebd8835648cb7fb29ee04765817459bba534d6c4cb8bfb1c8498c73"
+          "sha256": "f10bea5b1050ec63ecaeb9229efdeb625ff9602f10fe562f20a89b57949e3cf4"
         },
         {
           "path": "src/eva/operations/identity_pack_lifecycle.py",
@@ -428,7 +428,7 @@
         },
         {
           "path": "src/eva/operations/private_file_owner.py",
-          "sha256": "0faf006780eef06fb79091dabb5a3b559a8e798800215b7814643fed61879001"
+          "sha256": "a0cbbe4c64f15240fb164004d87cb88950946551939600dfcf4c86190e0beac2"
         }
       ],
       "historicalSources": [
