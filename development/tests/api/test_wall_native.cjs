@@ -166,7 +166,7 @@ test('the family calendar labels the last included date even through DST',()=>{
 
 test('native RTP keeps the microphone open through playback and the opening backlog',()=>{
   let listen;
-  const sent=[], heard=[];
+  const sent=[], heard=[], starts=[];
   const window={EvaDisplayNative:{hasWallMicrophone:()=>true},addEventListener:(name,fn)=>{listen=fn;}};
   window.top=window;
   class AudioContext {
@@ -174,7 +174,7 @@ test('native RTP keeps the microphone open through playback and the opening back
     async resume(){} async close(){}
     createMediaStreamDestination(){return {stream:{getTracks:()=>[]}};}
     createBuffer(_,len,rate){const a=new Float32Array(len);return {getChannelData:()=>a,duration:len/rate};}
-    createBufferSource(){return {playbackRate:{},connect(){},start(){if(this.buffer.duration===.06)sent.push(Math.round(this.buffer.getChannelData()[0]*32768));},stop(){},disconnect(){}};}
+    createBufferSource(){return {playbackRate:{},connect(){},start(at){if(this.buffer.duration===.06)starts.push(at);if(this.buffer.duration===.06)sent.push(Math.round(this.buffer.getChannelData()[0]*32768));},stop(){},disconnect(){}};}
   }
   let pending;
   const schedule=(fn,ms)=>{if(ms<4000)pending=fn;return 1;};
@@ -183,8 +183,12 @@ test('native RTP keeps the microphone open through playback and the opening back
   listen({source:null,ports:[port],data:'eva-wall-mic-v1'});
   const push=n=>port.onmessage({data:':'+Buffer.from(new Int16Array(960).fill(n).buffer).toString('base64')});
   const mic=window.evaNativeMic.open(()=>assert.fail()), ctx=mic.ctx;
-  for(let i=0;i<12;i++)push(100);
   mic.start({feed:f=>heard.push(f[0])});
+  push(100);
+  ctx.currentTime=.068;
+  push(100);
+  assert.equal(starts[1],starts[0]+.06);
+  for(let i=0;i<10;i++)push(100);
   const player=window.evaBrowserPcm({context:ctx});
   player.append(new Uint8Array(3840));
   ctx.currentTime=.12;push(200);

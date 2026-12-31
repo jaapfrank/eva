@@ -8,7 +8,7 @@ const src = fs.readFileSync(path.resolve(__dirname,
   '../../../src/eva/adapters/api/dashboard_static/eva-voice.js'), 'utf8');
 const tick = () => new Promise(resolve=>setImmediate(resolve));
 
-function wall(mode, schedule=setTimeout, delayedTrack=false, turnReply={}) {
+function wall(mode, schedule=setTimeout, delayedTrack=false, turnReply={}, receiver) {
   const calls=[], signals=[], errors=[], chunks=[], urls=[], audio=[];
   const now={ms:0};
   let output, opened, controller, releaseHeaders;
@@ -76,7 +76,7 @@ function wall(mode, schedule=setTimeout, delayedTrack=false, turnReply={}) {
     Audio:Player, Date:{now:()=>now.ms}});
   window.evaBindCoreVoice(pc,dc,{protocol:'codex_v3',media:'input',direct_dialogue:true,
     session_id:'mic',turn_token:'opaque',display_audio:true,display_pcm:mode==='pcm'}, msg=>errors.push(msg));
-  if (!delayedTrack) pc.ontrack({track,streams:[{}]});
+  if (!delayedTrack) pc.ontrack({track,receiver,streams:[{}]});
   deliver({type:'session.started'});
   const turn={id:'u',role:'user',transcript:'Lees mijn bericht.'};
   deliver({type:'turn.created',turn});
@@ -100,6 +100,21 @@ function wall(mode, schedule=setTimeout, delayedTrack=false, turnReply={}) {
     send:s=>controller.enqueue(new TextEncoder().encode(s))};
 }
 const record=part=>JSON.stringify({turn_id:'u',...part})+'\n';
+
+test('wall audio requests minimum receiver buffering without depending on browser support',t=>{
+  const supported={jitterBufferTarget:null};
+  const legacy={};
+  const readOnly=Object.freeze({jitterBufferTarget:null});
+  for (const receiver of [supported,legacy,readOnly]) {
+    const w=wall('late',setTimeout,false,{},receiver);
+    t.after(()=>w.pc.evaCloseCore());
+    assert.equal(w.element.muted,true);
+    assert.equal(w.track.enabled,false);
+  }
+  assert.equal(supported.jitterBufferTarget,0);
+  assert.deepEqual(legacy,{});
+  assert.equal(readOnly.jitterBufferTarget,null);
+});
 
 test('a late handoff mutes the boosted WebRTC element before playback and stale events cannot reopen it',async()=>{
   const w=wall('late');

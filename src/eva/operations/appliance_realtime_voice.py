@@ -259,15 +259,7 @@ def _shared_voice_direction(profile: dict[str, Any]) -> str:
 
 
 def live_dialogue(language: str, surface: object) -> tuple[str, str]:
-    profile = _voice_profile({})
-    cue = dialogue_cue(language, profile)
-    if isinstance(surface, str) and surface:
-        cue += " " + surface
-    # The primer and full prompt each need the identity, only once apiece.
-    delivery = _shared_voice_direction(profile)
-    if VOICE_IDENTITY in cue:
-        delivery = delivery.removeprefix(VOICE_IDENTITY + " ")
-    return cue, cue + " " + delivery
+    return dialogue_cue(language, _voice_profile({}), surface)
 
 
 def _load_live_character_voice_fallback() -> dict[str, Any]:

@@ -178,7 +178,9 @@
           const rate=samples>6400 && !overlap ? 1.18 : samples>0 ? 1.06 : 1;
           const duration=buf.duration-overlap/16000;
           node.playbackRate.value=rate;
-          next=Math.max(next,ctx.currentTime+0.012);
+          // Add startup headroom once. A late callback inside that margin
+          // can still schedule contiguously with the preceding packet.
+          if (next<=ctx.currentTime) next=ctx.currentTime+0.012;
           node.start(next,0,duration);
           next+=duration/rate;
           // Age of the last voiced packet on the outgoing audio clock.
@@ -2478,6 +2480,10 @@
       // Attach once, with the input already silent. The host ontrack
       // callback unmutes its element, so gate the sink AFTER that callback.
       ev.track.enabled=false;
+      // Prefer immediate playout on the wall. WebRTC still handles jitter.
+      if (offload && ev.receiver && 'jitterBufferTarget' in ev.receiver) {
+        try { ev.receiver.jitterBufferTarget=0; } catch { /* Keep the browser default. */ }
+      }
       attach(remote);
       if (element) {
         element._evaVoiceTrack=ev.track;

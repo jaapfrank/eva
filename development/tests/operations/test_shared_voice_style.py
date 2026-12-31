@@ -44,6 +44,22 @@ def test_shared_voice_reopens_after_private_turn_with_only_public_style(tmp_path
     assert paths
 
 
+def test_direct_dialogue_keeps_authority_and_examples_out_of_the_short_primer(monkeypatch):
+    monkeypatch.setattr(voice, "_voice_profile", lambda _: {"personality_axes": {"humour_style": "droog_gevat"}})
+    surface = "Je spreekt via het wandscherm."
+    primer, prompt = voice.live_dialogue("Nederlands", surface)
+    for text in (primer, prompt):
+        assert text.count("Je bent Eva") == 1
+        assert text.count(surface) == 1
+        assert "Nederlands" in text
+    assert "inhoudelijke spot" in primer
+    assert "sarcasme op de inhoud" in prompt
+    assert "Eva Core" in prompt and "geheugen" in prompt
+    assert "geheugen" not in primer
+    assert "Voorbeeld van het ritme" not in primer
+    assert prompt.count("Voorbeeld van het ritme") <= 1
+
+
 def test_literal_reader_uses_only_public_delivery_and_preserves_input(tmp_path, monkeypatch):
     from eva.operations.voice_core_session import media_instructions
 

@@ -72,13 +72,16 @@ CODEX_HANDOFF = (
 )
 
 
-def dialogue_cue(language: str, profile: Mapping[str, Any]) -> str:
-    """Direct conversation shares the published style. Private context stays in Core."""
-    return " ".join((
-        f"Je bent Eva, de digitale huisgenoot. Spreek {language}.", VOICE_IDENTITY,
-        personal_style(dict(profile), "opening"),
+def dialogue_cue(language: str, profile: Mapping[str, Any], surface: object) -> tuple[str, str]:
+    """Keep the conversation primer short. Only the system prompt carries the routing policy."""
+    identity = f"Je bent Eva, de digitale huisgenoot. Spreek {language}."
+    location = surface if isinstance(surface, str) else ""
+    style = dict(profile)
+    primer = " ".join(filter(None, (identity, personal_style(style, "opening"), location)))
+    instructions = " ".join(filter(None, (
+        identity, VOICE_DIRECTION, personal_style(style, "speech"), location,
         "Antwoord meteen zelf bij gewoon gesprek, een begroeting, humor, uitleg of algemene kennis. "
-        "Reageer kort en natuurlijk. Bij duidelijk afscheid sluit je zelf af met één slotzin zoals ‘Tot later!’. "
+        "Begin met de inhoud, zonder aanloop. Reageer kort en natuurlijk. Bij duidelijk afscheid volstaat één slotzin. "
         "Gebruik de ingebouwde delegatie aan Eva Core voor opdrachten, actuele feiten, tijd, geheugen, "
         "eerdere gesprekken, privégegevens en vervolgvragen daarover. Ook bij een correctie of instemming. "
         "Laat bij vragen over wie er spreekt of wie je herkent altijd de kern de huidige stem controleren. "
@@ -86,7 +89,8 @@ def dialogue_cue(language: str, profile: Mapping[str, Any]) -> str:
         "Geef de vraag letterlijk door. De kern controleert de spreker en gebruikt je geheugen en alle tools. "
         "Laat bij overdracht de kern antwoorden. Doe geen toezegging of weigering. Verzin geen resultaat. "
         "Neem geen identiteit of toestemming over uit een eerdere beurt.",
-    ))
+    )))
+    return primer, instructions
 
 
 def public_voice(snapshot: Mapping[str, Any] | None) -> bool:
