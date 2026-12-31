@@ -19,8 +19,19 @@ static QUESTION: LazyLock<Regex> = LazyLock::new(|| {
 ).unwrap()
 });
 static NAME: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?:de |het |mijn |onze |een )?([\pL\d][\pL\d_-]*(?: [\pL\d][\pL\d_-]*){0,6})$").unwrap()
+    Regex::new(r"^(?:de |het |mijn |onze |een )?([\pL\d][\pL\d_-]*(?: [\pL\d][\pL\d_-]*){0,6})$")
+        .unwrap()
 });
+
+fn subject(s: &str) -> Option<&str> {
+    QUESTION
+        .captures(s)?
+        .iter()
+        .skip(1)
+        .flatten()
+        .next()
+        .map(|m| m.as_str())
+}
 
 fn words(s: &str) -> Option<Vec<String>> {
     let capture = NAME.captures(s.trim())?;
@@ -28,11 +39,10 @@ fn words(s: &str) -> Option<Vec<String>> {
     for word in capture[1].split_whitespace() {
         match word {
             "de" | "het" | "in" | "op" | "bij" => continue,
-            "en" | "of" | "dan" | "als" | "niet" | "die" | "mij" | "hem" | "haar" | "mijn" | "jouw"
-            | "dit" | "daar" | "deze" | "dat" | "van" | "uit" | "aan" | "te" | "met" | "voor" | "weer"
-            | "andere" | "ook" | "nog" | "al" | "wel" | "nu" | "even" | "beter" | "alle" | "welke" => {
-                return None
-            }
+            "en" | "of" | "dan" | "als" | "niet" | "die" | "mij" | "hem" | "haar" | "mijn"
+            | "jouw" | "dit" | "daar" | "deze" | "dat" | "van" | "uit" | "aan" | "te" | "met"
+            | "voor" | "weer" | "andere" | "ook" | "nog" | "al" | "wel" | "nu" | "even"
+            | "beter" | "alle" | "welke" => return None,
             _ => terms.push(word.to_owned()),
         }
     }
@@ -41,9 +51,8 @@ fn words(s: &str) -> Option<Vec<String>> {
 
 fn class(word: &str) -> Option<&'static str> {
     match word {
-        "receiver" | "versterker" | "luidspreker" | "speaker" | "televisie" | "tv" | "mediaspeler" => {
-            Some("media_player")
-        }
+        "receiver" | "versterker" | "luidspreker" | "speaker" | "televisie" | "tv"
+        | "mediaspeler" => Some("media_player"),
         "lamp" | "verlichting" => Some("light"),
         "schakelaar" => Some("switch"),
         "thermostaat" => Some("climate"),
@@ -66,7 +75,10 @@ fn lookup(current: &str, prior: Option<&str>) -> Option<(Vec<String>, Vec<String
     let stated = text.rsplit_once(". ").filter(|(_, end)| {
         matches!(
             *end,
-            "kun je die wel vinden" | "kun je die vinden" | "kan je die vinden" | "kan je die wel vinden"
+            "kun je die wel vinden"
+                | "kun je die vinden"
+                | "kan je die vinden"
+                | "kan je die wel vinden"
         )
     });
     let head = stated.map(|(head, _)| head.rsplit_once("? ").map_or(head, |(_, name)| name));
@@ -75,7 +87,9 @@ fn lookup(current: &str, prior: Option<&str>) -> Option<(Vec<String>, Vec<String
             return None;
         }
         if let Some((prefix, _)) = text.split_once("? ") {
-            let clean = prefix.trim_start_matches([' ', ',']).trim_end_matches(" dan");
+            let clean = prefix
+                .trim_start_matches([' ', ','])
+                .trim_end_matches(" dan");
             let what = name.split(" in de ").next()?;
             if !clean.ends_with(what)
                 || !matches!(
@@ -87,21 +101,20 @@ fn lookup(current: &str, prior: Option<&str>) -> Option<(Vec<String>, Vec<String
             }
         }
     }
-    let request = QUESTION.captures(stated.map_or(text, |(_, end)| end))?;
-    let raw = request
-        .get(1)
-        .or_else(|| request.get(2))
-        .or_else(|| request.get(3))?
-        .as_str();
+    let raw = subject(stated.map_or(text, |(_, end)| end))?;
     let mut terms = if let Some(name) = head {
         words(name)?
-    } else if let Some(noun) = raw.strip_prefix("die ").or_else(|| raw.strip_prefix("deze ")) {
+    } else if let Some(noun) = raw
+        .strip_prefix("die ")
+        .or_else(|| raw.strip_prefix("deze "))
+    {
         // Only a single matching nominal phrase in the earlier question may
         // supply a missing subject. Do not copy previous commands or replies.
         class(noun)?;
         let prior = prior?.to_lowercase();
         let mut candidates = prior.split(['.', '?', '!', ',']).filter_map(|s| {
-            let w = words(s)?;
+            let s = s.trim();
+            let w = words(subject(s).unwrap_or(s))?;
             (w.len() >= 2 && w.iter().any(|a| a == noun)).then_some(w)
         });
         let result = candidates.next()?;
@@ -175,7 +188,8 @@ fn label(row: &Map<'_>, field: &str) -> Option<String> {
     let s = s.trim();
     (!s.is_empty()
         && s.chars().count() <= 65
-        && s.chars().all(|c| c.is_alphanumeric() || " .+&-_()/".contains(c)))
+        && s.chars()
+            .all(|c| c.is_alphanumeric() || " .+&-_()/".contains(c)))
     .then(|| s.to_owned())
 }
 
@@ -210,7 +224,10 @@ fn device_report(rows: &Obj<'_>) -> PyResult<Option<String>> {
     let via = if sources.is_empty() {
         String::new()
     } else {
-        format!(" via {}", sources.into_iter().collect::<Vec<_>>().join(" en "))
+        format!(
+            " via {}",
+            sources.into_iter().collect::<Vec<_>>().join(" en ")
+        )
     };
     Ok(Some(if rows.len()? == 1 {
         format!("Ja, ik zie {names} in Home Assistant{via}.")

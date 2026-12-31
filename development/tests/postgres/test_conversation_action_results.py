@@ -121,3 +121,61 @@ def test_late_reply_retention_replays_without_relaxing_strict_history(database):
         journal.begin_model_request(turn)
     with pytest.raises(OperationalTimelineError, match="time moved backwards"):
         journal._timeline.load_with_events(queued.thread_id)
+
+
+def test_stop_after_model_snapshot_blocks_retry_and_replay_charges_once(database, monkeypatch):
+    """Stop commits after the retry read but before its model-admission fence."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from eva.bootstrap.runtime import PostgresHindsightMemoryRuntime
+
+    turn = ConversationTurn.private("snapshot-stop", "home", "owner", "chat", "model:race",
+                                    "Werk de opdracht uit.", "2026-09-10T12:00:00Z")
+    usage = ConversationModelUsage.measured(model_attempts=1, tool_calls=0, input_tokens=7, output_tokens=3)
+    snapshot, resume = Event(), Event()
+    attempts = []
+
+    class Conversation:
+        def respond(self, current, recent, *, before_step, model_journal):
+            request = model_journal.begin_model_request(current)
+            attempts.append(request)
+            model_journal.complete_model_request(current, request, usage, outcome="failed")
+            timeline = model_journal._timeline
+            read = timeline.load_with_events
+
+            def pause_after_read(*args, **kwargs):
+                result = read(*args, **kwargs)
+                snapshot.set()
+                assert resume.wait(10)
+                return result
+
+            with monkeypatch.context() as patch:
+                patch.setattr(timeline, "load_with_events", pause_after_read)
+                attempts.append(model_journal.begin_model_request(current))
+                pytest.fail("stopped retry obtained a second model admission")
+
+    def runtime():
+        instance = object.__new__(PostgresHindsightMemoryRuntime)
+        vars(instance).update(_engine=database, _runtime_tenant_id=turn.tenant_id,
+                              _runtime_installation_id=turn.installation_id, _conversation=Conversation())
+        return instance
+
+    first, duplicate = runtime(), runtime()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        running = pool.submit(first.respond, turn)
+        try:
+            if not snapshot.wait(10):
+                running.result(timeout=1)
+                pytest.fail("retry never reached its journal read")
+            with pytest.raises(ConversationConflict, match="already running"):
+                duplicate.respond(turn)
+            assert duplicate.request_turn_stop(turn) == turn.message_id
+        finally:
+            resume.set()
+        stopped = running.result(timeout=10)
+    assert stopped.provider == "runtime:conversation-stop" and stopped.model_usage == usage
+    restarted = runtime()
+    assert restarted.respond(turn) == stopped
+    assert len(attempts) == 1
+    assert restarted._journal(turn).model_usage(turn) == usage
