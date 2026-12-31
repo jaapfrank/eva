@@ -476,7 +476,7 @@ class PostgresMemoryStorageBudget(PostgresScopedRole):
         if row is None:
             raise OperationalTimelineError(missing)
         state = _state_from_row(row)
-        events = self._timeline._event_groups(connection, (state,))[thread_id]
+        events = self._timeline._event_groups(connection, (thread_id,))[thread_id]
         if not events or events[0].sequence != 1:
             raise OperationalTimelineError("memory storage event is malformed")
         return state, events
@@ -565,7 +565,7 @@ class PostgresMemoryStorageBudget(PostgresScopedRole):
             # Use one ordered, hash-checked history batch in the transaction
             # that already owns the leases. Every timeline stays tenant-scoped.
             states = tuple(_state_from_row(row) for row in rows)
-            histories = self._timeline._event_groups(connection, states)
+            histories = self._timeline._event_groups(connection, (state.thread_id for state in states))
             return task_engine().memory_expire(self, connection, states, histories, now)
 
     def mark_removed(self, job: MemoryExpiryJob, *, now: datetime) -> CheckpointState:

@@ -365,7 +365,7 @@ class PostgresMemoryOutbox(PostgresScopedRole):
             # never cache a source or treat this read as dispatch authority.
             for start in range(0, len(states), 32):
                 page = states[start:start + 32]
-                histories = self._timeline._event_groups(connection, page)
+                histories = self._timeline._event_groups(connection, (row.thread_id for row in page))
                 for state in page:
                     events = tuple(histories.pop(state.thread_id))
                     runtime.timeline_verify(state, events)

@@ -72,7 +72,7 @@ class PostgresDurableGoalStore:
                 return ()
             # Include every event of the selected slots. A second event must
             # still invalidate the claim even when it has a different type.
-            histories = timeline._event_groups(connection, page)
+            histories = timeline._event_groups(connection, (row.thread_id for row in page))
         return tuple((row.thread_id, self._document_claim(row.thread_id, histories[row.thread_id]))
                      for row in page)
 
