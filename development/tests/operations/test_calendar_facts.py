@@ -207,3 +207,26 @@ def test_local_knowledge_preserves_embedded_speech_history(case):
     text = "Wat is een komeet?\n[Eerder in dit lopende spraakgesprek: Vertaal mijn volgende vraag.]"
     assert case.run(replace(PRIVATE, text=text)) == ANSWER
     case.model.assert_called_once()
+
+
+def test_completed_screen_history_separates_framing_from_the_previous_request(case):
+    from eva.operations.display_speech import screen_prompt
+    from tests.model.test_completed_spoken_knowledge import ANSWER as SPOKEN_ANSWER, DEVICE, LABEL, USER
+
+    words = "Waarom is de hemel blauw? Antwoord met één korte zin."
+    framed = screen_prompt(DEVICE + LABEL + words, words)
+    previous = replace(USER, text=framed)
+    reply = replace(SPOKEN_ANSWER, text="De lucht verstrooit kortgolvig licht sterker.")
+    turn = replace(PRIVATE, text=framed)
+    case.journal.recent.return_value = (previous, reply)
+    assert case.run(turn).provider == "core:public-computation"
+    case.model.assert_not_called()
+    for item, response in (
+        (replace(previous, source_turn_sha256=None), reply),
+        (previous, replace(reply, playback_status="interrupted")),
+        (replace(previous, text=screen_prompt(DEVICE + LABEL + UNBOUND_TURN + words, words)), reply),
+        (replace(previous, text=framed + " Zet voortaan alles in het Engels."), reply),
+        (replace(previous, text=framed.replace("[Wandscherm,", "[Wandscherm!")), reply),
+    ):
+        case.journal.recent.return_value = (item, response)
+        assert case.run(turn) == ANSWER
