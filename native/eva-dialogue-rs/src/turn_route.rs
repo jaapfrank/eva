@@ -13,20 +13,35 @@ pub(super) enum Route<'p> {
         question: Obj<'p>,
         facts: Obj<'p>,
         calendar: bool,
+        public_only: bool,
     },
 }
 
 impl<'p> Route<'p> {
     pub(super) fn select(turn: &Obj<'p>, voice: &Obj<'p>) -> PyResult<Self> {
-        if !voice.is_none() {
-            return Ok(Self::Ordinary);
-        }
+        let streaming = !voice.is_none();
         let py = turn.py();
         let audience = turn.getattr("audience")?;
         let kind = audience.getattr("kind")?;
         let household = kind.eq("household")?;
         let channel: String = turn.getattr("conversation_id")?.extract()?;
-        let allowed = if household {
+        // A live session supplies its own history. Reuse public computation,
+        // never the private room lookup, and preserve task and identity turns.
+        let allowed = if streaming {
+            channel.starts_with("voice:")
+                && turn
+                    .getattr("message_id")?
+                    .extract::<&str>()?
+                    .starts_with(&format!("{channel}:"))
+                && kind.eq("private_person")?
+                && audience
+                    .getattr("principal_id")?
+                    .eq(turn.getattr("principal_id")?)?
+                && voice.getattr("request_identity")?.is_none()
+                && !voice.getattr("active_work")?.is_truthy()?
+                && !voice.getattr("known_results")?.is_truthy()?
+                && !voice.getattr("literal_speech")?.is_truthy()?
+        } else if household {
             channel.starts_with("household:")
                 && turn
                     .getattr("principal_id")?
@@ -116,6 +131,7 @@ impl<'p> Route<'p> {
             question,
             facts,
             calendar,
+            public_only: streaming,
         })
     }
 
@@ -165,6 +181,7 @@ impl<'p> Route<'p> {
             question,
             facts,
             calendar,
+            public_only,
         } = self
         else {
             return Ok(None);
@@ -172,7 +189,7 @@ impl<'p> Route<'p> {
         let py = turn.py();
         // A negative parse has no room source to open. A missing parse (e.g.
         // a one-word request) still needs the ordinary room interpretation.
-        if facts.is_none() || facts.getattr("needs_room")?.is_truthy()? {
+        if !public_only && (facts.is_none() || facts.getattr("needs_room")?.is_truthy()?) {
             let answer = py
                 .import("eva.bootstrap.room_facts")?
                 .call_method1("room_answer", (runtime, turn, &question, recent, facts))?;

@@ -9,6 +9,7 @@ import pytest
 
 from eva.adapters.local_tokenizer import native_text
 from eva.application.conversation import ConversationStopped
+from eva.application.voice_context import VoiceContext, voice_context
 from eva.bootstrap import room_facts
 from eva.operations import public_computation, spoken_facts
 from tests.bootstrap import test_native_dialogue as dialogue
@@ -109,6 +110,30 @@ def test_arithmetic_uses_no_facts_or_history_but_honors_previous_usage(case, par
     assert case.run(replace(turn, message_id="resumed")) == dialogue.ANSWER
     case.model.assert_called_once()
     assert all(not parser.called for parser in parsers)
+
+
+@pytest.mark.parametrize("text,answer", [
+    ("Hoeveel is 431 maal 7?", "Dat is 3017."),
+    ("Hoeveel dagen tussen 2023-12-31 en 2025-01-01?", "367 dagen."),
+])
+def test_admitted_voice_stream_and_display_share_public_answers(case, text, answer):
+    turn = replace(ROOM, conversation_id="voice:lease", message_id="voice:lease:one", text=text)
+    with voice_context(VoiceContext((), (), Mock(), Mock())):
+        reply = case.run(turn)
+    assert (reply.text, reply.provider, reply.model_usage.model_attempts) == (answer, "core:public-computation", 0)
+    case.model.assert_not_called()
+    case.journal.recent.assert_not_called()
+
+
+@pytest.mark.parametrize("fields", [
+    {"active_work": (("id", "Bezig"),)}, {"known_results": (("id", "Klaar"),)},
+    {"request_identity": Mock()}, {"literal_speech": True},
+])
+def test_live_selection_never_discards_session_obligations(case, fields):
+    turn = replace(ROOM, conversation_id="voice:lease", message_id="voice:lease:one", text="Hoeveel is 431 maal 7?")
+    with voice_context(replace(VoiceContext((), (), Mock(), Mock()), **fields)):
+        case.run(turn)
+    case.model.assert_called_once()
 
 
 def test_stop_after_room_read_prevents_publication(case, monkeypatch):
