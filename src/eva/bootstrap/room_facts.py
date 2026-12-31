@@ -78,6 +78,8 @@ def _ambient(provider: Any, turn: ConversationTurn, question: IndoorMeasurement)
             raise
         value = None if rooms else _thermostats(provider, target, humidity)
     if rooms:
+        if "compare" not in question:
+            return None
         values = value if value is not None else [None] * len(rooms)
         return native_text().voice_room_answer(rooms, humidity, question["compare"], values)
     if value is None:

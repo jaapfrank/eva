@@ -13,6 +13,7 @@ from eva.adapters.postgres.current_catalog import metadata
 from eva.adapters.postgres.people_memory_overview import PostgresPeopleMemoryOverview
 from eva.application.people_memory_overview import PeopleMemoryOverviewError
 from eva.application.task_runtime import engine
+from eva.contracts.base import JsonValue
 from eva.contracts.canonical_json import canonical_sha256
 from tests.postgres.test_people_memory_overview import (
     NOW, people_memory_engine as people_memory_engine, selected_private_case as selected_private_case,
@@ -82,7 +83,8 @@ def test_preference_proof_failures_never_advance_the_exchange():
     with pytest.raises(PeopleMemoryOverviewError, match="evidence hash differs"):
         native.retention_preference_rows(None, [row], NOW, fetch)
     fetch.assert_not_called()
-    reply = {"data": {**q, "kind": "conversation_reply", "text_sha256": "00" * 32}}
+    data: dict[str, JsonValue] = {**q, "kind": "conversation_reply", "text_sha256": "00" * 32}
+    reply: dict[str, JsonValue] = {"data": data}
     answer = SimpleNamespace(payload=reply, occurred_at=NOW - timedelta(seconds=1),
                              payload_sha256=bytes.fromhex(canonical_sha256(reply)))
     args = ([row], {row.thread_id: q}, {row.thread_id: answer}, NOW)

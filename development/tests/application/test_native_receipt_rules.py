@@ -6,6 +6,7 @@ import pytest
 from eva.application.conversation import ConversationActionCall, ConversationActionReceipt
 from eva.application.read_alternative import alternative_read, failed_state_target
 from eva.application.task_runtime import engine
+from eva.contracts.base import JsonValue
 from eva.contracts.canonical_json import canonical_sha256
 from eva.providers import receipt_policies
 
@@ -50,9 +51,9 @@ def test_nested_dependency_error_is_not_treated_as_an_optional_provider(monkeypa
 
 
 def test_projection_recomputes_hashes_without_mutating_the_original():
-    observation = {"text": "source"}
-    proof = {"evidence": {"observation": observation}}
-    output = {"status": "verified", "result": observation, "proof": proof}
+    observation: dict[str, JsonValue] = {"text": "source"}
+    proof: dict[str, JsonValue] = {"evidence": {"observation": observation}}
+    output: dict[str, JsonValue] = {"status": "verified", "result": observation, "proof": proof}
     receipt = SimpleNamespace(call=SimpleNamespace(call_id="call"), output=output)
     original_hash = canonical_sha256(output)
     native = engine()

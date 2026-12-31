@@ -49,7 +49,7 @@ def test_two_closers_cancel_only_unpublished_worker(tmp_path, phase):
             entered.set()
         return original(proc, payload)
 
-    def start(*, prepare):
+    def start(*, prepare: bool = False):
         assert prepare
         script = "import sys; sys.stdin.readline()"
         if phase == "ready":
@@ -91,7 +91,7 @@ def test_failed_hints_back_off_but_real_quiet_audio_can_start_immediately(tmp_pa
     daemon.PREPARE_RETRY_SECONDS = 60
     starts = []
 
-    def start(*, prepare=False):
+    def start(*, prepare: bool = False):
         starts.append(prepare)
         if prepare:
             return None, ""
@@ -156,7 +156,7 @@ def test_dead_ready_process_is_not_advertised_and_next_hint_replaces_it(tmp_path
         daemon._stt_proc, daemon._stt_engine = stale, name
         assert daemon.status()["transcriber"] == ""
 
-        def start(*, prepare):
+        def start(*, prepare: bool = False):
             assert prepare
             script = """print('{"ready":true}', flush=True); input()"""
             return daemon._start_worker([sys.executable, "-ISB", "-c", script], "new")
@@ -169,6 +169,7 @@ def test_dead_ready_process_is_not_advertised_and_next_hint_replaces_it(tmp_path
         _assert_gone(stale)
     finally:
         daemon.close()
+        assert stale.stdout is not None
         if not stale.stdout.closed:
             daemon._terminate_proc(stale)
     _wait(lambda: not daemon._reaper_running)

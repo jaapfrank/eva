@@ -1,4 +1,5 @@
-from types import SimpleNamespace
+from collections.abc import Callable, Mapping
+from datetime import UTC, datetime
 from uuid import uuid4
 from unittest.mock import ANY, Mock
 import json
@@ -6,9 +7,12 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from eva.adapters.api.dashboard_access import DashboardAccess
+from eva.adapters.api.dashboard_voice import DashboardVoice
 from eva.adapters.api.voice_turns import install_voice_turns
 from eva.application.conversation import GroundedReply, ConversationActionCall, ConversationModelUsage
+from eva.application.household_observation import HouseholdObservationLedger
 from eva.application.voice_context import current_voice_context, STOP_VOICE_WORK
+from tests.api.test_dashboard_voice import Media, ORIGIN, session
 
 TOKEN = "v" * 40
 PATH = "/internal/v1/voice-session/respond"
@@ -16,24 +20,30 @@ PATH = "/internal/v1/voice-session/respond"
 def setup():
     class Config:
         valid = True
-        def issue_session(self):
-            return SimpleNamespace(tenant_id="tenant:001", installation_id="installation:001", principal_id="person:owner")
         def check(self, grant):
             if not self.valid: raise ValueError("revoked")
     class Runtime:
+        _household_observation: HouseholdObservationLedger | Mock | None = None
+        _dashboard_owner_principal_id: str | None = None
+        private_work_return: Callable[..., Mapping[str, object]]
         turns = []
         stops = []
         def admit_voice_turn(self, turn): return turn
         def respond(self, turn):
             self.turns.append(turn)
-            self.context = current_voice_context()
+            context = current_voice_context()
+            assert context is not None
+            self.context = context
             if self.context.active_work:
                 self.context.stop_work(ConversationActionCall("call", STOP_VOICE_WORK, {"message_id": self.context.active_work[0][0]}))
             return GroundedReply(turn.conversation_id, turn.message_id, "In orde.", (), turn.occurred_at, "test")
         def after_response(self, turn, reply): pass
         def request_turn_stop(self, turn, **kwargs): self.stops.append(turn)
     app, config, runtime = FastAPI(), Config(), Runtime()
-    install_voice_turns(app, access=DashboardAccess(TOKEN), runtime=runtime, config=config)
+    media = Media()
+    voice = DashboardVoice(ORIGIN, session, config.check, media, media,
+                           clock=lambda: datetime(2026, 9, 8, 10, 30, tzinfo=UTC))
+    install_voice_turns(app, access=DashboardAccess(TOKEN), runtime=runtime, config=voice)
     return TestClient(app), config, runtime
 
 def payload():
@@ -69,7 +79,7 @@ def test_revocation_during_turn_discards_late_text_and_final(stream_deltas):
     from eva.application.conversation import publish_conversation_text
     client, config, runtime = setup()
     original = runtime.respond
-    runtime._household_observation = Mock()
+    runtime._household_observation = ledger = Mock()
     def revoke_during_response(turn):
         result = original(turn)
         config.valid = False
@@ -83,7 +93,7 @@ def test_revocation_during_turn_discards_late_text_and_final(stream_deltas):
     rows = [json.loads(line) for line in response.text.splitlines()]
     assert rows == [{"type": "error", "code": "voice_authority_changed"}]
     assert "uitlekken" not in response.text and "In orde" not in response.text
-    runtime._household_observation.record_turn.assert_not_called()
+    ledger.record_turn.assert_not_called()
 
 
 @pytest.mark.parametrize("stream_deltas", [None, False])
@@ -102,7 +112,9 @@ def test_literal_client_can_omit_provisional_text_without_losing_spoken_updates(
     def respond(turn):
         result = original(turn)
         publish_conversation_text("Voorlopige woorden.", tools_disabled=True)
-        current_voice_context().speak_and_continue(ConversationActionCall(
+        context = current_voice_context()
+        assert context is not None
+        context.speak_and_continue(ConversationActionCall(
             "thinking", SPEAK_AND_CONTINUE, {"text": "Even denken…"}))
         return result
     runtime.respond = respond
@@ -172,8 +184,6 @@ def test_unconfirmed_audio_is_not_reported_as_interruption_or_completion():
 
 
 def test_voice_respond_records_voice_realtime_turn_while_work_open_does_not_double_count(tmp_path):
-    from eva.application.household_observation import HouseholdObservationLedger
-
     client, config, runtime = setup()
     ledger = HouseholdObservationLedger(
         state_file=tmp_path / "obs" / "ledger-v1.json",
@@ -268,8 +278,6 @@ def test_failed_or_unbound_voice_result_never_counts_as_a_turn(outcome):
 
 @pytest.mark.parametrize("private_verified", [True, False])
 def test_private_voice_effect_scope_needs_authenticated_connector_hook(private_verified):
-    from datetime import UTC, datetime
-
     from eva.adapters.api.voice_turns import VoiceRequest, stream_voice_turn
     from eva.application.conversation import ConversationConflict, ConversationTurn
     from eva.application.private_voice_effects import require_current_private_voice_effect

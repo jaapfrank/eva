@@ -7,6 +7,7 @@ from eva.adapters.model.tool_namespaces import phase_catalog
 from eva.application.conversation import ConversationActionCall, ConversationActionReceipt
 from eva.application.direct_contact import UNBOUND_TURN
 from eva.application.voice_context import VoiceContext, voice_context
+from eva.contracts.base import JsonValue
 from tests.model.test_completed_spoken_knowledge import DEVICE, LABEL
 from tests.model.test_pydantic_conversation_model import _turn
 
@@ -26,7 +27,9 @@ SESSION = VoiceContext((), (), lambda _: None, lambda _: None)
 TURN = replace(_turn(), conversation_id="dashboard:screen", text="Hoe ontstaat wind?")
 
 
-def present(turn=TURN, *, session=SESSION, names=NAMES, preferred=frozenset(), receipts=(), background=False):
+def present(turn=TURN, *, session=SESSION, names: tuple[str, ...] = NAMES,
+            preferred: frozenset[str] | None = frozenset(),
+            receipts: tuple[ConversationActionReceipt, ...] = (), background: bool = False):
     with voice_context(session):
         return phase_catalog(names, frozenset({"meter"}), receipts, preferred, background, (), turn)
 
@@ -42,7 +45,10 @@ def test_only_unranked_starts_wait_for_real_discovery(line):
     assert set(offered) == {"discover_tools", "start_delegated_work", *DIRECT} - {"use_vault_service"}
     assert "connect_service" not in guide and "use_vault_service" not in guide
     assert "discover_tools" in guide and "start_background_research" in guide
-    for result in ({"tools": []}, {"tools": [{"name": "connect_service"}]}, {"error": "temporarily unavailable"}):
+    results: tuple[dict[str, JsonValue], ...] = (
+        {"tools": []}, {"tools": [{"name": "connect_service"}]}, {"error": "temporarily unavailable"},
+    )
+    for result in results:
         receipt = ConversationActionReceipt(ConversationActionCall("call_1", "discover_tools", {"query": "work"}), result)
         assert present(turn, names=names, receipts=(receipt,)) == (names, "", ())
 
@@ -66,8 +72,9 @@ def test_session_ownership_and_discovery_are_required():
         assert set(WORK) <= set(present(session=session)[0])
     for turn in (replace(TURN, project_id="p"), replace(TURN, conversation_id="voice:elsewhere")):
         assert set(WORK) <= set(present(turn)[0])
-    for options in ({"preferred": None}, {"names": NAMES[1:]}, {"background": True}):
-        assert set(WORK) <= set(present(**options)[0])
+    assert set(WORK) <= set(present(preferred=None)[0])
+    assert set(WORK) <= set(present(names=NAMES[1:])[0])
+    assert set(WORK) <= set(present(background=True)[0])
 
 
 @pytest.mark.parametrize("prefix", [LABEL, DEVICE + LABEL])

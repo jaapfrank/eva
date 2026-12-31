@@ -148,6 +148,15 @@ def catalog_question(turn, recent, completed, prior):
 
     if completed is not None or prior or current_voice_context() is not None:
         return turn
+    # The wall's fixed rendering instructions mention development and controls.
+    # Rank the actual request. Keep the original frame for reply, tools and journal.
+    if turn.conversation_id.startswith("dashboard:") and turn.text.startswith("[Apparaat "):
+        from eva.application.direct_contact import screen_utterance, split_device
+        from eva.application.screen_presentation import WALL_GUIDANCE
+        frame = screen_utterance(turn.text)
+        if frame and not frame[1] and not frame[0].startswith("[") and turn.text.endswith(WALL_GUIDANCE + frame[0]):
+            _, labelled = split_device(turn.text)
+            return replace(turn, text=labelled.replace(WALL_GUIDANCE, "", 1))
     question = native_text().knowledge_reference(turn, recent[-12:])
     return replace(turn, text=question) if question else turn
 

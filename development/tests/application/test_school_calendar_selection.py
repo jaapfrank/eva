@@ -53,7 +53,9 @@ def test_changed_roster_replaces_old_lesson_and_keeps_unknown_date_uncertain(sch
                    {"when": "vandaag 09:00", "subject": "Sport"},
                    {"when": "31 december 14:15", "subject": "Past"}]
         somtoday.publish(member[0], cfg, {"sections": ["lessons"], "lessons": lessons}, now)
-    visible = day_facts(member, now)["lessons"]
+    facts = day_facts(member, now)
+    assert facts is not None
+    visible = facts["lessons"]
     assert [row["subject"] for row in visible] == ["Dans", "Sport", "Drama"]
     assert visible[0]["room"] == "new" and visible[-1]["date_unverified"] is True
 

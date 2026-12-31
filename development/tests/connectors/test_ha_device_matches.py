@@ -101,11 +101,15 @@ def test_device_search_fences_queued_changes_once_without_full_inventory(monkeyp
         monkeypatch.setattr(context, "_inventory", lambda: pytest.fail("unnecessary household inventory"))
         socket.delta({"a": {"media_player.sample": {"s": "off", "lc": 101.0,
                       "a": {"friendly_name": "Receiver", "device_class": "speaker"}}}})
-        row, = context.device_matches(["receiver"], ["media_player"])
+        matches = context.device_matches(["receiver"], ["media_player"])
+        assert matches is not None
+        row, = matches
         assert calls == ["ping"]
         assert row["entity_id"] == "media_player.sample" and row["device_class"] == "speaker"
         row["name"] = "mutated by caller"
-        fresh, = context.device_matches(["speaker"], ["media_player"])
+        matches = context.device_matches(["speaker"], ["media_player"])
+        assert matches is not None
+        fresh, = matches
         assert fresh["name"] == "Receiver"
         monkeypatch.setattr(context, "_stream_current", lambda: False)
         assert context.device_matches(["receiver"], []) is None

@@ -99,18 +99,25 @@ def compacted_data(j, kind):
     return data
 
 
-def test_compacted_ingress_replay_is_explicitly_expired_and_never_loaded(monkeypatch):
+def compacted_ingress(monkeypatch):
     j, _ = journal(monkeypatch)
-    data = compacted_data(j, "INGRESS_COMMITTED")
-    durable = row("INGRESS_COMMITTED", data)
+    durable = row("INGRESS_COMMITTED", compacted_data(j, "INGRESS_COMMITTED"))
     durable.occurred_at = j._timestamp(turn().occurred_at)
-    class Timeline:
-        def create_thread(self, **kwargs):
-            raise CheckpointConflict("already exists")
-        def load_with_events(self, _, *, journal_order):
-            assert journal_order
-            return object(), (durable,)
-    j._timeline = Timeline()
+
+    def duplicate(**kwargs):
+        raise CheckpointConflict("already exists")
+
+    def snapshot(thread_id: str, *, journal_order: bool):
+        assert journal_order
+        return object(), (durable,)
+
+    monkeypatch.setattr(j._timeline, "create_thread", duplicate)
+    monkeypatch.setattr(j._timeline, "load_with_events", snapshot)
+    return j, durable
+
+
+def test_compacted_ingress_replay_is_explicitly_expired_and_never_loaded(monkeypatch):
+    j, durable = compacted_ingress(monkeypatch)
     original = canonical_sha256(durable.payload)
     with pytest.raises(ConversationConflict, match="day text has expired"):
         j.admit(turn())
@@ -123,7 +130,7 @@ def test_committed_reply_distinguishes_compaction_from_true_erasure(monkeypatch,
     data = compacted_data(j, "REPLY_COMMITTED")
     if erased:
         data["content_erasure"] = {"status": "erased"}
-    j._timeline = SimpleNamespace(events=lambda _: (row("REPLY_COMMITTED", data),))
+    monkeypatch.setattr(j._timeline, "events", lambda _: (row("REPLY_COMMITTED", data),))
     with pytest.raises(ConversationConflict, match="was erased" if erased else "day text has expired"):
         j.committed_reply(turn())
 
@@ -138,7 +145,7 @@ def test_compacted_reply_cannot_become_synthetic_source_text(monkeypatch, change
         data["text"] = "This metadata placeholder is not original testimony"
     else:
         data["text_sha256"] = "f" * 64
-    j._timeline = SimpleNamespace(events=lambda _: (row("REPLY_COMMITTED", data),))
+    monkeypatch.setattr(j._timeline, "events", lambda _: (row("REPLY_COMMITTED", data),))
     with pytest.raises(ConversationConflict, match="compaction proof|reply hash"):
         j.committed_reply(turn())
 
@@ -196,13 +203,7 @@ def test_compacted_erasure_rejects_invalid_or_wrong_scope_before_cas(monkeypatch
 
 @pytest.mark.parametrize("change", ["text", "principal", "timestamp"])
 def test_expired_ingress_still_rejects_reused_message_identity(monkeypatch, change):
-    j, _ = journal(monkeypatch)
-    data = compacted_data(j, "INGRESS_COMMITTED")
-    durable = row("INGRESS_COMMITTED", data)
-    durable.occurred_at = j._timestamp(turn().occurred_at)
-    def duplicate(**kwargs):
-        raise CheckpointConflict("already exists")
-    j._timeline = SimpleNamespace(create_thread=duplicate, load_with_events=lambda _, **kw: (object(), (durable,)))
+    j, _ = compacted_ingress(monkeypatch)
     changes = {"text": {"text": "Different synthetic input"},
         "principal": {"principal_id": "person:other", "audience": None},
         "timestamp": {"occurred_at": "2026-10-18T10:01:00Z"}}[change]

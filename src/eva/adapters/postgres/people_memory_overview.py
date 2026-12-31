@@ -146,6 +146,8 @@ class PostgresOwnerMemorySources:
             self._check_reference(ref)
         keys = tuple(dict.fromkeys(references))
         by_key = self._read(now=now, limit=len(keys), _reference_batch=keys)
+        if not isinstance(by_key, dict):
+            raise PeopleMemoryOverviewError("private memory reference response is invalid")
         return tuple(by_key.get(ref) for ref in references)
 
     def current_day_documents(self, references, *, now):

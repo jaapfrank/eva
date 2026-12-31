@@ -6,6 +6,7 @@ from unittest.mock import Mock
 
 import pytest
 import sqlalchemy as sa
+from sqlalchemy.event import listen, remove
 
 from eva.adapters.postgres.conversation_actions import PostgresConversationActions
 from eva.adapters.postgres.conversation_journal import PostgresConversationJournal
@@ -79,7 +80,7 @@ def test_model_journal_transactions_and_stop_fence(database):
     def began(conn):
         transactions.append(1)
 
-    sa.event.listen(database, "begin", began)
+    listen(database, "begin", began)
     try:
         request = journal.begin_model_request(turn)
         assert len(transactions) == 2  # verified ingress and separately fenced admission
@@ -103,7 +104,7 @@ def test_model_journal_transactions_and_stop_fence(database):
         with pytest.raises(ConversationConflict, match="admission differs"):
             journal.complete_model_request(turn, "absent", usage)
     finally:
-        sa.event.remove(database, "begin", began)
+        remove(database, "begin", began)
 
 
 def test_late_reply_retention_replays_without_relaxing_strict_history(database):

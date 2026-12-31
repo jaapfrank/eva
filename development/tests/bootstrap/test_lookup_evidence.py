@@ -27,12 +27,19 @@ URL = "https://example.org/hours"
 def test_only_separate_cited_lines_can_skip_another_model_round(suffix, accepted):
     actions, receipt = _private_read()
     result = receipt.output["result"]
-    result["content"] = "Ook op zondag.\n" + suffix
-    result["content_sha256"] = sha256(result["content"].encode()).hexdigest()
-    receipt.output["proof"]["evidence"]["artifact_sha256"] = canonical_sha256(result)
+    proof = receipt.output["proof"]
+    assert isinstance(result, dict) and isinstance(proof, dict)
+    evidence = proof["evidence"]
+    assert isinstance(evidence, dict)
+    content = "Ook op zondag.\n" + suffix
+    result["content"] = content
+    result["content_sha256"] = sha256(content.encode()).hexdigest()
+    evidence["artifact_sha256"] = canonical_sha256(result)
     reply = actions.explicit_command_result(turn(), receipt)
     assert reply == (f"Ook op zondag.\n\n[example.org]({URL})" if accepted else None)
-    result["sources"][0]["url"] = URL + "/replaced"
+    sources = result["sources"]
+    assert isinstance(sources, list) and isinstance(sources[0], dict)
+    sources[0]["url"] = URL + "/replaced"
     assert actions.explicit_command_result(turn(), receipt) is None
 
 
@@ -77,6 +84,7 @@ def test_review_once_at_admission_again_at_execution_never_redispatch(monkeypatc
         "tool_name", "observation_tool_name", "arguments", "observation_arguments",
         "expected_proof", "tool_configuration_sha256")})
     data = receipt.output["result"]
+    assert isinstance(data, dict)
     model.research_current_options.return_value = SimpleNamespace(
         title=data["title"], question=data["question"], content=data["content"],
         content_sha256=data["content_sha256"], provider="fixture", researched_at="2026-12-01T10:00:00Z",

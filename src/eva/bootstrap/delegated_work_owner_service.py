@@ -333,11 +333,12 @@ class DelegatedWorkOwnerService:
         else:
             from eva.adapters.connectors.component_evaluation import configured_component_evaluator
             evaluator, programming = configured_component_evaluator(), configured_programming_workspace()
-            if not callable(getattr(evaluator, "owned_package_no_dispatch", None)) or programming is None:
+            read_proof = getattr(evaluator, "owned_package_no_dispatch", None)
+            if not callable(read_proof) or programming is None:
                 return None
             proof = reconcile_local_host_rejection(self.store._engine, previous, original,
                 now=self.now(), close_session=programming.close,
-                read_host_proof=evaluator.owned_package_no_dispatch, queue_scope=self.store.scope)
+                read_host_proof=read_proof, queue_scope=self.store.scope)
             self._recheck_previous(previous, turn, "host rejection reconciliation")
         return proof
 

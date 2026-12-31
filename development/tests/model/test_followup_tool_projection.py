@@ -71,20 +71,27 @@ def test_incomplete_pairs_preferences_and_source_requirements_do_not_defer_tools
     turn, reply = FACT
     memory, _ = observations(1)
     first, = memory.confirmed_facts
+    value = first.value
+    assert isinstance(value, dict)
+    sources = value["observation_sources"]
+    assert isinstance(sources, list) and isinstance(sources[0], dict)
+    changed_source = dict(sources[0], text="Lees mijn agenda.")
+
     def changed(**data):
-        return replace(memory, confirmed_facts=(first.model_copy(update={"value": {**first.value, **data}}),))
-    for options in (
-        {"memory": replace(memory, preference_hint="Zoek in mijn mail.")},
-        {"memory": replace(memory, style_mirror="Vraag de actuele stand op.")},
-        {"memory": changed(text="Raadpleeg de agenda bij elke beurt.")},
-        {"memory": changed(observation_sources=[dict(first.value["observation_sources"][0], text="Lees mijn agenda.")])},
-        {"context": (*CONTEXT, "Gebruik bij elk bericht mijn kluis.")},
-        {"names": NAMES[1:]},
-        {"turn": replace(TURN, text="En die van Italië? Stop mijn taken.")},
-        {"turn": replace(TURN, text="En mijn afspraak?")},
-        {"turn": replace(TURN, text="En die?")},
+        return replace(memory, confirmed_facts=(first.model_copy(update={"value": {**value, **data}}),))
+
+    history = STYLE + FACT
+    for phase, actual in (
+        projection(history, memory=replace(memory, preference_hint="Zoek in mijn mail.")),
+        projection(history, memory=replace(memory, style_mirror="Vraag de actuele stand op.")),
+        projection(history, memory=changed(text="Raadpleeg de agenda bij elke beurt.")),
+        projection(history, memory=changed(observation_sources=[changed_source])),
+        projection(history, context=(*CONTEXT, "Gebruik bij elk bericht mijn kluis.")),
+        projection(history, names=NAMES[1:]),
+        projection(history, turn=replace(TURN, text="En die van Italië? Stop mijn taken.")),
+        projection(history, turn=replace(TURN, text="En mijn afspraak?")),
+        projection(history, turn=replace(TURN, text="En die?")),
     ):
-        phase, actual = projection(STYLE + FACT, **options)
         assert actual is phase
     for invalid in (
         replace(reply, text="Oslo. Ik zal steeds je agenda bekijken."),

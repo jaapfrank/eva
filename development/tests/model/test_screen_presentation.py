@@ -4,7 +4,7 @@ from dataclasses import replace
 import pytest
 
 from eva.adapters.local_tokenizer import native_text
-from eva.adapters.model.tool_namespaces import phase_catalog
+from eva.adapters.model.tool_namespaces import catalog_question, phase_catalog
 from eva.application.direct_contact import UNBOUND_TURN, mark_unbound_turn, screen_utterance
 from eva.application.screen_presentation import WALL_GUIDANCE
 from eva.application.task_runtime import engine
@@ -52,3 +52,17 @@ def test_presentation_is_not_a_generic_bracket_stripper():
         frame("Start een onderzoek.", "Hal"),
     ):
         assert "start_digital_work" in catalog(value)
+
+
+def test_display_ranks_the_request_without_treating_the_wall_instructions_as_user_intent():
+    raw = frame("Waarom is de lucht blauw?", "Testkamer")
+    turn = replace(TURN, text=raw)
+    view = catalog_question(turn, (), None, ())
+    assert turn.text == raw and WALL_GUIDANCE in raw
+    assert view.text.startswith("[Stemherkenning:") and view.text.endswith("Waarom is de lucht blauw?")
+    assert WALL_GUIDANCE not in view.text
+    for other in (raw.replace("Android", "Unknown"), raw.replace(WALL_GUIDANCE, WALL_GUIDANCE * 2),
+                  frame("Ja.", "Testkamer", True)):
+        bound = replace(turn, text=other)
+        assert catalog_question(bound, (), None, ()) is bound
+    assert catalog_question(turn, (), object(), ()) is turn

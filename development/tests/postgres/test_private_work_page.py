@@ -3,7 +3,7 @@ from dataclasses import replace
 from uuid import uuid4
 
 import pytest
-import sqlalchemy as sa
+from sqlalchemy import event
 
 from eva.adapters.postgres.current_catalog import delegated_work_runs as runs
 from eva.adapters.postgres.delegated_work import DelegatedWorkConflict, DelegatedWorkNotFound
@@ -33,19 +33,26 @@ def test_private_history_reads_one_work_page_and_authorizes_each_row(database, m
     def check(offset=0):
         selected.clear()
         checked.clear()
-        sa.event.listen(database, "before_cursor_execute", observe_work_query)
+        event.listen(database, "before_cursor_execute", observe_work_query)
         try:
-            page = read(x, source="work", offset=offset)["sources"]["work"]
+            sources = read(x, source="work", offset=offset)["sources"]
+            assert isinstance(sources, dict)
+            page = sources["work"]
+            assert isinstance(page, dict)
         finally:
-            sa.event.remove(database, "before_cursor_execute", observe_work_query)
+            event.remove(database, "before_cursor_execute", observe_work_query)
         # All rows have the same timestamp. The work ID is the stable tie breaker.
         expected = sorted(specs, reverse=True)[offset:offset + 20]
         assert len(selected) == 1 and selected[0] is not None
         assert checked == [(key, selected[0]) for key in expected]
         assert not selected[0].is_active
-        assert [row["work_id"] for row in page["records"]] == expected
-        assert [row["source_sha256"] for row in page["records"]] == [
-            canonical_sha256(specs[key].model_dump(mode="json")) for key in expected]
+        records = page["records"]
+        assert isinstance(records, list)
+        assert len(records) == len(expected)
+        for row, key in zip(records, expected, strict=True):
+            assert isinstance(row, dict)
+            assert row["work_id"] == key
+            assert row["source_sha256"] == canonical_sha256(specs[key].model_dump(mode="json"))
         assert page["next_offset"] == (offset + 20 if len(specs) > offset + 20 else None)
 
     monkeypatch.setattr(store, "_authorize_household_access", observe_access)

@@ -10,6 +10,7 @@ from eva.application.human_understanding import (
     CONTENT_PREFIX, EVIDENCE_PREFIX, parse_human_understanding_record, prepare_human_understanding_document,
 )
 from eva.bootstrap.dashboard_memory import memory_view
+from eva.contracts.base import JsonValue
 from eva.contracts.canonical_json import canonical_json_bytes
 from eva.providers.human_understanding_actions import ACTION, HumanUnderstandingActions
 
@@ -21,12 +22,16 @@ STAMP = "2026-12-01T00:00:00Z"
 def test_round_trip_and_admission_use_the_same_canonical_bytes(version, monkeypatch):
     turn = ConversationTurn.private("tenant:t", "installation:i", "person:one", "dashboard:d",
                                     "message:m", "Ik werk graag in de tuin.", STAMP)
-    arguments = dict(kind="person_hypothesis", interpretation="Houdt van tuinieren.",
-                     uncertainty_reason="Afgeleid uit één bericht.", review_at=None,
-                     outcome="open", previous_source_ref=None, previous_evidence_ref=None)
+    arguments: dict[str, JsonValue] = {
+        "kind": "person_hypothesis", "interpretation": "Houdt van tuinieren.",
+        "uncertainty_reason": "Afgeleid uit één bericht.", "review_at": None,
+        "outcome": "open", "previous_source_ref": None, "previous_evidence_ref": None,
+    }
     doc, prepared = prepare_human_understanding_document(turn, arguments, replay_version=version)
-    expected = dict(arguments, version=version, recorded_at=STAMP,
-                    source_text_sha256=sha256(turn.text.encode()).hexdigest())
+    expected: dict[str, JsonValue] = {
+        **arguments, "version": version, "recorded_at": STAMP,
+        "source_text_sha256": sha256(turn.text.encode()).hexdigest(),
+    }
     encoded = canonical_json_bytes(expected)
     assert prepared == expected
     assert doc.content == CONTENT_PREFIX + encoded.decode()
