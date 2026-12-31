@@ -17,6 +17,9 @@ from eva.operations.voice_core_session import InactiveTurn, negotiate_voice
 from eva.operations.voice_speaker_routing import require_live_microphone
 
 
+_LOCAL_CAPACITY = threading.BoundedSemaphore(1)
+
+
 def _digest(text):
     return hashlib.sha256(text.encode()).digest()
 
@@ -43,8 +46,10 @@ def _fact_audio(scope: tuple[str, ...], key: bytes, blocks: tuple[str, ...] = ()
 class _Output:
     """A bounded queue separates the private RTP reader from HTTP backpressure."""
 
-    def __init__(self):
+    def __init__(self, *, local_only=False):
+        self.local_only = local_only
         self.packets = queue.Queue(maxsize=180)
+        self.connect = threading.Event()
         self.submitted = threading.Event()
         self.stop = threading.Event()
         self.text = ""
@@ -55,6 +60,7 @@ class _Output:
         self.started = time.monotonic()
 
     def send(self, text):
+        self.connect.set()
         self.text = text
         self.key = _digest(text)
         self.submitted.set()
@@ -81,6 +87,20 @@ class _Output:
                         self.check(service, call)
 
                     offer = json.loads(_line(proc, 65536, 5, check))
+                    # Only the local process and its SDP offer may run ahead of
+                    # the handoff. No second provider session for ordinary talk.
+                    while not self.connect.wait(.2):
+                        check()
+                        if time.monotonic() - self.started > 12:
+                            with turns.lock:
+                                if not self.connect.is_set():
+                                    self.stop.set()
+                                    return
+                    if self.local_only:
+                        if not _CAPACITY.acquire(timeout=.75):
+                            raise TimeoutError()
+                        self.local_only = False
+                        _LOCAL_CAPACITY.release()
                     with turns.reader_setup:
                         check()
                         _, reader = negotiate_voice(service, dict(
@@ -113,7 +133,10 @@ class _Output:
                 if reader and reader.get("session_id"):
                     service._realtime_hub.stop_session(reader["session_id"])
             finally:
-                _CAPACITY.release()
+                if self.local_only:
+                    _LOCAL_CAPACITY.release()
+                else:
+                    _CAPACITY.release()
 
     def _read(self, proc, check):
         # Multiple NDJSON records may arrive in one OS read.
@@ -161,24 +184,36 @@ def _send(pipe, value):
         data = data[count:]
 
 
-def _reserve(service, call, turns, wait=0.0):
+def _reserve(service, call, turns, wait=0.0, *, local_only=False):
     # Caller holds the turns lock. An output never crosses microphones.
     output = turns.reader
     if output and not output.stop.is_set() and not output.claimed and time.monotonic() - output.started < 21:
+        if not local_only:
+            output.connect.set()
         return output
     if output:
         output.stop.set()
-    if not _CAPACITY.acquire(timeout=wait):
+    limit = _LOCAL_CAPACITY if local_only else _CAPACITY
+    if not limit.acquire(timeout=wait):
         return None
-    output = turns.reader = _Output()
+    output = turns.reader = _Output(local_only=local_only)
+    if not local_only:
+        output.connect.set()
     try:
         threading.Thread(target=output.run, args=(service, call, turns),
                          daemon=True, name="eva-display-render").start()
     except RuntimeError:
         output.stop.set()
-        _CAPACITY.release()
+        limit.release()
         return None
     return output
+
+
+def warm_reader(service, call, turns, tid):
+    """Prepare a muted local offer, without a transcript or permission to speak."""
+    with turns.lock:
+        if tid not in turns.seen and not turns.gemini_language:
+            _reserve(service, call, turns, local_only=True)
 
 
 def _fact_scope(turns) -> tuple[str, ...]:

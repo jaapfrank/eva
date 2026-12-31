@@ -2636,15 +2636,16 @@
       } catch (_) { return null; }
     }
     const event = obj => handle.call(dc, {data: JSON.stringify(obj)});
-    // Only a public Core calculation may start the muted reader early.
-    // Keep at most one candidate and one outstanding local request. Never
-    // submit partial speech as a turn, play it, or put it on the dashboard.
+    // A native microphone can start the local reader process before words
+    // arrive. Only a public prediction or a handoff can start its connection.
+    // Never submit partial speech as a turn, play it, or put it on the dashboard.
     let draft;
     function dropDraft() {
       if (!draft) return;
       clearTimeout(draft.hintTimer);
       clearTimeout(draft.batch);
       draft.abort.abort();
+      draft.pending?.abort();
       if (draft.audio) {
         reader?.then(r=>r?.close());
         reader=null;
@@ -2664,7 +2665,7 @@
         if (visual && !question.visual) speak(false);
         question.visual=visual;
       }
-      if (d.pending || d.previewComplete) return;
+      if (d.previewComplete) return;
       if (earlyWall && acknowledged!==id && !question?.visual) {
         // Start a bounded batch after the opening words. A short
         // command still flushes immediately on handoff.
@@ -2723,17 +2724,24 @@
       const current=()=>draft===d && inputId===d.id && !closed && !seen.has(d.id);
       const handoff=earlyWall && (acknowledged===d.id || !!question?.visual);
       // Leave one of the twelve previews available for a late handoff.
-      if (!current() || d.pending || d.count>=(earlyWall && !handoff ? 11 : 12)) return;
-      d.pending=true;
+      if (!current() || d.count>=(earlyWall && !handoff ? 11 : 12)) return;
+      // The confirmed handoff must not wait for an outstanding draft.
+      if (d.pending) {
+        if (!handoff || d.handoff) return;
+        d.pending.abort();
+      }
+      const pending=d.pending=new AbortController();
+      d.handoff=handoff;
       d.count++;
       try {
         const res=await fetch('/internal/v1/appliance/living/realtime/prepare',{
           method:'POST', credentials:'same-origin', headers:{'Content-Type':'application/json'},
-          signal:d.abort.signal, body:JSON.stringify({session_id:data.session_id,
+          signal:pending.signal, body:JSON.stringify({session_id:data.session_id,
             turn_token:data.turn_token, turn_id:d.id, transcript:words,...(streamAudio ? {stream_audio:true,handoff} : {})})
         });
-        if (!res.ok || !current()) return;
+        if (!res.ok || !current() || pending.signal.aborted) return;
         const result=await res.json();
+        if (pending.signal.aborted) return;
         if (result.turn_id===d.id && (handoff || result.preview_complete===true)) d.previewComplete=true;
         const prior=d.last;
         d.last=null;
@@ -2752,8 +2760,8 @@
         if (acknowledged===d.id || (prior?.text===text && size>prior.size)) await begin();
       } catch (_) { /* Optional preparation must never delay final submission. */ }
       finally {
-        d.pending=false;
-        if (current() && !d.audio && (d.words!==words || (earlyWall && !handoff && acknowledged===d.id)))
+        if (d.pending===pending) d.pending=null;
+        if (current() && !d.audio && !pending.signal.aborted && (d.words!==words || (earlyWall && !handoff && acknowledged===d.id)))
           anticipate(d.id,'');
       }
     }
@@ -2787,7 +2795,7 @@
     })().catch(()=>null);
     // A single HTML audio element keeps the native receiver on its original
     // track. MediaSource consumes this turn's response as the packets arrive.
-    function playDisplay(id,text,active,timing,elapsed,publicFact) {
+    function playDisplay(id,text,active,timing,elapsed,publicFact,guestReply) {
       fileStop?.();
       speak(false);
       const transfer=new AbortController(), audio=pcmAudio ? null : new Audio();
@@ -2797,8 +2805,14 @@
         // 5 complete, 6 interrupted, 7 privacy switch, 8 timeout.
         const stage=code=>{ if (timing && pcmAudio && !finished) timing.playback_code=code; };
         stage(1);
-        const guestAtStart=!!window.evaWallPrivate;
-        const allowed=()=>publicFact || guestAtStart===!!window.evaWallPrivate;
+        let guestAtStart=!!window.evaWallPrivate;
+        const allowed=()=>{
+          const guest=!!window.evaWallPrivate;
+          // A guest answer can arrive before the display polls the guest flag.
+          // Only that transition is safe. A later return to private mode stops it.
+          if (guestReply && guest) guestAtStart=true;
+          return publicFact || guestAtStart===guest;
+        };
         const finish=ok=>{
           if (finished) return;
           if (ok) stage(5);
@@ -2953,7 +2967,7 @@
       const timing = script ? null : nextTiming();
       busy++;
       if (!script) event({type:'delegation.created'});
-      let text='', played=false, approved=transcript, publicFact=false;
+      let text='', played=false, approved=transcript, publicFact=false, guestReply=false;
       try {
         if (script) text=clean(transcript);
         else {
@@ -2981,6 +2995,7 @@
           }
           approved=result.text;
           publicFact=result.public_fact===true;
+          guestReply=result.guest_reply===true;
           text=clean(approved);
           timing.core_ms=elapsed();
           if (text) counts.core_replies++;
@@ -2992,7 +3007,7 @@
         event({type:'turn.created',turn:{role:'assistant',id:'core_'+id}});
         event({type:'output_transcript.added',turn_id:'core_'+id,delta:text});
         if (offload) {
-          played=await playDisplay(id,approved,active,timing,elapsed,publicFact);
+          played=await playDisplay(id,approved,active,timing,elapsed,publicFact,guestReply);
           // A completed handoff is not a barge-in. A new answer ID can
           // open immediately, but the retired speaker IDs stay blocked.
           if (played && active() && !script) {
@@ -3124,7 +3139,27 @@
     // The local buffer can fill before Realtime emits even the first word.
     // No UI event, speaker change, transcript submission or audible output.
     let hints=0;
-    if (data.prepare_audio && data.prepare_voice && data.protocol==='codex_v3' && pcmSource) {
+    function localDraft() {
+      if (!draft) {
+        const d=draft={id:'local_'+(++hints),early:true,words:'',count:0,abort:new AbortController()};
+        d.hintTimer=setTimeout(()=>{if (draft===d && d.early) dropDraft();},6500);
+      }
+      return draft;
+    }
+    if (pcmAudio && earlyWall && data.protocol==='codex_v3') {
+      pc.evaPreviewReady=()=>{
+        if (closed || !started || busy || playing || rendering || draft?.warmed) return;
+        const d=localDraft();
+        d.warmed=true;
+        // No samples or words cross this boundary. The reader waits locally
+        // for the handoff, even on a false start or a direct model reply.
+        fetch('/internal/v1/appliance/living/realtime/prepare',{
+          method:'POST', credentials:'same-origin', headers:{'Content-Type':'application/json'},
+          signal:d.abort.signal, body:JSON.stringify({session_id:data.session_id,
+            turn_token:data.turn_token, turn_id:d.id, stream_audio:true, warm_reader:true})
+        }).catch(()=>{});
+      };
+    } else if (data.prepare_audio && data.prepare_voice && data.protocol==='codex_v3' && pcmSource) {
       pc.evaPreviewReady=()=>{
         if (closed || !started || busy || playing || rendering) return;
         if (inputId) {
@@ -3133,8 +3168,7 @@
           return;
         }
         if (draft && !draft.early) return;
-        const d=draft ||= {id:'local_'+(++hints),early:true,words:'',count:0,abort:new AbortController()};
-        d.hintTimer ||= setTimeout(()=>{if (draft===d && d.early) dropDraft();},6500);
+        const d=localDraft();
         Promise.resolve().then(()=>audioHint(d));
       };
     }
@@ -3364,7 +3398,14 @@
         dropDraft();
         return;
       }
-      if (draft) { clearTimeout(draft.hintTimer); clearTimeout(draft.batch); draft.abort.abort(); draft.words=''; draft.begin=null; }
+      if (draft) {
+        clearTimeout(draft.hintTimer);
+        clearTimeout(draft.batch);
+        draft.abort.abort();
+        draft.pending?.abort();
+        draft.words='';
+        draft.begin=null;
+      }
       event(m);
       if (direct) {
         const q=question;

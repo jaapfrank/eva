@@ -263,6 +263,21 @@ def prepare_voice_turn(service, payload: Mapping[str, Any]) -> dict[str, Any]:
     """Tentative words can only request a transient public calculation."""
     from eva.operations.public_computation import preview_public
 
+    if payload.get("warm_reader") is True:
+        from eva.operations.display_stream import warm_reader
+        from eva.operations.voice_speaker_routing import require_live_microphone
+
+        call, turns = microphone(service._realtime_hub, payload)
+        turn_id = payload.get("turn_id")
+        if (not turns.server_pcm or not turns.bind_speaker_turn or payload.get("stream_audio") is not True
+                or not isinstance(turn_id, str) or not turn_id.startswith("local_")
+                or "transcript" in payload or "pcm" in payload):
+            raise InactiveTurn()
+        require_live_microphone(service, call)
+        turns.preview(turn_id)
+        warm_reader(service, call, turns, turn_id)
+        return {"turn_id": turn_id, "text": None}
+
     call, turns, turn_id, words = _validated_input(service, payload)
     turns.preview(turn_id)
     text, recognized = preview_public(words, zone=turns.zone)
@@ -314,7 +329,7 @@ def submit_voice_turn(service, payload: Mapping[str, Any]) -> dict[str, Any]:
         reply = service._execute_codex_voice_delegation(text)
         require_live_microphone(service, call)
         if turns.server_audio:
-            from eva.operations.display_speech import WallReply, authorize
+            from eva.operations.display_speech import GuestReply, WallReply, authorize
             from eva.operations.appliance_core_reply import PublicFact
             from eva.operations.voice_speaker_routing import InconclusiveVoice
             authorize(turns, turn_id, reply)
@@ -328,6 +343,8 @@ def submit_voice_turn(service, payload: Mapping[str, Any]) -> dict[str, Any]:
                     if turns.current == turn_id and topic and topic.kind == "weather":
                         turns.last_public = (topic, time.monotonic() + 90)
                 return {"turn_id": turn_id, "text": str(reply), "public_fact": True}
+            if isinstance(reply, GuestReply):
+                return {"turn_id": turn_id, "text": str(reply), "guest_reply": True}
             if isinstance(reply, WallReply) and call.show_on_wall:
                 return {"turn_id": turn_id, "text": str(reply), "screen_text": reply.body}
         return {"turn_id": turn_id, "text": reply}

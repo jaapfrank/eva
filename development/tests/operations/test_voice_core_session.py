@@ -157,6 +157,34 @@ def test_paired_screen_requires_a_current_microphone_and_one_use_turn(tmp_path, 
         client.close()
 
 
+def test_mic_hint_only_prepares_a_local_offer(call, monkeypatch):
+    from eva.operations import display_stream
+    from eva.operations.voice_core_session import microphone, prepare_voice_turn
+
+    service, request, handler = call
+    _, turns = microphone(service._realtime_hub, request)
+    turns.server_audio = turns.server_pcm = turns.bind_speaker_turn = True
+    hint = dict(session_id=request["session_id"], turn_token=request["turn_token"],
+                turn_id="local_1", stream_audio=True, warm_reader=True)
+    thread = Mock()
+    monkeypatch.setattr(display_stream.threading, "Thread", thread)
+    for extra in ({"turn_token": "unknown"}, {"transcript": "Schakel uit"}, {"pcm": "abc"}):
+        with pytest.raises(InactiveTurn):
+            prepare_voice_turn(service, {**hint, **extra})
+    try:
+        prepare_voice_turn(service, hint)
+        prepare_voice_turn(service, hint)
+        assert thread.call_count == 1
+        assert not turns.reader.connect.is_set() and not turns.reader.submitted.is_set()
+        assert not turns.expected and not turns.seen
+        handler.assert_not_called()
+        prepare_voice_turn(service, dict(request, stream_audio=True, handoff=True))
+        assert turns.reader.connect.is_set() and not turns.reader.submitted.is_set()
+    finally:
+        if turns.reader:
+            display_stream._LOCAL_CAPACITY.release()
+
+
 def test_wall_previews_only_open_a_reader_for_a_handoff_or_public_computation(call, monkeypatch):
     from eva.operations import display_stream
     from eva.operations.voice_core_session import microphone, prepare_voice_turn
