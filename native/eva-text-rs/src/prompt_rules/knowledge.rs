@@ -139,7 +139,7 @@ fn open_question(text: &str) -> bool {
 
 // A previous spoken question can lack its punctuation. Only use this
 // relaxation for a completed local pair. A label never authenticates anyone.
-fn completed_pair(user: &Obj<'_>, reply: &Obj<'_>) -> PyResult<bool> {
+fn completed_pair(user: &Obj<'_>, reply: &Obj<'_>, allow_legacy_text: bool) -> PyResult<bool> {
     if !matches!(
         field(reply, "role")?.to_lowercase().as_str(),
         "assistant" | "eva"
@@ -148,12 +148,13 @@ fn completed_pair(user: &Obj<'_>, reply: &Obj<'_>) -> PyResult<bool> {
     }
     let status = reply.getattr("playback_status")?;
     let answer = field(reply, "text")?;
-    Ok(user.getattr("source_turn_sha256")?.is_truthy()?
+    let source = user.getattr("source_turn_sha256")?;
+    // Legacy plain text can lack both hashes. A speech receipt or a
+    // partially bound pair always needs the original common source.
+    Ok((source.is_truthy()? || (allow_legacy_text && source.is_none() && status.is_none()))
         && user.getattr("playback_status")?.is_none()
         && (status.is_none() || status.eq("completed")?)
-        && user
-            .getattr("source_turn_sha256")?
-            .eq(reply.getattr("source_turn_sha256")?)?
+        && source.eq(reply.getattr("source_turn_sha256")?)?
         && user
             .getattr("occurred_at")?
             .le(reply.getattr("occurred_at")?)?
@@ -187,6 +188,11 @@ fn previous_question(item: &Obj<'_>, raw: &str) -> PyResult<bool> {
     if matches!(request.split_whitespace().next(), Some("en" | "and")) {
         return Ok(false);
     }
+    if spoken {
+        if let Some(valid) = crate::speech_turn::calendar_request(item.py(), &request)? {
+            return Ok(valid);
+        }
+    }
     if spoken && closed_request(&request) {
         return Ok(true);
     }
@@ -218,23 +224,27 @@ fn previous_question(item: &Obj<'_>, raw: &str) -> PyResult<bool> {
 
 #[pyfunction(name = "prompt_needs_context")]
 pub(crate) fn needs_context(recent: &Obj<'_>) -> PyResult<bool> {
-    let mut pending = false;
-    for (index, item) in recent.try_iter()?.enumerate() {
+    // Metadata may separate the two local messages, but can neither answer
+    // a question nor clear a previous unfinished exchange.
+    let mut pending = None;
+    for item in recent.try_iter()? {
         let item = item?;
         let raw = field(&item, "text")?;
         let text = raw.to_lowercase();
         let role = field(&item, "role")?.to_lowercase();
         match role.as_str() {
             "user" | "gebruiker" => {
-                if !closed_request(&text)
-                    && (pending
-                        || index + 1 >= recent.len()?
-                        || !completed_pair(&item, &recent.get_item(index + 1)?)?
-                        || !previous_question(&item, &raw)?)
-                {
+                if pending.is_some() {
                     return Ok(true);
                 }
-                pending = true;
+                let plain = match crate::speech_turn::calendar_request(item.py(), &text)? {
+                    Some(false) => return Ok(true),
+                    Some(true) => text.trim_end().ends_with('?'),
+                    None if closed_request(&text) => true,
+                    None if previous_question(&item, &raw)? => false,
+                    None => return Ok(true),
+                };
+                pending = Some((item, plain));
             }
             "eerder privégesprek" => {
                 let Some((request, answer)) = archive_pair(&text) else {
@@ -248,15 +258,31 @@ pub(crate) fn needs_context(recent: &Obj<'_>) -> PyResult<bool> {
                     return Ok(true);
                 }
             }
-            "assistant" | "eva" => pending = open_question(&text),
+            "assistant" | "eva" => {
+                if let Some((user, plain)) = pending.take() {
+                    if !completed_pair(&user, &item, plain)? {
+                        return Ok(true);
+                    }
+                } else {
+                    // A bounded window can begin with the tail of an exchange.
+                    let status = item.getattr("playback_status")?;
+                    if open_question(&text) || text.contains("[fragment;")
+                        || !(status.is_none() || status.eq("completed")?)
+                    {
+                        return Ok(true);
+                    }
+                }
+            }
             "eva via privé-telegram" | "eva via persoonlijke herinnering" => {
-                pending |= open_question(&text)
+                if open_question(&text) {
+                    return Ok(true);
+                }
             }
             "gezinscontext" | "eva via telegram-werkresultaat" => (),
             _ => return Ok(true),
         }
     }
-    Ok(pending)
+    Ok(pending.is_some())
 }
 
 // Bind only a substitution in the immediately preceding local pair.

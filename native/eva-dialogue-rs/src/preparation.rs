@@ -10,7 +10,6 @@ pub(crate) mod memory;
 pub(crate) mod provider;
 
 const VOICE: &str = "eva.application.voice_context";
-const READ: &str = "eva.application.read_alternative";
 
 struct Preparation<'py> {
     py: Python<'py>,

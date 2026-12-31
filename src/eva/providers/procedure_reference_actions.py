@@ -2,7 +2,7 @@
 from dataclasses import asdict, replace
 from datetime import datetime, UTC
 from eva.application.conversation import ConversationActionCall, ConversationActionReceipt, ConversationConflict, ConversationToolDescriptor
-from eva.application.procedure_references import ProcedureReferences, ResolvedProcedure, ProcedureScope, ProcedureReferenceRejected, _instant, procedure_action_thread_id
+from eva.application.procedure_references import ProcedureReferences, ProcedureScope, ProcedureReferenceRejected, _instant, procedure_action_thread_id
 from eva.adapters.postgres.memory_outbox import PostgresMemoryOutbox
 from eva.adapters.postgres.procedure_reference_host import PostgresProcedureReferenceHost
 from eva.application.task_runtime import engine as native_engine
@@ -108,13 +108,7 @@ class ProcedureReferenceActions:
 
     def _scopes(self, turn):
         """Keep persisted source identities intact; expand only a fresh owner bridge."""
-        self._host(turn)
-        principals = (turn.principal_id,)
-        if self.private_owner_resolver is not None:
-            aliases = self.private_owner_resolver.aliases(turn)
-            principals += tuple(p for p in aliases if p != turn.principal_id)
-        return tuple(ProcedureScope(turn.tenant_id, turn.installation_id, p, turn.project_id)
-                     for p in principals)
+        return native_engine().procedure_scopes(self, turn, ProcedureScope)
 
     def resolve_improvement_source(self, turn, document_id, *, resource_path=None):
         """Host-only fresh source binding for the existing component evaluator."""
@@ -126,15 +120,14 @@ class ProcedureReferenceActions:
         store = PostgresMemoryOutbox(self.engine, tenant_id=turn.tenant_id,
                                     installation_id=turn.installation_id)
         service = ProcedureReferences(store, host)
-        for scope in self._scopes(turn):
-            refs = service.resolve_candidates(scope, (document_id,), now=self.clock())
-            if not refs:
-                continue
-            result = native_engine().procedure_target(refs, scope, resource_path)
-            host.require_scope(scope)
-            host.require_current()
-            return result
-        raise ProcedureReferenceRejected("saved improvement source unavailable")
+        native = native_engine()
+        scope, refs = native.procedure_find(self, turn, service, document_id, None)
+        if scope is None:
+            raise ProcedureReferenceRejected("saved improvement source unavailable")
+        result = native.procedure_target(refs, scope, resource_path)
+        host.require_scope(scope)
+        host.require_current()
+        return result
 
     def resolve_contribution_artifact(self, turn, source_work_id, artifact_path):
         """Read an actual saved result from the same current private owner."""
@@ -389,11 +382,7 @@ class ProcedureReferenceActions:
             # Only resolve and explicitly enabled execution pass the closed catalog above.
             run = call.name == _RUN
             input_data = native.procedure_input(args["input_json"]) if run else None
-            refs: tuple[ResolvedProcedure, ...] = ()
-            for source_scope in self._scopes(turn):
-                refs = service.resolve_candidates(source_scope, (args["document_id"],), now=now)
-                if refs:
-                    break
+            _, refs = native.procedure_find(self, turn, service, args["document_id"], now)
             if run:
                 source, input_data = native.procedure_program(refs, input_data)
                 host.require_current()

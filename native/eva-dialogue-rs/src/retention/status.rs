@@ -1,6 +1,7 @@
 //! Historical repair is never a successful retention by itself. Validate the
 //! original scope, immutable history, explicit isolation and every later event.
 use super::*;
+mod sources;
 use pyo3::types::{PyInt, PyTuple};
 const PEOPLE: &str = "eva.adapters.postgres.people_memory_overview";
 const OUTBOX: &str = "eva.adapters.postgres.memory_outbox";
@@ -13,6 +14,7 @@ const ZERO: &str = "MEMORY_RETAIN_NOT_SELECTED";
 const CLAIM: &str = "MEMORY_REFLECTION_CLAIMED";
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    sources::register(m)?;
     m.add_function(wrap_pyfunction!(retention_history, m)?)?;
     m.add_function(wrap_pyfunction!(retention_closed, m)?)?;
     m.add_function(wrap_pyfunction!(retention_isolated, m)?)?;
@@ -238,7 +240,7 @@ fn retention_isolated<'p>(
     let queued = data(&events.get_item(0)?)?;
     let api = py.import(PEOPLE)?;
     let document = if !get(&queued, "content_erasure")?.is_none() {
-        api.call_method1("_erased_memory_status_source", (&queued,))?
+        api.call_method1("_erased_memory_status_source", (&queued,))?.get_item(0)?
     } else {
         api.call_method1("conversation_memory_document_from_outbox_data", (&queued,))?
     };

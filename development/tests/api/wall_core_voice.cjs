@@ -66,7 +66,7 @@ function fixture(answer='Gelukt.',hold=false,opts={}) {
       }
       if(path.endsWith('/prepare')){
         const msg=JSON.parse(opts.body);
-        fragments.push(msg.transcript);
+        fragments.push(msg.transport_only ? msg : msg.transcript);
         return {ok:true,json:async()=>({turn_id:msg.turn_id,text:preview(msg.transcript,msg.handoff),preview_complete:preview.complete})};
       }
       const req=JSON.parse(opts.body);
@@ -83,7 +83,7 @@ function fixture(answer='Gelukt.',hold=false,opts={}) {
   window.evaStopRealtimeSession=()=>{};
   const pc={ontrack:e=>streams.push(e.streams[0]),addEventListener(){}};
   const dc={readyState:'open',send:raw=>acks.push(JSON.parse(raw)),addEventListener(){},onmessage:m=>ui.push(JSON.parse(m.data))};
-  window.evaBindCoreVoice(pc,dc,{protocol:'codex_v3',media:'input',session_id:'mic',turn_token:'opaque',direct_dialogue:!!opts.direct,display_audio:!!opts.offload,stream_preview:!!opts.early,prepare_voice:!!preview,prepare_audio:!!hint},null,()=> ({pcm:'synthetic-pcm',quiet:opts.quiet!==false}));
+  window.evaBindCoreVoice(pc,dc,{protocol:'codex_v3',media:'input',session_id:'mic',turn_token:'opaque',direct_dialogue:!!opts.direct,display_audio:!!opts.offload,display_pcm:!!opts.transport,prepare_transport:!!opts.transport,stream_preview:!!opts.early,prepare_voice:!!preview,prepare_audio:!!hint},null,()=> ({pcm:'synthetic-pcm',quiet:opts.quiet!==false}));
   const send=m=>dc.onmessage({data:JSON.stringify(m)});
   const raw={}, track={kind:'audio',enabled:true};
   pc.ontrack({streams:[raw],track});
@@ -1135,4 +1135,63 @@ test('a bounded preview suppresses redundant hints but never supersedes a correc
   f.send({type:'turn.done',turn:{role:'user',id:'u',transcript:'Waar kan ik dat vinden in mijn mail?'}});
   await tick();
   assert.deepEqual(f.jobs.map(x=>x.transcript),['Waar kan ik dat vinden in mijn mail?']);
+});
+
+test('redelivered input chunks cannot cut off audio after an empty microphone start',async t=>{
+  const f=fixture('Dit is de eerste zin.',true,{direct:true,native:true,offload:true});
+  t.after(()=>f.pc.evaCloseCore());
+  const ask=id=>f.send({type:'turn.created',turn:{role:'user',id}});
+  const word=id=>f.send({type:'input_transcript.added',item:{type:'input_transcript',id,text:'Vertel'}});
+  function finish(id) {
+    f.send({type:'turn.done',turn:{role:'user',id,transcript:'Vertel.'}});
+    f.send({type:'delegation.created',item:{type:'delegation',target:'client',handoff_id:'h'+id,user_bidi_turn_id:id}});
+  }
+  ask('first'); word('chunk1'); finish('first');
+  await tick();
+  assert.equal(f.players.length,1);
+  ask('next'); word('chunk1');
+  assert.equal(f.players[0].released,undefined);
+  assert.equal(f.ui.filter(e=>e.type==='turn.created' && e.turn.role==='user').length,1);
+  word('chunk2'); finish('next');
+  await tick();
+  assert.equal(f.players[0].released,true);
+  assert.deepEqual(f.jobs.map(j=>j.turn_id),['first','next']);
+});
+
+test('a placeholder final before the handoff does not ask twice or discard the full question',async t=>{
+  const f=fixture('Eén antwoord.',false,{direct:true,native:true,offload:true});
+  t.after(()=>f.pc.evaCloseCore());
+  const turn={role:'user',id:'u'};
+  f.send({type:'turn.created',turn:{...turn,transcript:'Hoe laat'}});
+  f.send({type:'turn.done',turn:{...turn,transcript:''}});
+  assert.equal(f.pc.evaDelivery.no_final,0);
+  f.send({type:'delegation.created',item:{type:'delegation',target:'client',handoff_id:'h',user_bidi_turn_id:'u'}});
+  const final={type:'turn.done',turn:{...turn,transcript:'Hoe laat is het morgen licht?'}};
+  f.send(final); f.send(final);
+  await tick();
+  assert.deepEqual(f.jobs.map(j=>j.transcript),[final.turn.transcript]);
+  assert.equal(f.players.length,1);
+  assert.equal(f.pc.evaDelivery.no_final,0);
+});
+
+test('native handoff warms only the current transport once, never speculative text',async t=>{
+  const f=fixture(null,false,{direct:true,native:true,offload:true,early:true,transport:true,preview:()=>null});
+  t.after(()=>f.pc.evaCloseCore());
+  const turn={role:'user',id:'u',transcript:'Hoe laat is het?'};
+  f.send({type:'turn.created',turn});
+  await new Promise(resolve=>setTimeout(resolve,430));
+  assert.equal(f.fragments.length,0);
+  const event={type:'delegation.created',item:{type:'delegation',target:'client',handoff_id:'h',user_bidi_turn_id:'u'}};
+  f.send(event); f.send(event);
+  f.send({type:'turn.delta',turn_id:'u',delta:' Volgende week?'});
+  await tick();
+  assert.deepEqual(f.fragments,[{session_id:'mic',turn_token:'opaque',turn_id:'u',
+    stream_audio:true,handoff:true,transport_only:true}]);
+  assert.equal(f.jobs.length,0);
+  assert.equal(f.scripts.length,0);
+  f.send({type:'turn.done',turn:{...turn,transcript:'Hoe laat wordt het morgen licht?'}});
+  f.send(event);
+  await tick();
+  assert.equal(f.fragments.length,1);
+  assert.deepEqual(f.jobs.map(j=>j.transcript),['Hoe laat wordt het morgen licht?']);
 });

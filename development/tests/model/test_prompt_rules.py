@@ -153,7 +153,7 @@ def test_deferred_provider_rules_preserve_facts_hints_and_discovery():
     hint = SkillInputHint(SERVICE_QUERY_GUIDANCE)
     facts = ("Laatste cameramelding", hint, CAMERA_PHOTO + " Eigen tekst.")
     context = (CAMERA_PHOTO, SERVICE_QUERY_GUIDANCE, *facts)
-    turn = SimpleNamespace(text="Wat is de hoofdstad van Finland?", project_id=None, reply_context=None,
+    turn = SimpleNamespace(conversation_id="dashboard:fixture", text="Wat is de hoofdstad van Finland?", project_id=None, reply_context=None,
                            media_context=None)
 
     def phase(preferred=(), receipts=()):

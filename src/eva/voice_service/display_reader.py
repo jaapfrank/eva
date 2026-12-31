@@ -78,7 +78,7 @@ class Encoder:
 
 
 class PcmPackets:
-    """80 ms of 24 kHz mono s16le per line. Keep the final partial packet."""
+    """At most 80 ms of mono s16le per line, including a short onset and tail."""
 
     def __init__(self) -> None:
         self.packets = _native().PcmPacketizer(1920)
@@ -100,6 +100,7 @@ async def stream_audio(track, submitted, matched, ended, *, pcm=False):
     lead = deque(maxlen=5)
     window = _native().DisplaySpeechWindow()
     pending = []
+    opening = pcm
     while True:
         for chunk in resample.resample(await track.recv()):
             if not submitted.is_set():
@@ -125,6 +126,12 @@ async def stream_audio(track, submitted, matched, ended, *, pcm=False):
             if matched.is_set():
                 for frame in pending:
                     codec.send(frame)
+                # As soon as both the transcript prefix and a voiced frame
+                # are present, flush the native packetizer's partial block.
+                # All later packets keep the normal 80 ms cadence.
+                if opening:
+                    codec.send(None)
+                    opening = False
                 pending.clear()
             if finished:
                 codec.send(None)

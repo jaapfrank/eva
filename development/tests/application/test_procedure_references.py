@@ -139,3 +139,23 @@ def test_action_identity_preserves_old_foreground_and_explicit_background_namesp
     assert procedure_action_thread_id(bound) != procedure_action_thread_id(identity)
     with pytest.raises(ProcedureReferenceRejected):
         procedure_action_thread_id({**identity, 'execution_namespace': 'model-chosen-job'})
+
+
+@pytest.mark.parametrize("field,value", [
+    ("path", "/approved/another.md"),
+    ("source_call_id", "unrelated-save"),
+    ("tool_configuration_sha256", "d" * 64),
+])
+def test_same_content_cannot_substitute_another_receipt_target(field, value):
+    import json
+
+    host, store, service = setup()
+    reference = designate(service)
+    document = store.documents[reference.document_id]
+    wire = json.loads(document.content)
+    wire[field] = value
+    store.documents[reference.document_id] = replace(document, content=json.dumps(wire, sort_keys=True))
+    reads = host.reads
+    with pytest.raises(ProcedureReferenceRejected, match="durable save source changed"):
+        service.resolve_candidates(SCOPE, (reference.document_id,), now=NOW)
+    assert host.reads == reads

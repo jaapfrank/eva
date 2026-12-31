@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from typing import Callable, Iterator
 
 from eva.application.conversation import (
-    ConversationActionCall, ConversationActionReceipt, ConversationToolDescriptor,
+    ConversationActionCall, ConversationActionReceipt, ConversationToolDescriptor, GroundedReply,
     RecentConversationMessage,
 )
 
@@ -67,6 +67,7 @@ class VoiceContext:
     request_identity: Callable[[], dict] | None = None
     allow_interim_speech: bool = True
     literal_speech: bool = False
+    on_replay: Callable[[GroundedReply], None] | None = None
 
     def verify_identity(self, call):
         if call.arguments or self.request_identity is None:

@@ -46,7 +46,7 @@ fn dashboard_reviews<'p>(page: &Map<'p>, check: &Obj<'p>) -> PyResult<Map<'p>> {
     Ok(result)
 }
 
-fn digest(v: &Obj<'_>) -> bool {
+pub(super) fn digest(v: &Obj<'_>) -> bool {
     v.extract::<&str>().is_ok_and(|s| s.len() == 64 && s.bytes().all(|c| matches!(c,b'0'..=b'9'|b'a'..=b'f')))
 }
 

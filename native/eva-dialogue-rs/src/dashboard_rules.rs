@@ -40,11 +40,15 @@ macro_rules! row {
     }};
 }
 
+mod work;
+mod memory;
 mod wire;
 mod owner;
 mod cortex;
 
 pub(super) fn register(m: &Bound<'_,PyModule>) -> PyResult<()> {
+    work::register(m)?;
+    memory::register(m)?;
     wire::register(m)?;
     owner::register(m)?;
     cortex::register(m)

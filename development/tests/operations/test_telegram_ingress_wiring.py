@@ -182,7 +182,8 @@ def test_reload_and_recheck_in_flight_without_mtime_change(monkeypatch, tmp_path
         return SimpleNamespace(run_once_interruptible=poll)
 
     monkeypatch.setattr(telegram_ingress, "_compose_worker", compose)
-    monkeypatch.setattr(telegram_ingress, "read_runtime_secret_file", lambda *a, **k: "s" * 32)
+    monkeypatch.setattr(telegram_ingress, "read_runtime_secret_file",
+        lambda *a, setting_name: "postgresql://unused" if setting_name == "EVA_DATABASE_DSN_FILE" else "s" * 32)
     monkeypatch.setattr(telegram_ingress, "TelegramBotApiAdapter", lambda **kw: object())
     monkeypatch.setattr(telegram_ingress, "PersonDirectoryTelegramBridge",
         lambda **kw: SimpleNamespace(bootstrap=lambda: None, hh_state_mtime_ns=lambda: 0))
@@ -195,7 +196,6 @@ def test_reload_and_recheck_in_flight_without_mtime_change(monkeypatch, tmp_path
     else:
         monkeypatch.setattr(telegram_ingress, "_required_environment",
                             lambda name: str(path) if name == "EVA_TELEGRAM_PRINCIPAL_BINDINGS_FILE" else "test")
-        monkeypatch.setattr(telegram_ingress, "sqlalchemy_postgres_dsn", lambda _: "unused")
         monkeypatch.setattr(telegram_ingress.sa, "create_engine",
                             lambda *a, **k: SimpleNamespace(dispose=lambda: None))
         monkeypatch.setattr(telegram_ingress, "LivingCoreTurnHttpAdapter", lambda **kw: object())

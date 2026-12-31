@@ -26,9 +26,10 @@ OBSERVATION_ACTION_NAMES = frozenset({"home_assistant_request", "read_home_assis
 
 def receipt_presentation(receipt, view):
     from eva.application.connector_receipts import (
-        encode_connector_result as _encoded, READER_PREFIX, SOURCE_RESPONSE_FIELDS, LEGACY_SOURCE_RESPONSE_FIELDS,
+        encode_connector_result as _encoded, READER_PREFIX, source_response,
         retained_source_navigation,
     )
+    from eva.application.task_runtime import engine
     output = receipt.output
     metadata = view.get("model_projection")
     proof = output.get("proof")
@@ -46,30 +47,20 @@ def receipt_presentation(receipt, view):
             or manifest.get("contract") != "EvaStoredConnectorResult/v1"
             or manifest.get("stored_complete") is not True
             or manifest.get("external_state_verified") is not False
-            or manifest.get("sha256") != hashlib.sha256(_encoded(observation)).hexdigest()
-            or manifest.get("byte_length") != len(_encoded(observation))
+            or manifest.get("sha256") != hashlib.sha256(raw := _encoded(observation)).hexdigest()
+            or manifest.get("byte_length") != len(raw)
             or manifest.get("source_output_truncated") != (observation.get("truncated") is True)
             or manifest.get("source_response") not in (
-                {key: observation[key] for key in SOURCE_RESPONSE_FIELDS if key in observation},
-                {key: observation[key] for key in LEGACY_SOURCE_RESPONSE_FIELDS if key in observation},
+                source_response(observation), source_response(observation, legacy=True),
             )
             or ("source_navigation" in manifest and (
-                retained_source_navigation(observation) is None
-                or manifest["source_navigation"] != retained_source_navigation(observation)))
+                (navigation := retained_source_navigation(observation)) is None
+                or manifest["source_navigation"] != navigation))
             or not isinstance(manifest.get("reader"), dict)
             or manifest["reader"].get("action") != "use_connector_tool"
             or not str(manifest["reader"].get("tool_id", "")).startswith(READER_PREFIX)):
         raise ValueError("retained action model projection is invalid")
-    expected_metadata = {"contract": "EvaRetainedActionModelView/v1",
-        "source_receipt_sha256": hashlib.sha256(canonical_json_bytes(output)).hexdigest(),
-        "source_proof_sha256": hashlib.sha256(canonical_json_bytes(proof)).hexdigest(),
-        "observation_key": key}
-    reference = {"model_view_reference": "/" + key,
-        "observation_sha256": hashlib.sha256(canonical_json_bytes(observation)).hexdigest(),
-        "durable_proof_sha256": expected_metadata["source_proof_sha256"]}
-    expected = {**output, key: manifest,
-        "proof": {**proof, "evidence": {**proof["evidence"], "observation": reference}},
-        "model_projection": expected_metadata}
+    expected = engine().connector_projection(output, key, manifest, None)
     if view != expected or len(canonical_json_bytes(view)) >= len(canonical_json_bytes(output)):
         raise ValueError("retained action model projection differs from original receipt")
     return view

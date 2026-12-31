@@ -179,10 +179,10 @@ def record_live_speaker_match(
     return True
 
 
-def wall_monitor_result(service, match, bound):
+def wall_monitor_result(service, match, bound, client_id=None):
     """Report only a fixed status and disclose the speaker only after the guest check."""
     if match.get("status") == "household_voice_candidate" and service._stage_guest(
-            {"channel": "Wandscherm", "speaker_match": match}):
+            {"channel": "Wandscherm", "speaker_match": match, "client_id": client_id}):
         match = {"status": "unknown_voice", "reason": "guest_shield"}
     status, projection = native_text().voice_monitor(dict(match))
     if bound:
@@ -568,7 +568,9 @@ def live_codex_reply(service, call, clean, prepare, *, timeout):
         from functools import partial
         prepare = partial(prepare, speaker_turn=speaker_turn)
     done = threading.Event()
-    from eva.operations.spoken_continuation import DISCONNECTED, Superseded, deliver_once, note_guest_turn
+    from eva.operations.spoken_continuation import (
+        DISCONNECTED, Superseded, deliver_once, note_guest_turn, replaced_input,
+    )
     closed = DISCONNECTED.get()
     deadline = time.monotonic() + timeout
     from eva.operations.wall_request import destination
@@ -596,13 +598,25 @@ def live_codex_reply(service, call, clean, prepare, *, timeout):
                         result = ("Open een nieuw spraakgesprek." if gate.saturated
                                   else InconclusiveVoice("Ik twijfel even wie er spreekt. Zeg je dat nog eens?"))
                         return
+            elif speaker_turn:
+                from eva.operations.voice_core_session import CoreTurns
+                turns = call.extensions.get("core_turns")
+                if isinstance(turns, CoreTurns):
+                    turns.observe_speaker(call, audience, member)
             if not prompt or len(prompt.encode("utf-8")) > 4096:
                 result = too_long if prompt else "Ik verstond je vraag niet. Kun je die herhalen?"
                 return
             require_live_microphone(service, call)
             def verify():
                 require_live_microphone(service, call)
-                if _unresolved_probe(service) or prepare(service, clean, session_id=sid)[1:] != (audience, member):
+                # A newer admitted input owns its own speaker check. Rechecking
+                # retired audio against it creates a spurious guest boundary.
+                if replaced_input(call):
+                    raise RuntimeError("Display input superseded")
+                changed = _unresolved_probe(service) or prepare(service, clean, session_id=sid)[1:] != (audience, member)
+                if replaced_input(call):
+                    raise RuntimeError("Display input superseded")
+                if changed:
                     note_guest_turn(call)
                     raise RuntimeError("Speaker changed during continuation")
                 require_live_microphone(service, call)
@@ -656,8 +670,8 @@ def live_codex_reply(service, call, clean, prepare, *, timeout):
 
             reply, error = deliver_once(service, call, prompt, audience, member, heard, deadline,
                                         verify, run_deduped_voice_core_turn, accept=accept)
-            if isinstance(reply, Superseded):
-                result = reply
+            if replaced_input(call) or isinstance(reply, Superseded):
+                result = Superseded()
                 return
             require_live_microphone(service, call)
             public = isinstance(reply, PublicFact) and not error and not visual
@@ -680,13 +694,16 @@ def live_codex_reply(service, call, clean, prepare, *, timeout):
 
 def voice_session_snapshot(service: Any, state: Mapping[str, Any], client_id: object) -> dict[str, Any]:
     """Resolve the audience before collecting private context for a new live session."""
+    from eva.operations.stage_turns import stage_audience
+
     client = _clean_client_id(client_id)
     recorded = getattr(service, "_latest_live_speaker_match", None)
     match = (None if not client or _unresolved_probe(service)
              else service._recent_live_speaker_match(max_age_s=_DEFAULT_SHARED_VOICE_TTL_S))
     reason, _ = _speaker_access(service, match, preview=client)
     if (not reason
-            and not service._stage_guest({"channel": "Wandscherm", "speaker_match": match})
+            and stage_audience(service, {"channel": "Wandscherm", "speaker_match": match,
+                                         "client_id": client}).mode == "owner"
             and recorded is getattr(service, "_latest_live_speaker_match", None)
             and not _unresolved_probe(service)):
         return service._fast_realtime_stage_snapshot(state)

@@ -134,13 +134,24 @@ fn setup_panel<'p>(py: Python<'p>, input: &str) -> PyResult<Panel<'p>> {
     ))
 }
 
-#[pyfunction]
-fn setup_audience<'p>(evidence: &Map<'p>, members: &Obj<'p>) -> PyResult<(&'static str, Option<String>)> {
+#[pyfunction(signature=(evidence, members, *, required_client=None))]
+fn setup_audience<'p>(
+    evidence: &Map<'p>, members: &Obj<'p>, required_client: Option<&str>,
+) -> PyResult<(&'static str, Option<String>)> {
     let guest = ("guest", None);
     let owner = ("owner", None);
     let status = text(evidence, "status", "")?;
     let candidate = status.trim() == "household_voice_candidate";
     let matched = get(evidence, "matched")?;
+    if let Some(client) = required_client {
+        // Only a server observation for this device may bind a shared turn.
+        // Names are display labels, never sufficient to select a microphone user.
+        if !candidate || text(evidence, "client_id", "")? != client
+            || text(evidence, "member_id", "")?.trim().is_empty()
+        {
+            return Ok(guest);
+        }
+    }
     if status.trim() == "unknown_voice"
         || (matched.is_exact_instance_of::<PyBool>()
             && !matched.is_truthy()?

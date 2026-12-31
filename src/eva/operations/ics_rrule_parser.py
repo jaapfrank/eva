@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import calendar
 from collections.abc import Iterator, Mapping
 from datetime import UTC, date, datetime, time, timedelta
 from heapq import nsmallest
@@ -10,8 +9,9 @@ import re
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from eva.application.task_runtime import engine
+
 DEFAULT_TZ_NAME = "Europe/Amsterdam"
-_WEEKDAY_MAP = {"MO": 0, "TU": 1, "WE": 2, "TH": 3, "FR": 4, "SA": 5, "SU": 6}
 
 
 def _safe_zone(tz_name: str | None) -> ZoneInfo:
@@ -93,88 +93,12 @@ def _expand_rrule_starts(
             until_dt = None
 
     byday_tokens = [t.strip() for t in parts.get("BYDAY", "").split(",") if t.strip()]
-    event_zone = start.tzinfo or default_zone
-    start_def = start.astimezone(default_zone)
-    wall_time = time(start.hour, start.minute, start.second)
-    win_start_ev_date = window_start.astimezone(event_zone).date()
-    win_end_ev_date = window_end.astimezone(event_zone).date() + timedelta(days=1)
-    occurrences: list[datetime] = []
-    emitted = 0
+    return engine().ics_recurrences(start, freq, interval, explicit_count or 0, until_dt,
+                                    byday_tokens, window_start, window_end, default_zone)
 
-    def _emit(cand_date: date) -> bool:
-        nonlocal emitted
-        cand_ev = datetime.combine(cand_date, wall_time, tzinfo=event_zone)
-        cand = cand_ev.astimezone(default_zone)
-        if cand < start_def:
-            return True
-        if until_dt is not None and cand > until_dt:
-            return False
-        emitted += 1
-        if window_start <= cand < window_end:
-            occurrences.append(cand)
-        if explicit_count is not None and emitted >= explicit_count:
-            return False
-        return len(occurrences) < 400 and cand < window_end
 
-    if freq == "DAILY":
-        cur = start.date()
-        if explicit_count is None and cur < win_start_ev_date:
-            skip_steps = max(0, (win_start_ev_date - cur).days // interval - 1)
-            cur += timedelta(days=skip_steps * interval)
-        for _ in range(5500):
-            if not _emit(cur):
-                break
-            cur += timedelta(days=interval)
-    elif freq == "WEEKLY":
-        weekdays = sorted({_WEEKDAY_MAP[t[-2:]] for t in byday_tokens if len(t) >= 2 and t[-2:] in _WEEKDAY_MAP}) or [start.weekday()]
-        week_monday = start.date() - timedelta(days=start.weekday())
-        if explicit_count is None and week_monday < win_start_ev_date:
-            skip_weeks = max(0, (win_start_ev_date - week_monday).days // (7 * interval) - 1)
-            week_monday += timedelta(days=skip_weeks * 7 * interval)
-        for _ in range(1500):
-            if any(not _emit(week_monday + timedelta(days=wd)) for wd in weekdays) or week_monday > win_end_ev_date:
-                break
-            week_monday += timedelta(days=7 * interval)
-    elif freq == "MONTHLY":
-        yr, mo = start.year, start.month
-        if explicit_count is None and (yr * 12 + mo) < (win_start_ev_date.year * 12 + win_start_ev_date.month - 2):
-            diff_m = (win_start_ev_date.year * 12 + (win_start_ev_date.month - 1)) - (yr * 12 + (mo - 1))
-            skip_m = max(0, diff_m // interval - 1) * interval
-            tot0 = (yr * 12 + (mo - 1)) + skip_m
-            yr, mo = tot0 // 12, (tot0 % 12) + 1
-        for _ in range(600):
-            last_dom = calendar.monthrange(yr, mo)[1]
-            cands: list[date] = []
-            if byday_tokens:
-                for tok in byday_tokens:
-                    m_bd = re.fullmatch(r"([+-]?\d+)?(MO|TU|WE|TH|FR|SA|SU)", tok)
-                    if not m_bd:
-                        continue
-                    ord_s, wd_num = m_bd.group(1), _WEEKDAY_MAP[m_bd.group(2)]
-                    matching = [date(yr, mo, d) for d in range(1, last_dom + 1) if date(yr, mo, d).weekday() == wd_num]
-                    if ord_s:
-                        idx = int(ord_s)
-                        pick = matching[idx - 1] if 0 < idx <= len(matching) else (matching[idx] if idx < 0 and abs(idx) <= len(matching) else None)
-                        if pick:
-                            cands.append(pick)
-                    else:
-                        cands.extend(matching)
-            else:
-                cands.append(date(yr, mo, min(start.day, last_dom)))
-            if any(not _emit(cd) for cd in sorted(set(cands))) or date(yr, mo, 1) > win_end_ev_date:
-                break
-            total_m = (yr * 12 + (mo - 1)) + interval
-            yr, mo = total_m // 12, (total_m % 12) + 1
-    elif freq == "YEARLY":
-        yr = start.year
-        if explicit_count is None and yr < win_start_ev_date.year - 1:
-            skip_y = max(0, (win_start_ev_date.year - yr) // interval - 1)
-            yr += skip_y * interval
-        for _ in range(250):
-            if not _emit(date(yr, start.month, min(start.day, calendar.monthrange(yr, start.month)[1]))):
-                break
-            yr += interval
-    return occurrences
+def _slot_key(local: datetime, all_day: bool) -> str:
+    return local.date().isoformat() if all_day else local.isoformat()
 
 
 def parse_ics_events(
@@ -213,13 +137,29 @@ def parse_ics_events(
                         try:
                             ex_dt, ex_all = _parse_ics_dt(piece.strip(), p_map, zone)
                             ex_loc = ex_dt.astimezone(zone)
-                            exdates.add(ex_loc.date().isoformat() if ex_all else ex_loc.isoformat())
+                            exdates.add(_slot_key(ex_loc, ex_all))
                         except ValueError:
                             pass
             else:
                 props[pname] = (val.strip(), p_map)
 
-        if props.get("STATUS", ("", {}))[0].upper() == "CANCELLED" or "DTSTART" not in props:
+        # A cancelled instance can omit DTSTART. Only an explicit UID and a
+        # valid recurrence identifier may suppress an existing occurrence.
+        uid = _unescape_ics(props.get("UID", ("", {}))[0])
+        cancelled = props.get("STATUS", ("", {}))[0].upper() == "CANCELLED"
+        rec_id = props.get("RECURRENCE-ID")
+        rec_key = ""
+        if rec_id and uid:
+            try:
+                at, whole_day = _parse_ics_dt(*rec_id, zone)
+                rec_key = _slot_key(at.astimezone(zone), whole_day)
+            except ValueError:
+                pass
+        if cancelled:
+            if rec_key:
+                overridden_slots.add((uid, rec_key))
+            continue
+        if "DTSTART" not in props:
             continue
         try:
             dt_start, all_day = _parse_ics_dt(props["DTSTART"][0], props["DTSTART"][1], zone)
@@ -235,20 +175,12 @@ def parse_ics_events(
         else:
             dt_end = dt_start + (timedelta(days=1) if all_day else timedelta(hours=1))
         duration = max(timedelta(0), dt_end - dt_start)
-        uid = _unescape_ics(props.get("UID", ("", {}))[0])[:120] or f"ics-{len(parsed_blocks)}"
-        rec_id_raw = props.get("RECURRENCE-ID")
-        rec_key = ""
-        if rec_id_raw:
-            try:
-                r_dt, r_all = _parse_ics_dt(rec_id_raw[0], rec_id_raw[1], zone)
-                r_loc = r_dt.astimezone(zone)
-                rec_key = r_loc.date().isoformat() if r_all else r_loc.isoformat()
-                overridden_slots.add((uid, rec_key))
-            except ValueError:
-                pass
+        if rec_key:
+            overridden_slots.add((uid, rec_key))
         parsed_blocks.append(
             {
-                "uid": uid,
+                "uid": uid[:120] or f"ics-{len(parsed_blocks)}",
+                "series_id": uid,
                 "summary": _unescape_ics(props.get("SUMMARY", ("", {}))[0])[:140] or "(Afspraak)",
                 "location": _unescape_ics(props.get("LOCATION", ("", {}))[0])[:160],
                 "dt_start": dt_start,
@@ -272,8 +204,8 @@ def parse_ics_events(
                 occ_end = occ_start + duration
                 if (occ_end <= now_local and not all_day) or occ_start >= win_end or occ_end <= win_start:
                     continue
-                slot_key = occ_start.date().isoformat() if all_day else occ_start.isoformat()
-                if slot_key in item["exdates"] or (not item["is_override"] and (item["uid"], slot_key) in overridden_slots):
+                slot_key = _slot_key(occ_start, all_day)
+                if slot_key in item["exdates"] or (not item["is_override"] and (item["series_id"], slot_key) in overridden_slots):
                     continue
                 yield occ_start, occ_end, slot_key, item
 
@@ -288,7 +220,7 @@ def parse_ics_events(
             "location": item["location"],
             "start": s_iso,
             "start_iso": s_iso,
-            "end_iso": occ_end.date().isoformat() if all_day else occ_end.isoformat(),
+            "end_iso": _slot_key(occ_end, all_day),
             "date": occ_start.strftime("%Y-%m-%d"),
             "start_time": "" if all_day else occ_start.strftime("%H:%M"),
             "end_time": "" if all_day else occ_end.strftime("%H:%M"),

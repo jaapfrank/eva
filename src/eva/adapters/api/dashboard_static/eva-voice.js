@@ -2546,10 +2546,34 @@
     if (!nativeDialogue) prepareOutput();
     const stop = new AbortController();
     const seen = new Set();
+    // Input chunks can be redelivered after the next VAD start. Remember
+    // transport IDs only: two real utterances may contain the same words.
+    const fragments=new Set();
+    function replayedFragment(m) {
+      const id=m.type==='input_transcript.added' ? m.item?.id || m.event_id : m.event_id;
+      if (typeof id!=='string' || !id || id.length>256) return false;
+      const key=m.type+':'+id;
+      if (fragments.has(key)) return true;
+      if (fragments.size>=256) fragments.delete(fragments.values().next().value);
+      fragments.add(key);
+      return false;
+    }
     const speak=!direct ? null : nativeDialogue
       ? displayAudio(pc,sink,stop.signal,offload) : dialogueAudio(pc,ctx,output,stop.signal);
     let question, reader, playing, generation=0, inputId='', closed=false, rendering=false;
-    let tailTimer, displacedStart, interrupted=false;
+    let tailTimer, displacedStart, interrupted=false, warming, warmedId;
+    const localTransport=pcmAudio && data.prepare_transport===true;
+    function warmHandoff(id) {
+      // Only after an actual handoff. No draft words, audio or tool data.
+      if (closed || !localTransport || warmedId===id) return;
+      warmedId=id;
+      const controller=warming=new AbortController();
+      fetch('/internal/v1/appliance/living/realtime/prepare',{
+        method:'POST', credentials:'same-origin', headers:{'Content-Type':'application/json'},
+        signal:controller.signal, body:JSON.stringify({session_id:data.session_id,
+          turn_token:data.turn_token, turn_id:id, stream_audio:true, handoff:true, transport_only:true})
+      }).catch(()=>{}).finally(()=>{ if (warming===controller) warming=null; });
+    }
     const pastAnswers=new Set();
     const counts=pc.evaDelivery={handoffs:0, no_final:0, submitted:0, core_replies:0, played_replies:0};
     if (data.protocol==='gemini_live') {
@@ -2571,6 +2595,7 @@
       // Retire this ID before asking again. Never use draft words or the
       // provider's proposed action in lieu of a final transcript.
       counts.no_final++;
+      warming?.abort(); warming=null;
       seen.add(q.id);
       inputId='';
       silence();
@@ -2615,7 +2640,7 @@
     function handoff(q) {
       if (!q || q!==question || !q.words || seen.has(q.id) || closed) return;
       silence();
-      submit(q.id,q.words);
+      submit(q.id,q.words,false,true);
     }
     // One short synthesized output can be played again in this call.
     // No microphone samples, transcript, storage or cross-call lookup.
@@ -2657,6 +2682,10 @@
         const visual=wantsDocument(d.words);
         if (visual && !question.visual) speak(false);
         question.visual=visual;
+      }
+      if (localTransport) {
+        if (acknowledged===id && meaningful(d.words)) warmHandoff(id);
+        return;
       }
       if (d.pending || d.previewComplete) return;
       if (earlyWall && acknowledged!==id && !question?.visual) {
@@ -2757,6 +2786,7 @@
       displacedStart=null;
       silence();
       generation++;
+      warming?.abort(); warming=null;
       dropDraft();
       extra?.abort(); extra=null;
       fileStop?.();
@@ -2936,7 +2966,7 @@
       return pc.evaTiming=first_onset_ms===undefined ? {} : {first_onset_ms,first_uplink_ms};
     }
     let busy=0;
-    async function submit(id, transcript, script=false) {
+    async function submit(id, transcript, script=false, handedOff=false) {
       if (closed || !id || seen.has(id) || !clean(transcript)) return;
       seen.add(id);
       const gen = generation;
@@ -2956,7 +2986,11 @@
           // bounded abort and a new turn invalidates the waiting submission.
           const probe=pc.evaProbe;
           if (offload && probe?.id===id && probe.check) {
-            await probe.check;
+            // Only a committed handoff with an outstanding speaker upload
+            // needs this signal. The final action never waits for a warm-up.
+            const warm=handedOff && localTransport && warmedId!==id
+              ? setTimeout(()=>{ if (active()) warmHandoff(id); },0) : undefined;
+            try { await probe.check; } finally { clearTimeout(warm); }
             if (!active()) return;
           }
           const visual=offload && !window.evaWallPrivate && wantsDocument(transcript);
@@ -3266,7 +3300,9 @@
       }
       if (m.type==='input_transcript.added') {
         const fragmentId=m.turn_id || m.item?.turn_id;
-        if (fragmentId && (candidate || inputId) && fragmentId!==(candidate?.start.turn.id || inputId)) return;
+        if (fragmentId && (seen.has(fragmentId) ||
+            ((candidate || inputId) && fragmentId!==(candidate?.start.turn.id || inputId)))) return;
+        if (offload && replayedFragment(m)) return;
         const stamped=timedWord(m,'input_transcript') && inputEnd>outputEnd;
         const fragment=m.item?.text || m.transcript || m.delta || m.text || '';
         if (earlyWall && typeof fragment==='string' && !candidate && !inputId && meaningful(fragment)) {
@@ -3287,6 +3323,7 @@
         }
         return;
       }
+      if (offload && m.type==='turn.delta' && replayedFragment(m)) return;
       if (m.type==='turn.delta' && candidate && m.turn_id===candidate.start.turn.id && typeof m.delta==='string') {
         candidate.words+=m.delta;
         if (meaningful(candidate.words)) {
@@ -3345,7 +3382,7 @@
       if (m.turn.id!==inputId) return;
       // A placeholder final can precede the populated final on the same
       // delegated turn. Never use fragments or act after its original deadline.
-      if (offload && !words && question?.id===acknowledged && question?.timer) {
+      if (offload && !words && question?.id===m.turn.id && question.timer) {
         const q=question;
         q.empty ??= setTimeout(()=>incomplete(q),650);
         return;

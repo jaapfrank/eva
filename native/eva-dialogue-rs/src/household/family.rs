@@ -1,4 +1,5 @@
 //! Project resolution and bounded personal board evidence.
+mod day;
 mod moments;
 use super::travel::fold;
 use super::*;
@@ -6,6 +7,7 @@ use std::cmp::Reverse;
 use std::collections::BTreeMap;
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    day::register(m)?;
     moments::register(m)?;
     expose!(
         m,

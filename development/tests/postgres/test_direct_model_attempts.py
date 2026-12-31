@@ -188,12 +188,12 @@ def test_outcome_dedup_conflict_owner_scope_and_legacy_success(journal):
             },
         },
     )
-    original = journal._timeline.events
-    journal._timeline.events = lambda _thread: [events[0], legacy]
+    original = journal._timeline.load_with_events
+    journal._timeline.load_with_events = lambda thread: (original(thread)[0], (events[0], legacy))
     try:
         journal.complete_model_request(turn, attempt, usage)
     finally:
-        journal._timeline.events = original
+        journal._timeline.load_with_events = original
 
 
 def test_journal_write_failure_does_not_retry_or_hide_original(

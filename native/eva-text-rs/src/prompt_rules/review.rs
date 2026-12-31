@@ -1,7 +1,9 @@
 use super::*;
+mod followup;
 use pyo3::types::PyInt;
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    followup::register(m)?;
     m.add_function(wrap_pyfunction!(review_opportunity, m)?)?;
     m.add_function(wrap_pyfunction!(review_prompt, m)?)?;
     m.add_function(wrap_pyfunction!(review_guard, m)?)?;

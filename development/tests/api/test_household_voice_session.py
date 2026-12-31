@@ -1,5 +1,6 @@
 from types import SimpleNamespace
 from uuid import UUID
+from unittest.mock import ANY, Mock
 import json
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -45,6 +46,8 @@ def setup():
 
 def test_household_stream_keeps_device_audience_and_stop_namespace():
     client, runtime, authority = setup()
+    ledger = Mock()
+    setattr(runtime, "_household_observation", ledger)
     data = {**payload(), **DEVICE}
     result = client.post(PATH + "/respond", headers=HEADERS, json=data)
     assert result.status_code == 200
@@ -54,6 +57,8 @@ def test_household_stream_keeps_device_audience_and_stop_namespace():
     assert runtime.stops[0].conversation_id == turn.conversation_id
     assert runtime.stops[0].message_id.endswith(UUID(data["active_work"][0]["message_id"]).hex)
     assert client.post(PATH + "/ready", headers=HEADERS, json=DEVICE).status_code == 200
+    ledger.record_turn.assert_called_once_with(principal_id="household-shared", channel="native_speaker",
+                                               model_usage=ANY, used_model=None, elapsed_ms=ANY)
 
 
 def test_household_denies_owner_key_device_swap_and_private_identity():

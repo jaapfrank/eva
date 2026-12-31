@@ -2,11 +2,13 @@
 //! Re-project from the live registry at admission. No grants, tool arguments,
 //! provider credentials or shared schemas are copied between requests.
 use super::*;
+mod followup;
 use pyo3::exceptions::PyValueError;
 use pyo3::types::PyFrozenSet;
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(model_presentation, m)?)?;
+    m.add_function(wrap_pyfunction!(followup::model_followup_tools, m)?)?;
     m.add_function(wrap_pyfunction!(model_brief_tools, m)?)?;
     m.add_function(wrap_pyfunction!(model_brief_registry, m)?)
 }

@@ -14,7 +14,7 @@ from pathlib import Path
 from threading import BoundedSemaphore, Thread
 from urllib.parse import urlsplit
 
-from eva.application.effect_verification import _pointer_tokens, _resolve
+from eva.application.task_runtime import engine
 from eva.application.home_proprioception import PreLlmCredentialVault
 from eva.application.outcome_learning import negative_fields
 from eva.contracts.canonical_json import canonical_sha256
@@ -48,7 +48,7 @@ def validate_selection(kind: str, auth_mode: str, pointer: str) -> None:
             or not isinstance(pointer, str) or len(pointer) > 256):
         raise ValueError("Unsupported login watch")
     fields = _ROOTS[kind]
-    field, *path = _pointer_tokens(pointer or "/" + fields[0])
+    field, *path = engine().verification_tokens(pointer or "/" + fields[0])
     if field not in fields or any(t.isdigit() and not t.isascii() for t in path):
         raise ValueError("Unsupported login field")
     if not path or field == "data":
@@ -220,12 +220,12 @@ class LoginWatch:
         kind = cfg["service_kind"]
         validate_selection(kind, cfg["auth_mode"], pointer)
         selector = pointer or "/" + _ROOTS[kind][0]
-        field = _pointer_tokens(selector)[0]
+        field = engine().verification_tokens(selector)[0]
         data = _Reader(self.services.parent, sid, cfg).read(sid, cfg, field)
         if self._record(sid, pin) != cfg:
             raise ValueError
         json.dumps(data, allow_nan=False)
-        value = _resolve(canonical_safe_value(data), selector)
+        value = engine().verification_value(canonical_safe_value(data), selector)
         if value is None:
             raise ValueError
         return canonical_sha256(value)

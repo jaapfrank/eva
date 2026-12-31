@@ -263,6 +263,37 @@ impl<'a, 'p> Flow<'a, 'p> {
     }
 }
 #[pyfunction]
+pub(super) fn journal_prepared<'p>(
+    host: &Obj<'p>,
+    turn: &Obj<'p>,
+    call: &Obj<'p>,
+    mode: &str,
+    args: &Obj<'p>,
+    record: &Obj<'p>,
+) -> PyResult<Obj<'p>> {
+    let py = turn.py();
+    let (route, checkpoint, event, conflict) = match mode {
+        "edit_plan" => ("validated_file_edit", "prepared", "VALIDATED_FILE_EDIT_PREPARED",
+            "validated file edit replay differs"),
+        "snapshot" => ("repository_improvement", "snapshot", "REPOSITORY_SNAPSHOT_RECORDED",
+            "repository improvement replay differs"),
+        "batch" => ("file_batch", "admitted", "FILE_BATCH_ADMITTED", "bestandsbatchreplay verschilt"),
+        _ => return fail(py, "unknown prepared action"),
+    };
+    let data = journal_action_data(turn, call, mode, args, record)?;
+    let flow = Flow::new(host, turn, route)?;
+    let kw = PyDict::new(py);
+    kw.set_item("checkpoint", checkpoint)?;
+    kw.set_item("event_type", event)?;
+    kw.set_item("phase", event.to_ascii_lowercase())?;
+    kw.set_item("operation_id", &flow.operation)?;
+    kw.set_item("conflict", conflict)?;
+    let id = flow.thread.into_pyobject(py)?;
+    let events = host.call_method("_admit_action", (&flow.timeline, turn, &id, data), Some(&kw))?;
+    super::super::actions::finish_work(host, turn, &flow.timeline, id.as_any(), events, route, true)
+}
+
+#[pyfunction]
 pub(super) fn journal_progress<'p>(
     host: &Obj<'p>,
     turn: &Obj<'p>,

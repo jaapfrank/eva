@@ -335,7 +335,7 @@ fn fresh_choices(
     rank(text)
 }
 
-fn question_opening(text: &str) -> bool {
+pub(crate) fn question_opening(text: &str) -> bool {
     text.split_whitespace().next().is_some_and(|word| {
         matches!(
             word.to_ascii_lowercase().as_str(),
@@ -359,7 +359,7 @@ fn question_opening(text: &str) -> bool {
 // Keep the learning schema for personal questions, feedback and compound
 // requests. A short answer-format instruction can accompany a factual question.
 // This only changes presentation. A match or trusted hint always takes priority.
-fn standalone_question(text: &str) -> bool {
+pub(crate) fn standalone_question(text: &str) -> bool {
     if text.split_whitespace().nth(20).is_some() {
         return false;
     }

@@ -3,6 +3,7 @@
 The saved application stays outside the core. Only current normalized camera
 metadata enters the existing offline executor; no image, secret or private memory.
 """
+from eva.application.task_runtime import engine as native
 from datetime import UTC, datetime
 import hashlib
 import json
@@ -15,9 +16,9 @@ from eva.adapters.connectors.procedure_execution import configured_procedure_exe
 from eva.adapters.postgres.memory_outbox import PostgresMemoryOutbox
 from eva.adapters.postgres.household_provisions import procedure_provision_id, household_trial_dispatchable
 from eva.application.restricted_steps import runner_source
-from eva.application.household_procedure import HouseholdProvisionInactive, HouseholdProcedureContext
-from eva.application.free_will import HouseholdProcedureLineage, ProactiveExpressionClaim
-from eva.contracts.canonical_json import canonical_json_bytes, canonical_sha256
+from eva.application.household_procedure import HouseholdProvisionInactive, HouseholdProcedureContext as HouseholdProcedureContext
+from eva.application.free_will import HouseholdProcedureLineage as HouseholdProcedureLineage, ProactiveExpressionClaim
+from eva.contracts.canonical_json import canonical_json_bytes as canonical_json_bytes, canonical_sha256
 
 # Trusted interface glue, not the authored application's decision logic.
 RUNNER = runner_source() + '''
@@ -164,41 +165,7 @@ class HomeAssistantProcedure:
 
     @staticmethod
     def _select_observation(parent, *, now):
-        if parent['event_type'] != 'household_observation_batch':
-            return (parent, {}) if 'camera_observation' in parent['payload'] else (None, {})
-        members = parent['payload'].get('observations')
-        if (not isinstance(members, list) or not 1 <= len(members) <= 16
-                or len(canonical_json_bytes(members)) > 6144):
-            raise ValueError('camera proposal batch differs from shared observation bounds')
-        latest = {}
-        for child in members:
-            camera = child['payload'].get('camera_observation')
-            if camera is None:
-                continue
-            at = datetime.fromisoformat(child['occurred_at'])
-            key = camera['device_id']
-            digest = canonical_sha256(child)
-            previous = latest.get(key)
-            if previous is None or at > previous[0]:
-                latest[key] = (at, digest, child)
-            elif at == previous[0] and digest != previous[1]:
-                # Equal-second conflicting images cannot establish which is newest.
-                latest[key] = (at, previous[1], None)
-        eligible = []
-        for at, digest, child in latest.values():
-            if child is None or not 0 <= (now-at).total_seconds() < 30:
-                continue
-            camera = child['payload']['camera_observation']
-            # Supersession precedes eligibility: never fall back to an older face.
-            if (camera['status'] != 'observed' or not camera.get('image_sha256')
-                    or not camera.get('recognition', {}).get('faces')):
-                continue
-            eligible.append((at, digest, child))
-        if not eligible:
-            return None, {}
-        child = max(eligible, key=lambda item: item[:2])[2]
-        return child, {'parent_observation_sha256': canonical_sha256(parent),
-                       'selected_observation_sha256': canonical_sha256(child)}
+        return native().procedure_observation(globals(), parent, now)
 
     @staticmethod
     def _proposal_guard(configuration, binding, selection):
@@ -206,34 +173,10 @@ class HomeAssistantProcedure:
                                  'source': canonical_sha256(binding), **selection})
 
     def validate_current(self, context, *, admission_claim=None):
-        _, guard = self._current(admission_claim=admission_claim)
-        observation = context['observation']
-        selection = {key: context[key] for key in
-                     ('parent_observation_sha256', 'selected_observation_sha256') if key in context}
-        if selection:
-            import re
-            if (len(selection) != 2 or any(re.fullmatch('[0-9a-f]{64}', str(value)) is None
-                                          for value in selection.values())
-                    or selection['selected_observation_sha256'] != canonical_sha256(observation)
-                    or not 0 <= (datetime.now(UTC) - datetime.fromisoformat(
-                        observation['occurred_at'])).total_seconds() < 30):
-                raise ValueError('camera proposal batch selection changed or expired')
-        binding = self._binding(observation)
-        if self._proposal_guard(guard, binding, selection) != context['binding_sha256']:
-            raise ValueError('camera proposal source or configuration changed')
+        native().procedure_validate_current(globals(), self, context, admission_claim)
 
     def validate_expression(self, event, digest, *, claim=None):
-        if digest is not None:
-            if not self.household.matches_event(event):
-                raise ValueError('procedure delivery source audience differs')
-            observation, selection = self._select_observation(event.payload['observation'], now=datetime.now(UTC))
-            if observation is None:
-                raise ValueError('camera proposal no longer has a current selected source')
-            try:
-                self.validate_current({'observation': observation, 'binding_sha256': digest, **selection},
-                                      admission_claim=claim)
-            except HouseholdProvisionInactive:
-                return False
+        return native().procedure_validate_expression(globals(), self, event, digest, claim)
 
     def admit_expression(self, event, digest, claim):
         """Final scoped admission after the delivery's last potentially blocking read."""
@@ -294,41 +237,5 @@ class HomeAssistantProcedure:
         except HouseholdProvisionInactive:
             return None
         report = self.executor.execute(RUNNER, inputs)
-        result = report['result']
-        if (result.get('exit_code') != 0 or result.get('timed_out') is not False
-                or result.get('cancelled') is not False or result.get('stdout_truncated') is not False
-                or result.get('stderr_truncated') is not False):
-            raise ValueError('isolated household proposal did not complete')
-        output = json.loads(result['stdout'])
-        if output.get('action') == 'none' and set(output) == {'action','reason','version'}:
-            self.validate_guard(guard)
-            return None
-        fields = {'action','version','text','delivery_key','camera_entity_id','source_event_id',
-                  'image_sha256','expires_at_epoch','capture_time_verified','identity_is_not_authentication',
-                  'requires_existing_household_assessment_stop_and_durable_delivery'}
-        expires = output.get('expires_at_epoch')
-        if (set(output) != fields or output['action'] != 'propose_greeting'
-                or not isinstance(output['text'], str) or not 1 <= len(output['text']) <= 600
-                or output['source_event_id'] != observation['source_event_id']
-                or output['camera_entity_id'] != binding['camera_entity_id']
-                or output['image_sha256'] != observation['payload']['camera_observation'].get('image_sha256')
-                or output['identity_is_not_authentication'] is not True
-                or output['requires_existing_household_assessment_stop_and_durable_delivery'] is not True
-                or type(expires) not in (int,float) or not float(expires).is_integer()
-                or not now.timestamp() < expires <= datetime.fromisoformat(
-                    observation['occurred_at']).timestamp()+30):
-            raise ValueError('household procedure output is not a bound current proposal')
-        context = {'proposal_text':output['text'], 'expires_at_epoch':int(expires),
-                   'binding_sha256':self._proposal_guard(guard, binding, selection), 'source_sha256':hashlib.sha256(source.encode()).hexdigest(),
-                   'source_binding_sha256':canonical_sha256(binding), 'observation':observation,
-                   'is_execution_permission':False, **selection}
-        if len(canonical_json_bytes(context)) > 4096:
-            # An optional proposal that cannot fit the existing model contract
-            # must not turn an ordinary household assessment into an error.
-            self.validate_guard(guard)
-            return None
-        self.validate_current(context)
-        lineage = HouseholdProcedureLineage(canonical_json_bytes({
-            'contract': 'EvaHouseholdProcedureLineage/v1', 'context': context,
-            'source_binding': binding, 'configuration': configuration}))
-        return HouseholdProcedureContext(context, lineage)
+        return native().procedure_proposal(
+            globals(), self, report["result"], inputs, guard, configuration, selection, now)

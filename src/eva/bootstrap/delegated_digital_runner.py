@@ -22,7 +22,7 @@ from typing import Any
 
 from eva.data_paths import runtime_data_dir
 from eva.adapters.connectors.delegated_completion import (
-    catalog_after_failed_read, completed_tool_evidence, interrupted_program_notice, recoverable_completion_context,
+    completed_tool_evidence, interrupted_program_notice, recoverable_completion_context,
     failed_catalog_read_notice, unresolved_state_read,
 )
 from eva.adapters.connectors.mcp_gateway import McpGatewayToolUnreachable, McpGatewayUnavailable
@@ -696,7 +696,9 @@ class DelegatedDigitalRunner:
                                         "en test de wijziging in je programmeeromgeving. Draag haar met action=submit "
                                         "over en rond na accepted=true deze fase af. Het voorstel wacht dan "
                                         "op onafhankelijke controle. Claim geen toegepast herstel.",)),
-                                    attempt_work_id=spec.work_id, draft_only=draft_only,
+                                    # The first generation has no prior work ID or stale attempt budget.
+                                    attempt_work_id=spec.work_id if (spec.generation > 1 or
+                                        spec.execution_id != spec.work_id) else None, draft_only=draft_only,
                                     budget_context=lambda: _remaining_budget_context(spec.grant, latest_usage,
                                         calls=actions.calls, dispatches=actions.dispatches, receipts=actions.receipts,
                                         response_output_tokens=(max(0, spec.grant.maximum_output_tokens - latest_usage.output_tokens)
@@ -734,6 +736,9 @@ class DelegatedDigitalRunner:
                             # A hidden comment must not count as a delivered observation.
                             if ("invisible_website_answer",) in prompted_states:
                                 raise _UnfinishedWorkPlan("website result is not visible")
+                            actual = journal.model_usage(source)
+                            checkpoint(source, actual)
+                            task_engine().delegation_continuation_budget(spec.grant, actual, actions, "website")
                             prompted_states.add(("invisible_website_answer",))
                             task_model.continuation_feedback = (
                                 "Lever het gecontroleerde antwoord nu als gewone zichtbare tekst op. "
@@ -752,14 +757,7 @@ class DelegatedDigitalRunner:
                             rej_key = ("tool_rejection", actions.calls)
                             if rej_key in prompted_states:
                                 raise _UnfinishedWorkPlan("background task stopped on invalid tool call arguments")
-                            if actual.measurement != "measured":
-                                raise _UnfinishedWorkPlan("remaining attempt usage is not measured")
-                            if ((actual.model_attempts or 0) >= spec.grant.maximum_model_runs
-                                    or (actual.input_tokens or 0) >= spec.grant.maximum_input_tokens
-                                    or (actual.output_tokens or 0) >= spec.grant.maximum_output_tokens
-                                    or actions.calls >= spec.grant.maximum_tool_calls
-                                    or actions.dispatches >= spec.grant.maximum_tool_calls):
-                                raise _DigitalBudgetExceeded("remaining attempt budget cannot recover invalid tool call")
+                            task_engine().delegation_continuation_budget(spec.grant, actual, actions, "rejection")
                             prompted_states.add(rej_key)
                             task_model.continuation_feedback = (
                                 "Je vorige tool-aanroep is geweigerd op ongeldige argumenten. "
@@ -768,17 +766,17 @@ class DelegatedDigitalRunner:
                                 "een interne foutmelding over een niet-gestarte toolopdracht.",
                             )
                             continue
-                        gap = skill_gap(actions.receipts)
+                        # Never carry a review through respond(): replay can replace a
+                        # receipt at the same slot. Sharing only within this pass also
+                        # leaves the independent pre-delivery validation intact.
+                        completed = (not (local_stage or local_builder or website)
+                                     and _has_completed_tool_evidence(actions.receipts))
+                        gap, pending, discovered, catalog_only, unresolved = task_engine().completion_review(
+                            actions.receipts, completed)
                         if gap and (not gap.retry_safe or actions.recovering_skill):
                             raise _BlockedWorkPlan("no further verified local skill repair is available")
                         actions.recovering_skill = False
-                        pending_packages = {}
-                        for receipt in actions.receipts:
-                            value = receipt.output.get('operation_result', {})
-                            if isinstance(value, dict) and value.get('contract') == 'EvaOwnedPackageHandoff/v1':
-                                pending_packages[value['review_id']] = value
-                        if any(value.get('state') in {'waiting_for_builder', 'awaiting_independent_review',
-                                'waiting_for_configuration', 'application_requested'} for value in pending_packages.values()):
+                        if pending:
                             raise _BlockedWorkPlan('original task awaits its independently reviewed package handoff')
                         progress_state = load_work_progress(self.store._engine, spec)
                         if final_check:
@@ -788,10 +786,9 @@ class DelegatedDigitalRunner:
                             if step["state"] not in {"done", "skipped"}])
                         # A catalog completes an inventory only. Let the model identify that goal,
                         # then render the verified names without forwarding any free-form claim.
-                        discovered = discovery_only(actions.receipts)
                         if not remaining and (has_stage_evidence(actions.receipts, local_stage) if local_stage else
                                               _proposal_submitted(actions.receipts) if local_builder else
-                                              website or discovered or _has_completed_tool_evidence(actions.receipts)):
+                                              website or discovered or completed):
                             if not discovered:
                                 if INVENTORY_MARKER in reply.text:
                                     raise _BlockedWorkPlan("inventory requested after substantive action")
@@ -805,14 +802,8 @@ class DelegatedDigitalRunner:
                             actual = journal.model_usage(source)
                             checkpoint(source, actual)
                             if (native_guard is not None or type(spec) is not DelegatedDigitalWorkSpec
-                                    or actual.measurement != "measured"
-                                    or actual.model_attempts is None or actual.input_tokens is None
-                                    or actual.output_tokens is None
-                                    or actual.model_attempts + 3 > spec.grant.maximum_model_runs
-                                    or actual.model_attempts + 3 > spec.grant.maximum_completed_model_responses
-                                    or actual.input_tokens >= spec.grant.maximum_input_tokens
-                                    or actual.output_tokens >= spec.grant.maximum_output_tokens
-                                    or max(actions.calls, actions.dispatches) + 2 > spec.grant.maximum_tool_calls
+                                    or not task_engine().delegation_continuation_budget(
+                                        spec.grant, actual, actions, "blocked")
                                     or not actions.start_final_checks(source, progress_state)):
                                 raise _BlockedWorkPlan("task plan contains a recorded blocker")
                             final_check = True
@@ -827,14 +818,13 @@ class DelegatedDigitalRunner:
                             continue
                         actual = journal.model_usage(source)
                         checkpoint(source, actual)
-                        if unresolved_state_read(actions.receipts) and any(
+                        if unresolved and any(
                                 item.call.call_id.startswith("eva_alt_") and item.call.name in {
                                     "read_home_assistant_inventory", "home_assistant_request", "read_home_assistant_state"}
                                 for item in actions.receipts):
                             raise _BlockedWorkPlan("the alternate source did not establish the requested state")
                         if actions.duplicate_read_declined:
                             raise _BlockedWorkPlan("no alternative to failed read")
-                        catalog_only = discovered or catalog_after_failed_read(actions.receipts)
                         state_key = (("source_read",) if catalog_only else
                                      (None if not progress_state else progress_state["revision"], actions.calls))
                         if catalog_only and state_key in prompted_states:
@@ -843,15 +833,7 @@ class DelegatedDigitalRunner:
                             if not progress_state and not is_repair and actions.receipts:
                                 raise _BlockedWorkPlan("task results remain unverified after continuation")
                             raise _UnfinishedWorkPlan("task made no progress after continuation")
-                        if (actual.measurement != "measured" or actual.model_attempts is None
-                                or actual.input_tokens is None or actual.output_tokens is None):
-                            raise _UnfinishedWorkPlan("remaining attempt usage is not measured")
-                        if (actual.model_attempts >= spec.grant.maximum_model_runs
-                                or actual.input_tokens >= spec.grant.maximum_input_tokens
-                                or actual.output_tokens >= spec.grant.maximum_output_tokens
-                                or actions.calls >= spec.grant.maximum_tool_calls
-                                or actions.dispatches >= spec.grant.maximum_tool_calls):
-                            raise _DigitalBudgetExceeded("remaining attempt budget cannot continue the plan")
+                        task_engine().delegation_continuation_budget(spec.grant, actual, actions, "continue")
                         prompted_states.add(state_key)
                         if gap:
                             if ("skill_recovery",) in prompted_states:

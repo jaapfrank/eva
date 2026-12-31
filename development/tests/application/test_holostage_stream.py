@@ -13,7 +13,7 @@ import pytest
 
 from eva.adapters.api import dashboard_holostage as stage
 from eva.adapters.api.dashboard_access import DashboardAccess
-from eva.application.conversation import ConversationTurn, GroundedReply, publish_conversation_text
+from eva.application.conversation import ConversationModelUsage, ConversationTurn, GroundedReply, publish_conversation_text
 from eva.application.holostage import HoloStageManager
 
 
@@ -37,7 +37,7 @@ def endpoint(request, tmp_path, monkeypatch):
     app = FastAPI()
     stage.install_dashboard_holostage(app, access=DashboardAccess(token), runtime=runtime)
 
-    def send(generate):
+    def send(generate, usage=None):
         def respond(prompt):
             text = generate()
             turn = ConversationTurn.private(
@@ -46,6 +46,7 @@ def endpoint(request, tmp_path, monkeypatch):
             )
             return turn, GroundedReply(
                 turn.conversation_id, turn.message_id, text, (), turn.occurred_at, "fixture",
+                model_usage=usage or ConversationModelUsage.unmeasured(),
             )
 
         runtime.dashboard_turn = respond
@@ -74,6 +75,35 @@ def endpoint(request, tmp_path, monkeypatch):
 
 def emit(text):
     publish_conversation_text(text, tools_disabled=True, final_answer=True)
+
+
+@pytest.mark.parametrize("attempts", [0, 2])
+def test_stage_observes_only_final_usage_including_partial_vision_totals(endpoint, attempts, monkeypatch):
+    ledger = endpoint.runtime._household_observation
+    member = {"member_id": "owner-jaap", "role": "gezinshoofd", "display_name": "Test", "status": "active"}
+    monkeypatch.setattr(endpoint.mgr.biometrics.speaker, "_active_household_map",
+                        lambda now: {member["member_id"]: member})
+
+    def generate():
+        ledger.record_turn.assert_not_called()
+        return "Klaar."
+
+    usage = ConversationModelUsage.measured(model_attempts=attempts, tool_calls=0,
+                                             input_tokens=attempts * 12, output_tokens=attempts * 2)
+    assert endpoint.send(generate, usage)[-1]["type"] == "final"
+    ledger.record_turn.assert_called_once()
+    recorded = ledger.record_turn.call_args.kwargs
+    assert (recorded["channel"], recorded["principal_id"]) == ("holostage", "owner-jaap")
+    assert recorded["elapsed_ms"] >= 0
+    assert recorded["used_model"] is (True if attempts else None if endpoint.vision else False)
+    measured = recorded["model_usage"]
+    if not endpoint.vision:
+        assert measured == usage
+    elif attempts:
+        assert measured.measurement == "partial"
+        assert (measured.model_attempts, measured.input_tokens, measured.output_tokens) == (2, 24, 4)
+    else:
+        assert measured == ConversationModelUsage.unmeasured()
 
 
 def test_ordered_deltas_and_tail_survive_after_response_failure(endpoint):
@@ -142,6 +172,7 @@ def test_shield_before_final_without_delta_discards_reply(endpoint):
 
     events = endpoint.send(generate)
     assert len(events) == 1 and events[0]["shield_interrupted"]
+    endpoint.runtime._household_observation.record_turn.assert_not_called()
     assert "Verborgen" not in json.dumps(events)
     endpoint.runtime.after_response.assert_called_once()
     endpoint.mgr.biometrics.set_manual_privacy_shield(False)
@@ -158,6 +189,7 @@ def test_response_failure_closes_stream_without_private_details(endpoint):
     endpoint.runtime.after_response.assert_not_called()
     endpoint.runtime._household_observation.record_runtime_fault.assert_called_once_with(critical=False)
     assert endpoint.failure.call_args.args[2] == "respond"
+    endpoint.runtime._household_observation.record_turn.assert_not_called()
 
 
 def _event(chunk: object) -> dict:
@@ -169,6 +201,7 @@ def _event(chunk: object) -> dict:
 def test_slow_consumer_drops_already_queued_owner_events(tmp_path, with_vision):
     mgr = HoloStageManager(tmp_path)
     finished = Event()
+    ledger = Mock()
     text = "Een twee drie vier. "
 
     def respond(prompt):
@@ -185,7 +218,7 @@ def test_slow_consumer_drops_already_queued_owner_events(tmp_path, with_vision):
     response = stage._owner_stage_stream(
         SimpleNamespace(dashboard_turn=respond, after_response=lambda *_: finished.set()),
         mgr, stage._StageViewer("owner", "Test", "cockpit", False), "cockpit",
-        prompt="Test", speaker_text="Test", effects=[], obs_ledger=None,
+        prompt="Test", speaker_text="Test", effects=[], obs_ledger=ledger, member="owner-jaap", observed_from=0,
         vision_ack={"type": "vision_ack", "stage": mgr.build_stage_state()} if with_vision else None,
     )
 
@@ -199,6 +232,7 @@ def test_slow_consumer_drops_already_queued_owner_events(tmp_path, with_vision):
         return [_event(row) async for row in stream]
 
     remaining = asyncio.run(consume())
+    ledger.record_turn.assert_not_called()
     assert len(remaining) == 1
     final = remaining[0]
     assert final["type"] == "final" and final["shield_interrupted"]

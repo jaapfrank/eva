@@ -1,5 +1,6 @@
 //! One-pass classification of tool results. Only the original registry entry
 //! before a connector read may identify that read as another catalogue.
+mod review;
 use super::Obj;
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyInt, PyList, PyString, PyTuple};
@@ -7,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<DraftStream>()?;
+    m.add_class::<review::ToolReview>()?;
     m.add_function(wrap_pyfunction!(tool_archive, m)?)?;
     m.add_function(wrap_pyfunction!(tool_catalog, m)?)?;
     m.add_function(wrap_pyfunction!(tool_discovery_only, m)?)?;
@@ -183,7 +185,7 @@ impl<'p> Registry<'p> {
     }
 }
 #[pyfunction]
-fn tool_archive(row: &Obj<'_>) -> PyResult<bool> {
+pub(crate) fn tool_archive(row: &Obj<'_>) -> PyResult<bool> {
     Entry::new(row)?.archive()
 }
 #[pyfunction]
@@ -196,7 +198,7 @@ fn tool_missing(row: &Obj<'_>) -> PyResult<bool> {
     Ok(yes(&get(&d, "ok")?) && get(&d, "tools")?.eq(PyList::empty(row.py()))?)
 }
 #[pyfunction]
-fn tool_catalog<'p>(row: &Obj<'p>, prior: &Obj<'p>) -> PyResult<bool> {
+pub(crate) fn tool_catalog<'p>(row: &Obj<'p>, prior: &Obj<'p>) -> PyResult<bool> {
     let e = Entry::new(row)?;
     let mut registry = Registry::default();
     if e.name == "use_connector_tool" {
@@ -236,7 +238,7 @@ fn scan(rows: &Obj<'_>, mut inventory: Option<&mut Inventory>) -> PyResult<bool>
     Ok(found)
 }
 #[pyfunction]
-fn tool_discovery_only(rows: &Obj<'_>) -> PyResult<bool> {
+pub(crate) fn tool_discovery_only(rows: &Obj<'_>) -> PyResult<bool> {
     scan(rows, None)
 }
 
@@ -519,11 +521,17 @@ fn tool_read_context(completed: &Obj<'_>, rows: &Obj<'_>) -> PyResult<bool> {
 }
 #[pyfunction]
 fn tool_retry<'p>(review: &Obj<'p>, names: &Obj<'p>) -> PyResult<Bound<'p, PyTuple>> {
-    let change = review.getattr("change_claim")?.is_truthy()?;
+    retry_candidates(names, review.getattr("change_claim")?.is_truthy()?,
+        review.getattr("block_retry")?.is_truthy()?, review.getattr("promised")?.is_truthy()?,
+        !review.getattr("promise_source")?.is_none())
+}
+
+fn retry_candidates<'p>(names: &Obj<'p>, change: bool, blocked: bool,
+    promised: bool, after_read: bool) -> PyResult<Bound<'p, PyTuple>> {
     let discover = names.contains("discover_tools")?;
     let mut options = Vec::new();
     if change {
-        if !review.getattr("block_retry")?.is_truthy()? {
+        if !blocked {
             for item in names.try_iter()? {
                 let name = item?;
                 if !admission(&text(&name)) {
@@ -531,9 +539,7 @@ fn tool_retry<'p>(review: &Obj<'p>, names: &Obj<'p>) -> PyResult<Bound<'p, PyTup
                 }
             }
         }
-    } else if review.getattr("promised")?.is_truthy()?
-        && (!review.getattr("promise_source")?.is_none() || !discover)
-    {
+    } else if promised && (after_read || !discover) {
         for item in names.try_iter()? {
             let name = item?;
             if admission(&text(&name)) || name.eq("discover_tools")? {

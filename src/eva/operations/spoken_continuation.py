@@ -33,6 +33,16 @@ _UNBOUND = object()
 DISCONNECTED = ContextVar[threading.Event | None]("spoken_request_closed", default=None)
 
 
+def replaced_input(call) -> bool:
+    """Only the currently admitted display input can still publish its answer."""
+    bound = getattr(call, "speaker_turn", None)
+    if not bound:
+        return False
+    turns = getattr(call, "extensions", {}).get("core_turns")
+    current = getattr(turns, "current", None)
+    return isinstance(current, str) and bound != f"{call.session_id}:{current}"
+
+
 def note_guest_turn(call):
     """Record the boundary even when a guest request never reaches Core."""
     extensions = getattr(call, "extensions", None)
@@ -68,7 +78,7 @@ def deliver_once(service, call, prompt, audience, member, heard, deadline, verif
                     return None, "message_too_long"
 
     def current():
-        if time.monotonic() >= deadline:
+        if time.monotonic() >= deadline or replaced_input(call):
             return False
         with _CHANGED:
             return extensions.get(_UNBOUND) is boundary

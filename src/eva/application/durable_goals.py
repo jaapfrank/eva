@@ -3,23 +3,16 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import datetime
 import hashlib
-import re
 from typing import Literal, Protocol
 
+from eva.application.task_runtime import engine as task_engine
 from eva.contracts.canonical_json import canonical_sha256
 
 
 class DurableGoalError(RuntimeError):
     pass
-
-
-def _utc_whole(value: datetime, label: str) -> None:
-    if value.tzinfo is None or value.utcoffset() != UTC.utcoffset(value):
-        raise ValueError(f"{label} must be UTC")
-    if value.microsecond:
-        raise ValueError(f"{label} must use whole seconds")
 
 
 @dataclass(frozen=True, slots=True)
@@ -31,49 +24,14 @@ class GoalWakeCondition:
     deadline: datetime
 
     def __post_init__(self) -> None:
-        for value, label, maximum in (
-            (self.provider, "provider", 80),
-            (self.resource, "resource", 240),
-            (self.field, "field", 120),
-            (self.expected_value, "expected value", 240),
-        ):
-            if not value.strip() or len(value) > maximum:
-                raise ValueError(f"goal wake {label} is invalid")
-        _utc_whole(self.deadline, "goal wake deadline")
-        if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9:._/@+\-=]{0,239}", self.resource) is None:
-            raise ValueError("goal wake resource must be one exact provider identifier")
+        task_engine().goal_validate("wake", self)
 
     def to_payload(self) -> dict[str, object]:
-        return {
-            "contract": "EvaGoalWakeCondition/v1",
-            "deadline": self.deadline.isoformat().replace("+00:00", "Z"),
-            "expected_value": self.expected_value,
-            "field": self.field,
-            "provider": self.provider,
-            "resource": self.resource,
-        }
+        return task_engine().goal_encode("wake", self)
 
     @classmethod
     def from_payload(cls, raw: object) -> GoalWakeCondition:
-        if not isinstance(raw, dict) or raw.get("contract") != (
-            "EvaGoalWakeCondition/v1"
-        ):
-            raise DurableGoalError("goal wake condition is malformed")
-        try:
-            value = cls(
-                provider=str(raw["provider"]),
-                resource=str(raw["resource"]),
-                field=str(raw["field"]),
-                expected_value=str(raw["expected_value"]),
-                deadline=datetime.fromisoformat(
-                    str(raw["deadline"]).replace("Z", "+00:00")
-                ),
-            )
-        except (KeyError, TypeError, ValueError) as error:
-            raise DurableGoalError("goal wake condition is malformed") from error
-        if value.to_payload() != raw:
-            raise DurableGoalError("goal wake condition shape differs")
-        return value
+        return task_engine().goal_decode("wake", cls, raw)
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,98 +49,18 @@ class DurableGoalSpec:
     followup_instruction: str | None = None
 
     def __post_init__(self) -> None:
-        for value, label, maximum in (
-            (self.goal_id, "identity", 240),
-            (self.owner_id, "owner", 240),
-            (self.description, "description", 1200),
-            (self.primary_instruction, "primary instruction", 2000),
-            (self.delivery_recipient, "delivery recipient", 160),
-        ):
-            if not value.strip() or len(value) > maximum:
-                raise ValueError(f"goal {label} is invalid")
-        if self.followup_instruction is not None and (
-            not isinstance(self.followup_instruction, str)
-            or not self.followup_instruction.strip()
-            or len(self.followup_instruction) > 2000
-        ):
-            raise ValueError("goal followup instruction is invalid")
-        pivot_fields = (
-            self.pivot_instruction,
-            self.suitability_field,
-            self.unsuitable_value,
-        )
-        if any(value is not None for value in pivot_fields) and not all(
-            isinstance(value, str) and value.strip() for value in pivot_fields
-        ):
-            raise ValueError("goal pivot definition is incomplete")
-        if self.pivot_instruction is not None and len(self.pivot_instruction) > 2000:
-            raise ValueError("goal pivot instruction is invalid")
-        _utc_whole(self.created_at, "goal creation time")
-        if self.wake.deadline <= self.created_at:
-            raise ValueError("goal wake deadline must follow creation")
+        task_engine().goal_validate("spec", self)
 
     @property
     def sha256(self) -> str:
         return canonical_sha256(self.to_payload())
 
     def to_payload(self) -> dict[str, object]:
-        return {
-            **({"followup_instruction": self.followup_instruction}
-               if self.followup_instruction is not None else {}),
-            "contract": ("EvaDurableGoalSpec/v2" if self.followup_instruction is not None
-                         else "EvaDurableGoalSpec/v1"),
-            "created_at": self.created_at.isoformat().replace("+00:00", "Z"),
-            "delivery_recipient": self.delivery_recipient,
-            "description": self.description,
-            "goal_id": self.goal_id,
-            "owner_id": self.owner_id,
-            "pivot_instruction": self.pivot_instruction,
-            "primary_instruction": self.primary_instruction,
-            "suitability_field": self.suitability_field,
-            "unsuitable_value": self.unsuitable_value,
-            "wake": self.wake.to_payload(),
-        }
+        return task_engine().goal_encode("spec", self)
 
     @classmethod
     def from_payload(cls, raw: object) -> DurableGoalSpec:
-        if not isinstance(raw, dict) or raw.get("contract") not in {
-            "EvaDurableGoalSpec/v1", "EvaDurableGoalSpec/v2"
-        }:
-            raise DurableGoalError("durable goal is malformed")
-        try:
-            value = cls(
-                followup_instruction=(raw.get("followup_instruction")
-                    if raw["contract"] == "EvaDurableGoalSpec/v2" else None),
-                goal_id=str(raw["goal_id"]),
-                owner_id=str(raw["owner_id"]),
-                description=str(raw["description"]),
-                primary_instruction=str(raw["primary_instruction"]),
-                pivot_instruction=(
-                    None
-                    if raw["pivot_instruction"] is None
-                    else str(raw["pivot_instruction"])
-                ),
-                suitability_field=(
-                    None
-                    if raw["suitability_field"] is None
-                    else str(raw["suitability_field"])
-                ),
-                unsuitable_value=(
-                    None
-                    if raw["unsuitable_value"] is None
-                    else str(raw["unsuitable_value"])
-                ),
-                delivery_recipient=str(raw["delivery_recipient"]),
-                wake=GoalWakeCondition.from_payload(raw["wake"]),
-                created_at=datetime.fromisoformat(
-                    str(raw["created_at"]).replace("Z", "+00:00")
-                ),
-            )
-        except (KeyError, TypeError, ValueError) as error:
-            raise DurableGoalError("durable goal is malformed") from error
-        if value.to_payload() != raw:
-            raise DurableGoalError("durable goal shape differs")
-        return value
+        return task_engine().goal_decode("spec", cls, raw)
 
 
 @dataclass(frozen=True, slots=True)
@@ -194,56 +72,18 @@ class GoalEvidence:
     provider_revision: str
 
     def __post_init__(self) -> None:
-        if not self.provider.strip() or not self.resource.strip():
-            raise ValueError("goal evidence scope is invalid")
-        if not self.values or any(
-            not isinstance(key, str)
-            or not key.strip()
-            or not isinstance(value, str)
-            or len(value) > 1000
-            for key, value in self.values.items()
-        ):
-            raise ValueError("goal evidence values are invalid")
-        if not self.provider_revision.strip() or len(self.provider_revision) > 240:
-            raise ValueError("goal evidence revision is invalid")
-        _utc_whole(self.observed_at, "goal evidence time")
+        task_engine().goal_validate("evidence", self)
 
     @property
     def sha256(self) -> str:
         return canonical_sha256(self.to_payload())
 
     def to_payload(self) -> dict[str, object]:
-        return {
-            "contract": "EvaGoalEvidence/v1",
-            "observed_at": self.observed_at.isoformat().replace("+00:00", "Z"),
-            "provider": self.provider,
-            "provider_revision": self.provider_revision,
-            "resource": self.resource,
-            "values": dict(sorted(self.values.items())),
-        }
+        return task_engine().goal_encode("evidence", self)
 
     @classmethod
     def from_payload(cls, raw: object) -> GoalEvidence:
-        if not isinstance(raw, dict) or raw.get("contract") != "EvaGoalEvidence/v1":
-            raise DurableGoalError("goal evidence is malformed")
-        try:
-            values = raw["values"]
-            if not isinstance(values, dict):
-                raise TypeError
-            value = cls(
-                provider=str(raw["provider"]),
-                resource=str(raw["resource"]),
-                values={str(key): str(item) for key, item in values.items()},
-                observed_at=datetime.fromisoformat(
-                    str(raw["observed_at"]).replace("Z", "+00:00")
-                ),
-                provider_revision=str(raw["provider_revision"]),
-            )
-        except (KeyError, TypeError, ValueError) as error:
-            raise DurableGoalError("goal evidence is malformed") from error
-        if value.to_payload() != raw:
-            raise DurableGoalError("goal evidence shape differs")
-        return value
+        return task_engine().goal_decode("evidence", cls, raw)
 
 
 @dataclass(frozen=True, slots=True)
@@ -254,46 +94,18 @@ class GoalArtifact:
     created_at: datetime
 
     def __post_init__(self) -> None:
-        if not self.artifact_id.strip() or len(self.artifact_id) > 240:
-            raise ValueError("goal artifact identity is invalid")
-        if not self.content.strip() or len(self.content.encode()) > 65_536:
-            raise ValueError("goal artifact content is invalid")
-        if self.media_type not in {"text/plain", "text/markdown", "application/json"}:
-            raise ValueError("goal artifact media type is unsupported")
-        _utc_whole(self.created_at, "goal artifact time")
+        task_engine().goal_validate("artifact", self)
 
     @property
     def content_sha256(self) -> str:
         return hashlib.sha256(self.content.encode()).hexdigest()
 
     def to_payload(self) -> dict[str, object]:
-        return {
-            "artifact_id": self.artifact_id,
-            "content": self.content,
-            "content_sha256": self.content_sha256,
-            "contract": "EvaGoalArtifact/v1",
-            "created_at": self.created_at.isoformat().replace("+00:00", "Z"),
-            "media_type": self.media_type,
-        }
+        return task_engine().goal_encode("artifact", self)
 
     @classmethod
     def from_payload(cls, raw: object) -> GoalArtifact:
-        if not isinstance(raw, dict) or raw.get("contract") != "EvaGoalArtifact/v1":
-            raise DurableGoalError("goal artifact is malformed")
-        try:
-            value = cls(
-                artifact_id=str(raw["artifact_id"]),
-                content=str(raw["content"]),
-                media_type=str(raw["media_type"]),
-                created_at=datetime.fromisoformat(
-                    str(raw["created_at"]).replace("Z", "+00:00")
-                ),
-            )
-        except (KeyError, TypeError, ValueError) as error:
-            raise DurableGoalError("goal artifact is malformed") from error
-        if value.to_payload() != raw:
-            raise DurableGoalError("goal artifact shape or hash differs")
-        return value
+        return task_engine().goal_decode("artifact", cls, raw)
 
 
 GoalStatus = Literal[
@@ -404,37 +216,19 @@ class DurableGoalWorker:
         if state.status != "waiting":
             return state
         self._store.schedule_wake(goal)
+        observe = task_engine().goal_observation
         evidence = state.evidence
-        if evidence is None or (
-            evidence.values.get(goal.wake.field) != goal.wake.expected_value
-        ):
+        _, pivot, instruction, _ = observe(goal, evidence, evidence)
+        if evidence is None or instruction is None:
             evidence = await self._evidence.read(goal.wake)
-            if (
-                evidence.provider != goal.wake.provider
-                or evidence.resource != goal.wake.resource
-            ):
-                raise DurableGoalError("goal evidence crossed its wake scope")
-            if state.evidence is None or (
-                state.evidence.provider_revision != evidence.provider_revision
-                or state.evidence.values != evidence.values
-            ):
+            changed, pivot, instruction, blocker = observe(goal, state.evidence, evidence)
+            if changed:
                 self._store.record_wake(goal, evidence)
-        if evidence.values.get(goal.wake.field) != goal.wake.expected_value:
-            if evidence.observed_at >= goal.wake.deadline:
-                self._store.mark_needs_help(
-                    goal,
-                    f"{goal.wake.provider}:{goal.wake.resource} did not reach "
-                    f"{goal.wake.field}={goal.wake.expected_value}",
-                    evidence.observed_at,
-                )
-            return self._required_state(goal)
-        instruction = goal.primary_instruction
-        if (
-            goal.pivot_instruction is not None
-            and evidence.values.get(str(goal.suitability_field))
-            == goal.unsuitable_value
-        ):
-            instruction = goal.pivot_instruction
+            if instruction is None:
+                if blocker is not None:
+                    self._store.mark_needs_help(goal, blocker, evidence.observed_at)
+                return self._required_state(goal)
+        if pivot:
             self._store.record_pivot(goal, instruction)
         state = self._required_state(goal)
         if state.status != "waiting":
@@ -518,28 +312,17 @@ class DurableGoalWorker:
 
     @staticmethod
     def effect_idempotency_key(goal: DurableGoalSpec) -> str:
-        return "goal-effect:" + canonical_sha256(
-            {"goal_sha256": goal.sha256, "goal_id": goal.goal_id}
-        )
+        return task_engine().goal_key("effect", goal, None)
 
     @staticmethod
     def followup_idempotency_key(goal: DurableGoalSpec, artifact: GoalArtifact) -> str:
-        return "goal-followup:" + canonical_sha256({
-            "goal_sha256": goal.sha256,
-            "previous_artifact_sha256": canonical_sha256(artifact.to_payload()),
-        })
+        return task_engine().goal_key("followup", goal, artifact)
 
     @staticmethod
     def delivery_idempotency_key(
         goal: DurableGoalSpec, artifact: GoalArtifact
     ) -> str:
-        return "goal-delivery:" + canonical_sha256(
-            {
-                "artifact_sha256": artifact.content_sha256,
-                "goal_sha256": goal.sha256,
-                "recipient": goal.delivery_recipient,
-            }
-        )
+        return task_engine().goal_key("delivery", goal, artifact)
 
 
 __all__ = [

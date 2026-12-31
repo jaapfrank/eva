@@ -17,7 +17,8 @@ from eva.application.connector_receipts import (
     LEGACY_SOURCE_RESPONSE_FIELDS as LEGACY_SOURCE_RESPONSE_FIELDS,
     MODEL_INLINE_BOUND as MODEL_INLINE_BOUND,
     READER_PREFIX,
-    SOURCE_RESPONSE_FIELDS,
+    SOURCE_RESPONSE_FIELDS as SOURCE_RESPONSE_FIELDS,
+    source_response,
     _legacy_selection_schema as _legacy_selection_schema,
     ancestor_action_presentation,
     encode_connector_result as _encoded,
@@ -115,6 +116,7 @@ class ConnectorResults:
     def _retained_bytes(self, source):
         """Recheck the original proof, not a new external observation."""
         from eva.adapters.postgres.external_conversation_tools import PostgresExternalConversationTools
+        from eva.application.conversation import ConversationActionCall, ConversationActionReceipt
         from eva.adapters.postgres.conversation_journal import PostgresConversationJournal
         if (not engine().connector_source_identity(source)
                 or source.get("source_ingress_sha256") != canonical_sha256(
@@ -122,41 +124,28 @@ class ConnectorResults:
             raise ConversationConflict("retained read source is malformed")
         self.authorize(self.turn)
         events = self.timeline.events(source["thread_id"])
-        if source["observation_key"] == "action_body":
-            return self._retained_action_bytes(source, events)
-        if not events or events[-1].event_type != "STATE_VERIFIED":
-            raise ConversationConflict("retained read proof is absent")
-        self.timeline.load(source["thread_id"])
-        admission = events[0].payload["data"]
-        from eva.providers.receipt_policies import retains_observation
-        if (not retains_observation(admission.get("action_name"))
-                or admission.get("execution_namespace") != background_execution_namespace(self.turn)
-                or admission.get("action_call_id") != source["call_id"]):
-            raise ConversationConflict("retained read namespace or call differs")
-        port = object.__new__(PostgresExternalConversationTools)
-        port._action_names = (admission["action_name"],)
-        if source["thread_id"] != port._thread_id(self.turn, admission["action_name"], source["step_index"]):
-            raise ConversationConflict("retained read thread differs")
-        receipt = port._receipt(self.turn, events, source["step_index"], project=False)
-        if not engine().connector_source_matches(source, receipt):
-            raise ConversationConflict("retained read receipt or proof differs")
-        return _encoded(receipt.output[source["observation_key"]])
-
-    def _retained_action_bytes(self, source, events):
-        from eva.adapters.postgres.external_conversation_tools import PostgresExternalConversationTools
-        from eva.application.conversation import ConversationActionCall, ConversationActionReceipt
-        if not events:
-            raise ConversationConflict("retained action proof is absent")
+        key = source["observation_key"]
+        body = key == "action_body"
+        if not events or (not body and events[-1].event_type != "STATE_VERIFIED"):
+            raise ConversationConflict("retained action proof is absent" if body else "retained read proof is absent")
         self.timeline.load(source["thread_id"])
         admission = events[0].payload["data"]
         name = admission.get("action_name")
+        if not body:
+            from eva.providers.receipt_policies import retains_observation
+            if (not retains_observation(name)
+                    or admission.get("execution_namespace") != background_execution_namespace(self.turn)
+                    or admission.get("action_call_id") != source["call_id"]):
+                raise ConversationConflict("retained read namespace or call differs")
         port = object.__new__(PostgresExternalConversationTools)
         port._action_names = (name,)
-        if (source["thread_id"] != port._thread_id(self.turn, name, source["step_index"])
-                or admission.get("step_index", 0) != source["step_index"]
-                or admission.get("action_call_id") != source["call_id"]):
-            raise ConversationConflict("retained action thread or call differs")
-        if name == "use_connector_tool" and events[0].event_type == "CONNECTOR_SELECTION_ADMITTED":
+        step = source["step_index"]
+        if (source["thread_id"] != port._thread_id(self.turn, name, step)
+                or admission.get("step_index", 0) != step or admission.get("action_call_id") != source["call_id"]):
+            raise ConversationConflict("retained action thread or call differs" if body else "retained read thread differs")
+        if not body:
+            receipt = port._receipt(self.turn, events, step, project=False)
+        elif name == "use_connector_tool" and events[0].event_type == "CONNECTOR_SELECTION_ADMITTED":
             if (len(events) != 2 or events[-1].event_type != "CONNECTOR_SELECTION_COMPLETED"
                     or admission.get("owner") != self.owner):
                 raise ConversationConflict("retained local selection differs")
@@ -183,26 +172,25 @@ class ConnectorResults:
                     raise ConversationConflict("retained external action is a local reader")
             receipt = port._receipt(self.turn, events, source["step_index"], project=False)
         if not engine().connector_source_matches(source, receipt):
-            raise ConversationConflict("retained action receipt or proof differs")
-        return _encoded(retained_action_body(receipt))
+            raise ConversationConflict("retained action receipt or proof differs" if body else
+                                       "retained read receipt or proof differs")
+        return _encoded(retained_action_body(receipt) if body else receipt.output[key])
 
     def _retained_manifest(self, receipt, thread_id, step_index, key):
-        """Compare with the authorized original before storing or offering a reader."""
+        """Keep verified original bytes through capture and the independent readback."""
         from eva.adapters.postgres.conversation_journal import PostgresConversationJournal
-        body = key == "action_body"
-        proof = receipt.output.get("proof") if body else receipt.output["proof"]
-        source = {"thread_id": thread_id, "call_id": receipt.call.call_id,
-            "step_index": step_index, "observation_key": key,
-            "receipt_sha256": canonical_sha256(receipt.output),
-            "proof_sha256": canonical_sha256(proof),
-            "source_ingress_sha256": canonical_sha256(PostgresConversationJournal._ingress_data(self.turn))}
+        source = engine().connector_capture_source(receipt, thread_id, step_index, key,
+            PostgresConversationJournal._ingress_data(self.turn))
         raw = self._retained_bytes(source)
-        if raw != _encoded(retained_action_body(receipt) if body else receipt.output[key]):
+        body = key == "action_body"
+        output = retained_action_body(receipt) if body else receipt.output[key]
+        if raw != _encoded(output):
             raise ConversationConflict("retained action presentation differs" if body else "retained read presentation differs")
         binding = {"owner": self.owner, "operation": thread_id, "retained_source": source}
-        output = json.loads(raw)
-        self._store(binding, output)
-        return source, self._manifest(canonical_sha256(binding), output)
+        identifier = canonical_sha256(binding)
+        self.authorize(self.turn)
+        self._store_raw(binding, identifier, raw)
+        return source, self._manifest(identifier, output, expected=raw)
 
     def retained_body_model_view(self, receipt, thread_id, *, step_index):
         source, manifest = self._retained_manifest(receipt, thread_id, step_index, "action_body")
@@ -217,21 +205,11 @@ class ConnectorResults:
             raise ConversationConflict("retained read source is malformed")
         source, manifest = self._retained_manifest(receipt, thread_id, step_index, observation_key)
         manifest["source_output_truncated"] = receipt.output[observation_key].get("truncated") is True
-        manifest["source_response"] = {key: receipt.output[observation_key][key]
-            for key in SOURCE_RESPONSE_FIELDS if key in receipt.output[observation_key]}
+        manifest["source_response"] = source_response(receipt.output[observation_key])
         navigation = retained_source_navigation(receipt.output[observation_key])
         if navigation is not None:
             manifest["source_navigation"] = navigation
-        proof = receipt.output["proof"]
-        reference = {"model_view_reference": "/" + observation_key,
-            "observation_sha256": canonical_sha256(receipt.output[observation_key]),
-            "durable_proof_sha256": source["proof_sha256"]}
-        return {**receipt.output, observation_key: manifest,
-                "proof": {**proof, "evidence": {**proof["evidence"], "observation": reference}},
-                "model_projection": {"contract": "EvaRetainedActionModelView/v1",
-                    "source_receipt_sha256": source["receipt_sha256"],
-                    "source_proof_sha256": source["proof_sha256"],
-                    "observation_key": observation_key}}
+        return engine().connector_projection(receipt.output, observation_key, manifest, source)
 
     def call(self, command, phase, call):
         self.authorize(self.turn)
@@ -240,34 +218,31 @@ class ConnectorResults:
         thread = "connector-result:" + identifier
         if self.timeline.events(thread):
             return json.loads(self._bytes(identifier)[0])
-        state = self.timeline.create_thread(thread_id=thread, checkpoint_id=thread+":started",
-            occurred_at=datetime.now(UTC).replace(microsecond=0), data=binding, event_type="CONNECTOR_CAPTURE_STARTED",
-            phase="capture_started", operation_id=command.operation_id)
+        state = self._start_capture(binding, thread)
         output = call()
         self._store(binding, output, started_state=state)
         return output
 
+    def _start_capture(self, binding, thread):
+        return self.timeline.create_thread(thread_id=thread, checkpoint_id=thread+":started",
+            occurred_at=datetime.now(UTC).replace(microsecond=0), data=binding,
+            event_type="CONNECTOR_CAPTURE_STARTED", phase="capture_started",
+            operation_id=binding["operation"])
+
     def _store(self, binding, output, *, started_state=None):
         self.authorize(self.turn)
-        identifier = canonical_sha256(binding)
+        self._store_raw(binding, canonical_sha256(binding), _encoded(output), started_state)
+
+    def _store_raw(self, binding, identifier, raw, started_state=None):
         thread = "connector-result:" + identifier
-        if self.timeline.events(thread) and started_state is None:
-            if self._bytes(identifier)[0] != _encoded(output):
+        if started_state is None and self.timeline.events(thread):
+            if self._bytes(identifier)[0] != raw:
                 raise ConversationConflict("captured result differs from retained bytes")
             return
-        raw = _encoded(output)
         if len(raw) > _TRANSPORT_BOUND:
             raise ConversationConflict("connector result exceeds existing transport bound")
-        # The started capture also makes an interrupted copy fail closed.
-        if started_state is not None:
-            state = started_state
-        elif not self.timeline.events(thread):
-            state = self.timeline.create_thread(thread_id=thread, checkpoint_id=thread+":started",
-                occurred_at=datetime.now(UTC).replace(microsecond=0), data=binding,
-                event_type="CONNECTOR_CAPTURE_STARTED", phase="capture_started",
-                operation_id=binding["operation"])
-        else:
-            state = self.timeline.load(thread)
+        # Never attach new bytes to an unexpected existing, unsealed capture.
+        state = self._start_capture(binding, thread) if started_state is None else started_state
         # Each existing timeline event remains smaller than the model-result cap.
         for index, offset in enumerate(range(0, len(raw), 32768)):
             state = self.timeline.transition(thread_id=thread, expected_revision=state.revision,
@@ -285,9 +260,9 @@ class ConnectorResults:
         identifier = canonical_sha256(self._binding(command, phase))
         return self._manifest(identifier, output)
 
-    def _manifest(self, identifier, output):
+    def _manifest(self, identifier, output, *, expected=None):
         raw, digest = self._bytes(identifier)
-        if raw != _encoded(output):
+        if raw != (_encoded(output) if expected is None else expected):
             raise ConversationConflict("captured connector result differs from returned output")
         return stored_result_manifest(identifier, output, raw, digest)
 

@@ -128,15 +128,7 @@ class SmartHomeFastActions:
         return self._is_authorized(turn, write_effect=not learned_controls.is_read(call))
 
     def explicit_action(self, turn):
-        if (self._ha is None or not self._ha.api_enabled or not self._principal_in_allowlist(turn)
-                or not self.available_for(turn)):
-            return None
-        call = (house_lights.light_call(turn, SMART_HOME_LIVE.name)
-                or learned_controls.lookup(turn, self._ha.endpoint_url, SMART_HOME_LIVE.name,
-                                           live_catalog=callable(getattr(self._device_context, "catalog", None))))
-        if call is None and (source := self._first_source(turn)):
-            call = source[0]
-        return call if call is not None and self._may_reuse(turn, call) else None
+        return engine().ha_explicit_action(globals(), self, turn)
 
     def _first_source(self, turn):
         try:
@@ -154,17 +146,7 @@ class SmartHomeFastActions:
         return None
 
     def explicit_command_result(self, turn, receipt):
-        if receipt.output.get("action_admitted") is False:
-            return None
-        if not receipt.call.call_id.startswith(("eva_saved_", "eva_lights_")):
-            if self._may_reuse(turn, receipt.call):
-                return learned_controls.first_read_result(turn, receipt, SMART_HOME_LIVE.name)
-            return None
-        if self.explicit_action(turn) != receipt.call:
-            return None
-        if receipt.call.call_id.startswith("eva_saved_"):
-            return learned_controls.result(receipt)
-        return house_lights.light_reply(turn, receipt)
+        return engine().ha_explicit_result(globals(), self, turn, receipt)
 
     def resident_home_town(self, turn: Any) -> str:
         read = getattr(self._device_context, "home_zone", None)
@@ -391,10 +373,14 @@ class SmartHomeFastActions:
 
     def _switch_lights(self, turn, call, step_index):
         assert self._ha is not None
-        request = house_lights.light_request(turn.text)
-        assert request is not None
+        # ha_route has just matched the current explicit action. Use its
+        # exact target, and recheck the complete grant again before dispatch.
+        if not call.call_id.startswith("eva_lights_"):
+            return learned_controls.missed(call)
+        target = call.arguments["target"]
+        room = "" if target == house_lights.ALL_LIGHTS else target
         try:
-            registered = house_lights.ordinary_lights(self._ha.endpoint_url, self._ha.credential, request.room)
+            registered = house_lights.ordinary_lights(self._ha.endpoint_url, self._ha.credential, room)
             before = self._fetch_states()
         except (ConversationConflict, WorkInterrupted, error.HTTPError):
             raise

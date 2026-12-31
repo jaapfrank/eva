@@ -1113,7 +1113,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
         if (a.kind !== 'doorbell_alert' && wallLiveSession &&
             (evaSpeaking || wallLiveSession.userSpeaking || wallLiveSession.awaitingAssistantReply)) continue;
         seenProactiveIds.add(a.id); if (a.tier == null || a.tier >= 3 || a.kind === 'doorbell_alert') { showEvaReply(a.text); touchActivity(); }
-        if (!evaBusy && !evaSpeaking && !wallLiveSession && !a.wait_until_greeted && (a.tier == null || a.tier >= 3)) speakShortReply(a.text).catch(() => {});
+        if (!evaBusy && !evaSpeaking && !wallLiveSession && !a.wait_until_greeted && (a.tier == null || a.tier >= 3)) enqueueClauseSpeech(a.text, true).catch(() => {});
       }
       window.evaWallPrivate = !!data.guest_mode; if (window.evaWallPrivate) window.evaCloseDocument?.();
       window.evaWallViews?.observe(activeBoardQuery || data.active_board || 'gezin', data.guest_mode, revision);
@@ -1699,22 +1699,25 @@ WALL_DASHBOARD_HTML = """<!doctype html>
   }
 
   function sanitizeSpeechClause(text) {
-    return String(text || '')
-      .replace(/[*_`#]+/g, '')
-      .replace(/\\s+/g, ' ')
-      .trim();
+    return String(text || '').replace(/[*_`#]+/g, '')
+      .replace(/\\s+/g, ' ').trim();
   }
 
-  function fetchSpeechBlob(cleanText) {
+  let wallSpeech;
+  function cancelWallSpeech() {
+    wallSpeech?.abort();
+    if (currentSpeechAudio) { try { currentSpeechAudio.pause(); } catch (_e) {} }
+  }
+  function fetchSpeechBlob(cleanText, unpaid, signal) {
     return fetch('/internal/v1/appliance/living/speech', {
       method: 'POST',
       credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text: cleanText })
+      signal, body: JSON.stringify(unpaid ? {wall_part:cleanText} : {text:cleanText})
     }).then((res) => (res.ok ? res.blob() : null)).catch(() => null);
   }
 
-  async function playSpeechBlob(blob, fallbackText) {
+  async function playSpeechBlob(blob, fallbackText, signal) {
     if (blob && blob.size > 256) {
       const objUrl = URL.createObjectURL(blob);
       const audio = new Audio(objUrl);
@@ -1726,8 +1729,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
           if (currentSpeechAudio === audio) currentSpeechAudio = null;
           resolve();
         };
-        audio.onpause = audio.onended = done;
-        audio.onerror = done;
+        audio.onpause = audio.onended = audio.onerror = done;
         audio.play().catch(done);
       });
       return;
@@ -1738,44 +1740,42 @@ WALL_DASHBOARD_HTML = """<!doctype html>
         await new Promise((resolve) => {
           const u = new SpeechSynthesisUtterance(fallbackText);
           u.lang = (snapshot && snapshot.language) || 'nl-NL';
-          u.onend = resolve;
-          u.onerror = resolve;
+          signal.onabort = () => { window.speechSynthesis.cancel(); resolve(); };
+          u.onend = u.onerror = resolve;
           window.speechSynthesis.speak(u);
         });
       }
     } catch (_e) {}
   }
 
-  async function speakShortReply(text) {
-    const clean = sanitizeSpeechClause(text).slice(0, 700);
-    if (!clean) return;
-    if (currentSpeechAudio) { try { currentSpeechAudio.pause(); } catch (_e) {} currentSpeechAudio = null; }
+  async function enqueueClauseSpeech(reply, short = false) {
+    let speech = sanitizeSpeechClause(reply);
+    if (!speech) return;
+    if (short) speech = speech.slice(0, 700);
+    const unpaid = !short && typeof snapshot !== 'undefined' && snapshot?.wall_speech_parts === true;
+    const opening = unpaid && speech.length > 300 && speech.match(/^.{48,190}?(?:[?!]|\\p{L}{4,}\\.)(?= \\p{Lu})/u);
+    let cut = opening ? opening[0].length : speech.length, pending;
+    // Only overlap the next unpaid render with the current clip's playback.
+    const controller = wallSpeech = new AbortController(), signal = controller.signal;
     evaSpeaking = true;
     try {
-      const blob = await fetchSpeechBlob(clean);
-      await playSpeechBlob(blob, clean);
-    } finally {
-      evaSpeaking = false;
-    }
-  }
-
-  async function enqueueClauseSpeech(reply) {
-    let speech = sanitizeSpeechClause(reply);
-    if (speech) {
-      evaSpeaking = true;
-      while (speech && evaSpeaking) {
-        let cut = speech.length;
+      while (speech && evaSpeaking && !signal.aborted) {
         if (cut > 1300) {
           cut = speech.lastIndexOf(' ', 1300);
           if (cut < 1) cut = /[\\uD800-\\uDBFF]/.test(speech[1299]) ? 1299 : 1300;
         }
         const part = speech.slice(0, cut);
         speech = speech.slice(cut).trimStart();
-        try {
-          const audio = await fetchSpeechBlob(part);
-          if (evaSpeaking) await playSpeechBlob(audio, part);
-        } catch (_audio) { break; }
+        cut = speech.length;
+        const [audio] = await Promise.all([fetchSpeechBlob(part, unpaid, signal), pending]);
+        if (!evaSpeaking || signal.aborted) break;
+        pending = playSpeechBlob(audio, part, signal);
+        if (!unpaid || !speech) await pending;
       }
+    } catch (_audio) {
+      controller.abort();
+    } finally {
+      if (wallSpeech === controller) { wallSpeech = null; evaSpeaking = false; }
     }
   }
 
@@ -1792,7 +1792,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     evaBusy = true;
     $('eva-orb-btn').classList.add('active');
     $('eva-voice-status').textContent = 'Eva denkt even na…';
-    if (currentSpeechAudio) { try { currentSpeechAudio.pause(); } catch (_e) {} currentSpeechAudio = null; }
+    if (evaSpeaking || currentSpeechAudio) cancelWallSpeech();
     let final = null;
     try {
       const res = await fetch('/internal/v1/appliance/living/turn-stream', {
@@ -1830,7 +1830,6 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     } catch (_err) {
       showEvaReply('Ik heb geen bevestigd antwoord. Ik heb je bericht niet opnieuw verstuurd.');
     } finally {
-      evaSpeaking = false;
       evaBusy = false;
       $('eva-orb-btn').classList.remove('active');
       $('eva-voice-status').textContent = wakeEnabled ? '👂 Lokale "Hé Eva" waker actief (0 cloudverbruik in rust)' : 'Tik op de microfoon of typ een vraag';
@@ -1903,7 +1902,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       showEvaReply('WebRTC wordt niet ondersteund op deze browser.'); return;
     }
     touchActivity();
-    if (currentSpeechAudio) { try { currentSpeechAudio.pause(); } catch (_e) {} currentSpeechAudio = null; }
+    if (evaSpeaking || currentSpeechAudio) cancelWallSpeech();
     const sourceTrack = typeof wakeStream !== 'undefined' && wakeStream?.getAudioTracks()[0];
     const sharedWake = Boolean(sourceTrack && sourceTrack.readyState === 'live' && wakeNodes);
     if (!window.evaNativeMic && !wakeTail && !initialPrompt && window.createEvaWakeTail) {

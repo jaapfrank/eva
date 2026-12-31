@@ -107,3 +107,21 @@ def test_origin_and_context_fail_after_current_owner_binding_revoked(context_eng
         conn.execute(principal_bindings.update().where(principal_bindings.c.principal_binding_id==service.principal_binding_id).values(status='revoked'))
     with pytest.raises(Exception):work_context(r,wid)
     with pytest.raises(Exception):conversation_jobs(r)
+
+
+def test_conversation_page_uses_one_authorized_selection_without_reloading_jobs(context_engine, monkeypatch):
+    service, turn, clock = setup(context_engine, "context-batch", voice=False)
+    oldest = start(service, turn, "oldest")
+    clock[0] += timedelta(seconds=1)
+    later = replace(turn, occurred_at=clock[0].strftime("%Y-%m-%dT%H:%M:%SZ"))
+    others = [start(service, later, f"next-{i}") for i in range(19)]
+    clock[0] += timedelta(seconds=1)
+    latest = replace(turn, occurred_at=clock[0].strftime("%Y-%m-%dT%H:%M:%SZ"))
+    closed = start(service, latest, "closed")
+    service.execute("stop", turn, work_id=closed.work_id, request_key="stop-closed")
+    expected = sorted((spec.work_id for spec in others), reverse=True) + [oldest.work_id]
+    monkeypatch.setattr(service.store, "load", lambda *a, **k: pytest.fail("one load per card"))
+    view = conversation_jobs(runtime(service, turn))
+    assert view["truncated"] is True
+    assert [job["work_id"] for job in view["jobs"]] == expected
+    assert all(job["state"] == "admitted" for job in view["jobs"])

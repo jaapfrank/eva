@@ -4,8 +4,11 @@ use super::Obj;
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyList};
 
+mod results;
+
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(model_failed_read, m)?)
+    m.add_function(wrap_pyfunction!(model_failed_read, m)?)?;
+    results::register(m)
 }
 
 fn digest(value: &Obj<'_>) -> PyResult<bool> {

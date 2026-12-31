@@ -118,10 +118,25 @@ class TelegramPrincipalBindings:
     def __init__(self, bindings: tuple[TelegramPrincipalBinding, ...]) -> None:
         if not bindings:
             raise ValueError("Telegram principal bindings are empty")
-        users = [item.telegram_user_id for item in bindings]
-        if len(set(users)) != len(users):
-            raise ValueError("Telegram principal bindings are ambiguous")
-        self._by_user = {item.telegram_user_id: item for item in bindings}
+        # These indexes belong only to this validated file snapshot. The loader
+        # reads and hashes the current file before it can return this object.
+        self._by_user: dict[int, TelegramPrincipalBinding] = {}
+        self._private_chats: dict[tuple[str, str], list[str]] = {}
+        self._memory_targets: dict[str, tuple[str, str]] = {}
+        for item in bindings:
+            if item.telegram_user_id in self._by_user:
+                raise ValueError("Telegram principal bindings are ambiguous")
+            self._by_user[item.telegram_user_id] = item
+            if item.principal_binding_id is None:
+                continue
+            pair = (item.principal_id, item.principal_binding_id)
+            aliases = self._private_chats.setdefault(pair, [])
+            # Preserve file order for a principal with multiple bindings.
+            self._memory_targets.setdefault(item.principal_id, pair)
+            if str(item.telegram_user_id) in item.allowed_chat_ids:
+                alias = f"telegram:{item.telegram_user_id}"
+                aliases.append(alias)
+                self._memory_targets.setdefault(alias, pair)
 
     @property
     def bindings(self) -> tuple[TelegramPrincipalBinding, ...]:
@@ -159,25 +174,35 @@ class TelegramPrincipalBindings:
         return f"static:{binding}" if binding else "static:v1"
 
     def contains_binding(self, *, principal_id: str, principal_binding_id: UUID) -> bool:
-        return any(
-            binding.principal_id == principal_id
-            and binding.principal_binding_id == str(principal_binding_id)
-            for binding in self._by_user.values()
-        )
+        return (principal_id, str(principal_binding_id)) in self._private_chats
 
     def private_bridge_principal(
         self, *, principal_id: str, principal_binding_id: UUID
     ) -> str | None:
         """Resolve one trusted private bridge alias, never a browser-supplied ID."""
-        matches = [
-            item for item in self._by_user.values()
-            if item.principal_id == principal_id
-            and item.principal_binding_id == str(principal_binding_id)
-            and str(item.telegram_user_id) in item.allowed_chat_ids
-        ]
+        matches = self._private_chats.get((principal_id, str(principal_binding_id)))
+        if not matches:
+            return None
         if len(matches) > 1:
             raise ValueError("owner private bridge binding is ambiguous")
-        return f"telegram:{matches[0].telegram_user_id}" if matches else None
+        return matches[0]
+
+
+def private_memory_target(principal_id: str, *, owner: UUID, binding: UUID,
+                          bindings: TelegramPrincipalBindings | None) -> tuple[UUID, UUID]:
+    """Select a reader identity. The reader still checks the current database authority."""
+    owner_id = str(owner)
+    alias = None if bindings is None else bindings.private_bridge_principal(
+        principal_id=owner_id, principal_binding_id=binding)
+    if principal_id == owner_id or (alias is not None and principal_id == alias):
+        return owner, binding
+    pair = None if bindings is None else bindings._memory_targets.get(principal_id)
+    if pair is None:
+        raise LookupError("private memory principal is not bound")
+    try:
+        return UUID(pair[0]), UUID(pair[1])
+    except ValueError as exc:
+        raise LookupError("private memory principal binding is invalid") from exc
 
 
 @dataclass(frozen=True, slots=True)
@@ -597,4 +622,5 @@ __all__ = [
     "TelegramPrincipalBinding",
     "TelegramPrincipalBindings",
     "TelegramProviderPort",
+    "private_memory_target",
 ]

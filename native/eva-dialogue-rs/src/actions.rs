@@ -310,7 +310,6 @@ fn action_pending<'p>(host: &Obj<'p>, turn: &Obj<'p>) -> PyResult<Obj<'p>> {
         return Ok(py.None().into_bound(py));
     }
     let timeline = host.call_method1("_timeline", (turn,))?;
-    let api = py.import(API)?;
     // Probe once for all eight IDs. A legacy timeline without a definitive
     // presence set still requires an individual read in the same priority order.
     let mut ids = Vec::with_capacity(8);
@@ -337,23 +336,15 @@ fn action_pending<'p>(host: &Obj<'p>, turn: &Obj<'p>) -> PyResult<Obj<'p>> {
                 continue;
             }
         }
-        let mut events = timeline.call_method1("events", (id,))?;
+        let events = timeline.call_method1("events", (id,))?;
         if !events.is_truthy()? {
             continue;
         }
-        let (receipt, resume, terminal) = match i {
+        let route = match i {
             0 => return host.call_method1("_observation_identity_correction_receipt", (turn, events)),
-            1 => (
-                "_repository_improvement_receipt",
-                "_resume_repository_improvement",
-                "_REPOSITORY_IMPROVEMENT_TERMINAL_EVENTS",
-            ),
-            2 => (
-                "_validated_file_edit_receipt",
-                "_resume_validated_file_edit",
-                "_VALIDATED_FILE_EDIT_TERMINAL_EVENTS",
-            ),
-            3 => ("_file_batch_receipt", "_resume_file_batch", "_FILE_BATCH_TERMINAL_EVENTS"),
+            1 => "repository_improvement",
+            2 => "validated_file_edit",
+            3 => "file_batch",
             4 => {
                 let doc = host.call_method1("_document_receipt_for_turn", (turn, events))?;
                 if !doc.is_none() {
@@ -361,26 +352,43 @@ fn action_pending<'p>(host: &Obj<'p>, turn: &Obj<'p>) -> PyResult<Obj<'p>> {
                 }
                 continue;
             }
-            5 => ("_research_receipt", "_resume_research", ""),
+            5 => "research",
             _ => {
                 let kw = PyDict::new(py);
                 kw.set_item("disposition", "already_adopted")?;
                 return host.call_method("_receipt_from_event", (turn, events.get_item(0)?), Some(&kw));
             }
         };
-        let finished = if terminal.is_empty() {
-            let status = timeline.call_method1("load", (id,))?.getattr("status")?;
-            status.eq("completed")? || status.eq("needs_help")?
-        } else {
-            api.getattr(terminal)?.contains(events.get_item(-1)?.getattr("event_type")?)?
-        };
-        if !finished {
-            host.call_method1(resume, (turn, events))?;
-            events = timeline.call_method1("events", (id,))?;
-        }
-        return host.call_method1(receipt, (turn, events));
+        return finish_work(host, turn, &timeline, id, events, route, false);
     }
     Ok(py.None().into_bound(py))
+}
+
+/// Admission retries for edits and batches resume only their initial event.
+/// Recovery can also continue a recorded, incomplete batch attempt.
+pub(super) fn finish_work<'p>(
+    host: &Obj<'p>,
+    turn: &Obj<'p>,
+    timeline: &Obj<'p>,
+    id: &Obj<'p>,
+    mut events: Obj<'p>,
+    route: &str,
+    admission: bool,
+) -> PyResult<Obj<'p>> {
+    let resume = if admission && matches!(route, "validated_file_edit" | "file_batch") {
+        events.len()? == 1
+    } else if route == "research" {
+        let status = timeline.call_method1("load", (id,))?.getattr("status")?;
+        !status.eq("completed")? && !status.eq("needs_help")?
+    } else {
+        let terminal = format!("_{}_TERMINAL_EVENTS", route.to_ascii_uppercase());
+        !host.py().import(API)?.getattr(terminal)?.contains(events.get_item(-1)?.getattr("event_type")?)?
+    };
+    if resume {
+        host.call_method1(format!("_resume_{route}"), (turn, events))?;
+        events = timeline.call_method1("events", (id,))?;
+    }
+    host.call_method1(format!("_{route}_receipt"), (turn, events))
 }
 
 #[pyfunction]

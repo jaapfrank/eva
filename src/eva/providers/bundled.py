@@ -20,6 +20,10 @@ _REGISTRY = (
 _PRESENTATIONS = (("home_assistant", "eva.providers.home_assistant_policy"),)
 
 
+def provider_ids(name: str) -> frozenset[str]:
+    return frozenset(item for raw in os.environ.get(name, "").split(",") if (item := raw.strip()))
+
+
 def bundled_provider_ids():
     return frozenset(item[0] for item in _REGISTRY)
 
@@ -52,8 +56,7 @@ def bundled_provider_factories(*, exclude=()):
 def bundled_presentations():
     # Pure, installed metadata also supports retained old tool-call names.
     # It neither configures a provider nor exposes any absent tool to the model.
-    disabled = {value.strip() for value in os.environ.get(
-        "EVA_EXTERNAL_PROVIDERS_DISABLED", "").split(",") if value.strip()}
+    disabled = provider_ids("EVA_EXTERNAL_PROVIDERS_DISABLED")
     return tuple(module for provider_id, name in _PRESENTATIONS
                  if provider_id not in disabled
                  and (module := optional_module(name)) is not None)

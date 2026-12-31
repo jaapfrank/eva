@@ -1,13 +1,8 @@
 """One optional, low-urgency thought about an admitted private exchange."""
 
-from datetime import timedelta
-import json
+from typing import Any
 
 from eva.adapters.local_tokenizer import native_text
-from eva.application.calm_escalation import default_attention_policy
-from eva.application.cron_schedule import configured_timezone
-from eva.contracts.timestamps import parse_utc_timestamp
-from typing import Any
 
 ORIENTATION_GUIDANCE = (
     " private_orientation_context onderscheidt een werkelijk gekozen vervolgmoment "
@@ -34,76 +29,44 @@ def followup_instructions(name: str, character: str, contact_allowed: bool, *, r
 
 
 def _clock_context(context):
-    zone = configured_timezone()
-    now = parse_utc_timestamp(context["as_of"])
-    local = now.astimezone(zone)
-    quiet = default_attention_policy(zone.key).quiet_start
-    end = local.replace(hour=quiet.hour, minute=quiet.minute, second=0, microsecond=0)
-    if "family_moment" in context:
-        deadline = parse_utc_timestamp(context["family_moment"]["review_until"])
-    else:
-        deadline = parse_utc_timestamp(context["sources"][0]["occurred_at"]) + timedelta(hours=6)
-    return local, min(deadline, end.astimezone(now.tzinfo))
+    return native_text().review_clock(context)
 
 
 def allowed_followup(arguments: dict[str, Any], contact_allowed: bool, *, context=None, revisit=False) -> bool:
-    if any(arguments.get(k) is not None for k in ("initiative", "feedback_application")):
-        return False
-    if (context and context.get("family_moment", {}).get("asked_later") is True
-            and not revisit and arguments["disposition"] != "silence"):
-        return False
-    choice = arguments.get("next_attention")
-    if choice is not None:
-        if (not contact_allowed or revisit or not context or arguments["disposition"] != "silence"
-                or not isinstance(choice, dict) or choice.get("source_event_id") is not None):
-            return False
-        from eva.application.resident_attention import NextAttention
-        try:
-            now, until = _clock_context(context)
-            if not now < NextAttention.from_payload(choice).at < until:
-                return False
-        except (ValueError, KeyError, TypeError):
-            return False
-    if arguments["disposition"] == "silence":
-        return arguments["urgency"] == 0 and arguments["expression"] is None
-    return (contact_allowed and arguments["urgency"] == 1
-            and isinstance(arguments["expression"], str) and len(arguments["expression"]) <= 360)
+    return native_text().review_allowed(arguments, contact_allowed, context, revisit)
+
+
+def _limit_followup_tools(body, *, may_schedule: bool) -> None:
+    """Describe only choices accepted by allowed_followup. Keep all required keys."""
+    tools = body.get("tools", ())
+    if len(tools) != 1 or tools[0].get("name") != "submit_sensory_decision":
+        return  # Standalone context previews carry no decision tool.
+    tool = tools[0]
+    params = tool["parameters"]
+    fields = params["properties"].copy()
+    fields["initiative"] = {"type": "null"}
+    fields["feedback_application"] = {"type": "null"}
+    fields["disposition"] = dict(fields["disposition"], description="Volg de contactgrens voor deze afweging.")
+    fields["reason"] = dict(fields["reason"], description="Korte afweging zonder privégegevens of verborgen redeneerketen.")
+    fields["urgency"] = dict(fields["urgency"], description="0 bij silence, 1 bij respond.")
+    if may_schedule:
+        attention = fields["next_attention"]
+        fields["next_attention"] = dict(
+            attention, description="Alleen bij silence een passend moment vóór review_until, anders null.",
+            properties=dict(attention["properties"], source_event_id={"type": "null"}),
+        )
+    else:
+        fields["next_attention"] = {"type": "null"}
+    body["tools"] = [dict(tool, description="Beslis of één kort privébericht past. Geen nieuw werk.",
+                          parameters=dict(params, properties=fields))]
 
 
 def prepare_followup(body: dict[str, Any], name: str, character: str, contact_allowed: bool,
                      context: dict | None, *, revisit=False) -> None:
-    """Expose just this exchange, never dump unrelated household history."""
-    if not context or context.get("available") is not True or len(context.get("sources", ())) != 1:
-        raise ValueError("A private follow-up requires exactly one current exchange")
-    source = context["sources"][0]
-    if not source.get("reply_text"):
-        raise ValueError("A private follow-up needs a retained reply")
-    local, until = _clock_context(context)
-    content = {"as_of": context["as_of"], "local_now": local.isoformat(),
-               "review_until": until.strftime("%Y-%m-%dT%H:%M:%SZ"), "private_day_context": {
-        "reply_text": source["reply_text"], "reply_truncated": source["reply_truncated"],
-        "occurred_at": source["occurred_at"], "text": source["text"], "truncated": source["truncated"],
-    }}
-    body["input"] = [{"role": "user", "type": "message",
-                      "content": json.dumps(content, ensure_ascii=False, separators=(",", ":"))}]
-    body["instructions"] = followup_instructions(name, character, contact_allowed, revisit=revisit)
-
+    native_text().review_prepare(body, name, character, contact_allowed, context, revisit, False)
+    _limit_followup_tools(body, may_schedule=contact_allowed and not revisit)
 
 
 def prepare_family_contact(body, name, character, context, *, revisit=False):
-    if (not context or context.get("available") is not True
-            or context.get("is_execution_permission") is not False
-            or not isinstance(context.get("family_moment"), dict)):
-        raise ValueError("A family review requires fresh, private context")
-    local = parse_utc_timestamp(context["as_of"]).astimezone(configured_timezone())
-    moment = dict(context["family_moment"])
-    if not revisit and "review_until" in moment:
-        local, until = _clock_context(context)
-        moment["review_until"] = until.strftime("%Y-%m-%dT%H:%M:%SZ")
-    content = {"local_now": local.isoformat(), "family": moment,
-               "recent": [{"at": s["occurred_at"], "text": s["text"], "partial": s["truncated"],
-                           "eva": s.get("reply_text"), "eva_partial": s.get("reply_partial")}
-                          for s in context["sources"][:3]]}
-    body["input"] = [{"role": "user", "type": "message",
-                      "content": json.dumps(content, ensure_ascii=False, separators=(",", ":"))}]
-    body["instructions"] = native_text().review_family(name, character, moment, revisit)
+    native_text().review_prepare(body, name, character, False, context, revisit, True)
+    _limit_followup_tools(body, may_schedule=not revisit and "review_until" in context["family_moment"])

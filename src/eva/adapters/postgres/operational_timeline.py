@@ -489,7 +489,7 @@ class PostgresOperationalTimeline:
                 transaction.rollback()
 
     def load_with_events(
-        self, thread_id: str,
+        self, thread_id: str, *, journal_order: bool = False,
     ) -> tuple[CheckpointState, tuple[TimelineEvent, ...]]:
         """Read a checked projection and complete history from one statement snapshot.
 
@@ -516,7 +516,18 @@ class PostgresOperationalTimeline:
                 state = _state_from_row(rows[0])
                 runtime = _timeline()
                 events = runtime.timeline_history(rows, True)
-                runtime.timeline_verify(state, events)
+                # A legacy retention receipt can use the original ingress time
+                # after a later reply. The earlier history must still verify.
+                if (journal_order and thread_id.startswith("conversation:") and len(events) >= 2
+                        and events[0].event_type == "INGRESS_COMMITTED"
+                        and events[-1].event_type in {"MEMORY_RETAIN_QUEUED", "MEMORY_RETAIN_SKIPPED"}
+                        and events[-1].occurred_at == events[0].occurred_at < events[-2].occurred_at):
+                    runtime.timeline_verify(_state_from_event(events[-2]), events[:-1])
+                    if (state.revision != len(events) or _state_from_event(events[-1]) != state
+                            or events[-1].payload.get("checkpoint") != _checkpoint_payload(state, {})["checkpoint"]):
+                        raise OperationalTimelineError("checkpoint projection differs from append-only timeline")
+                else:
+                    runtime.timeline_verify(state, events)
                 return state, events
             finally:
                 transaction.rollback()
@@ -539,10 +550,10 @@ class PostgresOperationalTimeline:
         ).all()
         return _timeline().timeline_history(rows, False)
 
-    def _event_groups(self, connection, states):
+    def _event_groups(self, connection, thread_ids):
         event_columns = operational_events.c
         by_thread: dict[str, list[TimelineEvent]] = {
-            state.thread_id: [] for state in states
+            thread_id: [] for thread_id in thread_ids
         }
         event_rows = connection.execute(
             sa.select(operational_events).where(
@@ -554,11 +565,14 @@ class PostgresOperationalTimeline:
         _timeline().timeline_group(event_rows, by_thread)
         return by_thread
 
-    def interest_events(self, states):
+    def events_for_threads(self, thread_ids: tuple[str, ...]) -> dict[str, list[TimelineEvent]]:
         """Read and verify a bounded selection of threads in one scoped query."""
         with self._engine.connect() as connection:
             self._scope(connection)
-            return self._event_groups(connection, states)
+            return self._event_groups(connection, thread_ids)
+
+    def interest_events(self, states):
+        return self.events_for_threads(tuple(state.thread_id for state in states))
 
     # The native action reader uses interest_events, goals use the same scoped read.
     grouped_events = interest_events
@@ -597,7 +611,7 @@ class PostgresOperationalTimeline:
                     if not rows:
                         return
                     states = tuple(_state_from_row(row) for row in rows)
-                    by_thread = self._event_groups(connection, states)
+                    by_thread = self._event_groups(connection, (state.thread_id for state in states))
                     runtime = _timeline()
                     for state in states:
                         events = tuple(by_thread[state.thread_id])

@@ -45,6 +45,7 @@ class _Output:
 
     def __init__(self):
         self.packets = queue.Queue(maxsize=180)
+        self.connect = threading.Event()
         self.submitted = threading.Event()
         self.stop = threading.Event()
         self.text = ""
@@ -58,6 +59,7 @@ class _Output:
         self.text = text
         self.key = _digest(text)
         self.submitted.set()
+        self.connect.set()
 
     def check(self, service, call):
         if self.stop.is_set():
@@ -81,6 +83,13 @@ class _Output:
                         self.check(service, call)
 
                     offer = json.loads(_line(proc, 65536, 5, check))
+                    # An Android speaker check may still be in flight. At this
+                    # point the isolated process has no credentials, remote
+                    # peer, text or input audio. Only admission can unblock it.
+                    while not self.connect.wait(.1):
+                        check()
+                        if time.monotonic() - self.started > 5:
+                            raise InactiveTurn()
                     with turns.reader_setup:
                         check()
                         _, reader = negotiate_voice(service, dict(
@@ -161,16 +170,20 @@ def _send(pipe, value):
         data = data[count:]
 
 
-def _reserve(service, call, turns, wait=0.0):
+def _reserve(service, call, turns, wait=0.0, *, local_only=False):
     # Caller holds the turns lock. An output never crosses microphones.
     output = turns.reader
     if output and not output.stop.is_set() and not output.claimed and time.monotonic() - output.started < 21:
+        if not local_only:
+            output.connect.set()
         return output
     if output:
         output.stop.set()
     if not _CAPACITY.acquire(timeout=wait):
         return None
     output = turns.reader = _Output()
+    if not local_only:
+        output.connect.set()
     try:
         threading.Thread(target=output.run, args=(service, call, turns),
                          daemon=True, name="eva-display-render").start()
@@ -202,6 +215,11 @@ def prepare(service, call, turns, tid, *, speculative=False, preview=None, words
             hint = preview or (compute_public(words, zone=turns.zone) if words else None)
             if hint and _fact_audio(scope, _digest(hint)):
                 return
+        # Android can overlap local startup with speaker verification.
+        # Do not negotiate or synthesize an unaccepted draft, even if public.
+        if speculative and turns.server_pcm and not turns.gemini_language:
+            _reserve(service, call, turns, local_only=True)
+            return
         output = _reserve(service, call, turns)
         if output and preview and len(preview) <= 240 and not output.key:
             output.tid = tid

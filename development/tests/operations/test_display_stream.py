@@ -258,3 +258,84 @@ def test_pcm_keeps_soft_onset_without_queueing_a_silent_first_packet(monkeypatch
     asyncio.run(stream())
     chunks = [base64.b64decode(b) for b in capsys.readouterr().out.splitlines()]
     assert array("h", chunks[0])[:960] == array("h", [3] * 480 + [500] * 480)
+
+
+@pytest.mark.parametrize("matched_frame,first_ms", [(1, 20), (2, 40), (5, 100)])
+def test_pcm_starts_on_first_authorized_frame_not_on_a_full_80ms_packet(monkeypatch, matched_frame, first_ms):
+    import base64
+    from array import array
+    from eva.voice_service import display_reader
+
+    voice = array("h", [500] * 480).tobytes()
+    packets = []
+    position = 0
+
+    async def stream():
+        active, matched = asyncio.Event(), asyncio.Event()
+        active.set()
+
+        async def receive():
+            nonlocal position
+            position += 1
+            if position == matched_frame:
+                matched.set()
+            return voice if position <= 8 else bytes(960)
+
+        audio = SimpleNamespace(AudioResampler=lambda **_: SimpleNamespace(
+            resample=lambda v: [SimpleNamespace(planes=[v], samples=480)],
+        ))
+        monkeypatch.setattr(display_reader, "import_module", lambda _: audio)
+        monkeypatch.setattr(display_reader, "print", lambda line, **_: packets.append(
+            (position * 20, base64.b64decode(line))), raising=False)
+        await display_reader.stream_audio(SimpleNamespace(recv=receive), active, matched, active, pcm=True)
+
+    asyncio.run(stream())
+    assert packets[0][0] == first_ms
+    assert b"".join(block for _, block in packets) == voice * 8 + bytes(960 * 16)
+    assert all(0 < len(block) <= 3840 for _, block in packets)
+
+
+def test_late_handoff_prepares_one_local_reader_until_admitted(voice_call, monkeypatch):
+    from eva.operations.voice_core_session import prepare_voice_turn
+
+    service, request, handler = voice_call
+    _, turns = microphone(service._realtime_hub, request)
+    turns.server_audio = turns.server_pcm = turns.bind_speaker_turn = True
+    payload = dict(request, stream_audio=True, handoff=True, transport_only=True)
+    del payload["transcript"]
+    for change in ({"turn_token": "unknown"}, {"transcript": "x"}, {"handoff": False}, {"turn_id": ""}):
+        with pytest.raises(InactiveTurn):
+            prepare_voice_turn(service, dict(payload, **change))
+    assert turns.reader is None
+    monkeypatch.setattr(ds._Output, "run", lambda *_: ds._CAPACITY.release())
+    prepare_voice_turn(service, payload)
+    reader = turns.reader
+    assert reader and not reader.connect.is_set() and not reader.submitted.is_set()
+    prepare_voice_turn(service, payload)
+    assert turns.reader is reader and not reader.connect.is_set() and not reader.text
+    handler.assert_not_called()
+    accepted = submit_voice_turn(service, dict(request, stream_audio=True))
+    assert turns.reader is reader and reader.connect.is_set() and not reader.submitted.is_set()
+    with pytest.raises(InactiveTurn):
+        prepare_voice_turn(service, payload)
+    read = dict(request, text=accepted["text"], speech_for=request["turn_id"], stream_audio=True)
+    speak(service, read)
+    assert turns.reader is reader and reader.submitted.is_set() and reader.text == accepted["text"]
+    handler.assert_called_once_with(request["transcript"])
+
+
+def test_local_startup_cancel_never_opens_a_remote_session(monkeypatch):
+    from unittest.mock import MagicMock
+
+    reader = ds._Output()
+    proc = MagicMock()
+    monkeypatch.setenv("EVA_DISPLAY_READER_PYTHON", "/unused")
+    monkeypatch.setattr(ds.subprocess, "Popen", lambda *a, **k: proc)
+    monkeypatch.setattr(ds, "_CAPACITY", MagicMock())
+    monkeypatch.setattr(ds, "require_live_microphone", lambda *_: None)
+    monkeypatch.setattr(ds, "negotiate_voice", lambda *_: pytest.fail("unexpected provider"))
+    monkeypatch.setattr(ds, "_line", lambda *_: json.dumps("local offer"))
+    monkeypatch.setattr(reader.connect, "wait", lambda *_: reader.stop.set())
+    reader.run(None, None, CoreTurns())
+    assert reader.stop.is_set() and not reader.failed
+    proc.__enter__.return_value.stdin.write.assert_not_called()

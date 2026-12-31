@@ -4,6 +4,7 @@ from uuid import uuid4
 from eva.application.conversation import ConversationActionCall, ConversationConflict, ConversationTurn, GroundedReply
 from eva.application.human_understanding import is_human_understanding_reference, parse_human_understanding_record
 from eva.application.memory import RecallCurrentFacts
+from eva.application.task_runtime import engine
 from eva.application.memory_source_lifecycle import CompactedPrivateMemorySource
 from eva.application.memory_audience import MemoryAudience
 from eva.providers.human_understanding_actions import ACTION, HumanUnderstandingActions
@@ -42,17 +43,10 @@ def source_view(runtime, source_id, *, now=None):
             current_learning = head["record"]
             resolved = reader.document_reference(doc.principal_id, head["source_ref"], head["evidence_ref"], now=now)
             current_source_id = resolved[0] if resolved is not None else None
-    kind = "inference" if doc.trust == "model_inference_unconfirmed" else "legacy" if doc.trust == "legacy_unverified" else "source"
-    exchange = doc.document_id == f"{doc.conversation_id}:exchange:{doc.source_ref}"
-    return {"contract": "EvaOwnerMemorySourceView/v1", "source_id": source_id,
-        "content": (None if isinstance(doc, CompactedPrivateMemorySource)
-            else record["interpretation"] if record else doc.content),
-        "raw_state": "compacted" if isinstance(doc, CompactedPrivateMemorySource) else "available",
-        "occurred_at": doc.occurred_at, "retention_state": state,
-        "origin": "Telegram" if doc.conversation_id.startswith("telegram:") else "Eigen geheugen",
-        "kind": kind, "trust": doc.trust, "learning": record,
-        "current_learning": current_learning, "current_source_id": current_source_id,
-        "can_forget": state == "retained" or doc.retention_mode == "dream", "erasure_scope": "exchange" if exchange else "memory_document"}
+    return engine().dashboard_memory_source(
+        doc, source_id, state, isinstance(doc, CompactedPrivateMemorySource), record,
+        current_learning, current_source_id,
+    )
 
 
 def memory_view(runtime, text=None, *, now=None):
@@ -62,33 +56,12 @@ def memory_view(runtime, text=None, *, now=None):
     reader = runtime._owner_memory_sources(); reader.page(now=now, limit=1)
     query = _query(reader, text.strip() if text else "Welke personen, familieleden en belangrijke mensen ken ik uit mijn eigen gesprekken en herinneringen?", now)
     memory = runtime._memory.recall_for_presence(query)
-    rows, names = [], []
-    for fact in memory.confirmed_facts:
-        value = fact.value
-        if not isinstance(value, dict) or not isinstance(value.get("text"), str): continue
-        provenance = value.get("reference_provenance", {})
-        if not isinstance(provenance, dict): continue
-        found = reader.document_reference(fact.subject,
-            provenance.get("source_ref", fact.source_ref), provenance.get("evidence_ref", fact.evidence_ref), now=now)
-        if found is None: continue
-        source_id, doc, state = found
-        presented_text = value["text"]
-        learning = value.get("learning_context")
-        if isinstance(learning, dict) and learning.get("records"):
-            head = learning["records"][0]
-            resolved = reader.document_reference(fact.subject, head["source_ref"], head["evidence_ref"], now=now)
-            if resolved is None: continue
-            source_id, doc, state = resolved
-            presented_text = head["record"]["interpretation"]
-        trust = value.get("semantic_trust", doc.trust)
-        kind = "inference" if trust in {"model_inference_unconfirmed", "host_policy"} or fact.predicate == "memory.observation" else "legacy" if trust == "legacy_unverified" else "source"
-        mentioned = value.get("mentioned_names", [])
-        if isinstance(mentioned, list): names.extend(n for n in mentioned if isinstance(n, str) and 0 < len(n) <= 120)
-        rows.append({"id": fact.fact_id, "text": presented_text[:4096], "kind": kind,
-            "trust": trust, "source_id": source_id, "source_at": doc.occurred_at, "retention_state": state})
+    rows, names = engine().dashboard_memory_rows(
+        memory.confirmed_facts, lambda refs: reader.document_references(refs, now=now),
+    )
     fresh = fixed_time or _now(); reader.page(now=fresh, limit=1)
     return {"contract": "EvaOwnerMemoryView/v1", "owner": reader.owner_identity(now=fresh),
-        "mentioned_names": list(dict.fromkeys(names))[:32], "memories": rows[:12],
+        "mentioned_names": names, "memories": rows,
         "search": text, "complete_directory": False,
         "meaning": "Namen en relevante herinneringen uit jouw eigen geheugen; geen complete personenlijst en geen privégesprekken van anderen."}
 

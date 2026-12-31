@@ -3,7 +3,7 @@
 import json
 from pathlib import Path
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid5
 
 import pytest
 
@@ -102,11 +102,47 @@ def test_project_bound_result(kind, case, monkeypatch):
     assert projected.provider_result is result
     assert projected.provider_result_sha256 == projected.evidence.subject_payload_sha256 == digest(result)
     assert projected.attempt.state == expected
+    assert projected.evidence.evidence_id == str(uuid5(UUID(int=2), "provider-evidence:v1"))
+    assert projected.evidence.aggregate_type == f"action_chain_{kind}_attempt"
+    if isinstance(projected, ProjectedActionChainEffectResult):
+        if projected.receipt is not None:
+            assert projected.intent.state == "provider_accepted"
+            assert projected.receipt.receipt_id == str(uuid5(UUID(int=2), "receipt:v1"))
+            assert projected.receipt.evidence_ref == projected.evidence.evidence_id
+    elif projected.observation is not None:
+        assert projected.observation.observation_id == str(uuid5(UUID(int=2), "observation:v1"))
+        assert projected.observation.evidence_ref == projected.evidence.evidence_id
+        assert projected.observation.trust == "untrusted_external"
     assert isinstance(projected, ProjectedActionChainEffectResult) == effect
     record = projected.receipt if isinstance(projected, ProjectedActionChainEffectResult) else projected.observation
     assert (record is not None) == (case == "success")
     has_response = case == "success" or (not effect and expected == "rejected")
     assert projected.attempt.response_sha256 == (digest(result) if has_response else None)
+    if effect:
+        # A byte-identical envelope is not authority for another intent or binding.
+        for key in ("effect_intent_id", "connector_binding_id", "capability_id"):
+            other = kwargs["intent"].model_copy(update={key: "another:valid:id"})
+            with pytest.raises(ValueError, match="another effect attempt"):
+                project(result=result, **{**kwargs, "intent": other})
+        assert calls == [result]
+    # Rebuilding from the authorized snapshot is deterministic. A terminal
+    # attempt (including a transport timeout with no response hash) is closed.
+    assert project(result=result, **kwargs) == projected
+    with pytest.raises(ValueError, match="dispatch-authorized"):
+        project(result=result, **{**kwargs, "attempt": projected.attempt})
+    with pytest.raises(ValueError, match="evidence digest"):
+        exchange.provider_evidence(
+            tenant, kwargs["attempt"], result, now, now, result_sha256="0" * 64,
+        )
+    if case == "invoke_external_io_possible":
+        if isinstance(projected, ProjectedActionChainEffectResult):
+            assert projected.intent.state == "ambiguous"
+            assert projected.attempt.dispatch_permit_sha256 == attempt["dispatch_permit_sha256"]
+            assert projected.receipt is None
+        with pytest.raises(ValueError, match="I/O phase"):
+            project(result=result.model_copy(update={"failure_class": "internal_failure"}), **kwargs)
+        with pytest.raises(ValueError, match="automatic_resend_permitted"):
+            project(result=result.model_copy(update={"automatic_resend_permitted": True}), **kwargs)
     if case == "success":
         success["result"]["completed_at"] = envelope["deadline"]
         with pytest.raises(ValueError, match="outside the host observation window"):

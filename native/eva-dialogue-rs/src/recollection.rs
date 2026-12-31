@@ -158,5 +158,5 @@ fn recollect_memory<'p>(py: Python<'p>, repository: &Obj<'p>, query: &Obj<'p>) -
         data.set_item("trust", wire)?;
         confirmed.push(model.call((), Some(&data))?);
     }
-    Ok(PyTuple::new(py, [seen.into_any(), selected.into_any(), PyTuple::new(py, confirmed)?.into_any()])?.into_any())
+    Ok((selected, PyTuple::new(py, confirmed)?).into_pyobject(py)?.into_any())
 }

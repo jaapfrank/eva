@@ -50,6 +50,7 @@ mod schedule_rules;
 mod extensions;
 mod person;
 mod actions;
+mod action_results;
 mod action_jobs;
 mod appliance;
 mod artifact_pages;
@@ -64,6 +65,8 @@ mod deferred_reads;
 mod gate;
 mod microphone;
 mod numbers;
+mod turn_route;
+mod light_control;
 mod preparation;
 mod receipt_index;
 mod receipt_input;
@@ -109,7 +112,8 @@ fn eva_dialogue_rs(module: &Bound<'_, PyModule>) -> PyResult<()> {
     improvement::register(module)?;
     assessment_rules::register(module)?;
     connector_rules::register(module)?;
-    module.add_function(wrap_pyfunction!(durable_goals::goal_state, module)?)?;
+    durable_goals::register(module)?;
+    light_control::register(module)?;
     home_state::register(module)?;
     install_rules::register(module)?;
     presence_rules::register(module)?;
@@ -139,6 +143,7 @@ fn eva_dialogue_rs(module: &Bound<'_, PyModule>) -> PyResult<()> {
     retention::register(module)?;
     person::register(module)?;
     actions::register(module)?;
+    action_results::register(module)?;
     appliance::register(module)?;
     consolidation::register(module)?;
     authority::register(module)?;
@@ -383,28 +388,17 @@ fn run_turn<'py>(
         )).map(Some)
     };
     let public_reply = |answer| local_reply("core:public-computation", answer);
-    let mut room_question = None;
-    if voice.is_none() && permits_computation(turn)? {
-        let text = turn.getattr("text")?;
-        if turn.getattr("audience")?.getattr("kind")?.eq("household")? {
-            // An admitted shared speaker can calculate, never read private room data here.
-            if let Some(answer) = numbers::spoken_numbers(py, text.extract()?)? {
-                if let Some(reply) = public_reply(answer.into_pyobject(py)?.into_any())? { return Ok(reply); }
-            }
-        } else {
-            let direct = py.import("eva.application.direct_contact")?;
-            let utterance = direct.call_method1("current_utterance", (&text,))?;
-            let answer = py.import("eva.operations.public_computation")?
-                .call_method1("compute_public", (&utterance,))?;
-            if answer.is_truthy()? {
-                if let Some(reply) = public_reply(answer)? { return Ok(reply); }
-            } else if utterance.len()? <= 240 {
-                let calendar = !text.contains(direct.getattr("UNBOUND_TURN")?)?
-                    && !authority::guest_turn(turn)?
-                    && turn.getattr("audience")?.getattr("principal_id")?.eq(turn.getattr("principal_id")?)?;
-                room_question = Some((utterance, calendar));
-            }
-        }
+    let route = turn_route::Route::select(turn, voice)?;
+    let immediate = match &route {
+        turn_route::Route::Immediate(answer) => public_reply(answer.clone())?,
+        turn_route::Route::Clarify => local_reply(
+            "core:turn-clarification",
+            "Wat wil je dat ik doe?".into_pyobject(py)?.into_any(),
+        )?,
+        _ => None,
+    };
+    if let Some(reply) = immediate {
+        return Ok(reply);
     }
     if let Some((source, answer)) = household::resident_answer(runtime, turn, voice)? {
         if let Some(reply) = local_reply(source, answer.into_pyobject(py)?.into_any())? {
@@ -434,17 +428,14 @@ fn run_turn<'py>(
 
     // Reuse the already authorized timeline. A standing instruction or an
     // open question still requires ordinary conversation, even for dates.
-    if let Some((question, calendar)) = room_question {
-        let answer = py.import("eva.bootstrap.room_facts")?
-            .call_method1("room_answer", (runtime, turn, &question, &recent))?;
-        let answer = if answer.is_none() && calendar {
-            py.import("eva.operations.public_computation")?
-                .call_method1("calendar_answer", (&question, &recent))?
-        } else {
-            answer
-        };
-        if !answer.is_none() {
-            if let Some(reply) = public_reply(answer)? { return Ok(reply); }
+    if let Some(answer) = route.inventory(runtime, turn, &recent)? {
+        if let Some(reply) = local_reply("core:device-registry", answer)? {
+            return Ok(reply);
+        }
+    }
+    if let Some(answer) = route.after_history(runtime, turn, &recent)? {
+        if let Some(reply) = public_reply(answer)? {
+            return Ok(reply);
         }
     }
     let scope = py
@@ -481,35 +472,6 @@ fn ask<'py>(
     runtime
         .getattr("_conversation")?
         .call_method("respond", (turn, recent), Some(&kwargs))
-}
-
-fn permits_computation(turn: &Obj<'_>) -> PyResult<bool> {
-    let channel: String = turn.getattr("conversation_id")?.extract()?;
-    let kind = turn.getattr("audience")?.getattr("kind")?;
-    let allowed = if kind.eq("household")? {
-        channel.starts_with("household:")
-            && turn.getattr("principal_id")?.extract::<String>()?.starts_with("household-device:")
-            && turn.getattr("text")?.len()? <= 240
-    } else {
-        kind.eq("private_person")?
-            && ["dashboard:", "voice:room:", "household:member:", "household:guest:"]
-                .iter()
-                .any(|prefix| channel.starts_with(prefix))
-    };
-    if !allowed || turn.getattr("text")?.contains("\n")? {
-        return Ok(false);
-    }
-    for field in [
-        "media_context",
-        "reply_context",
-        "project_id",
-        "observation_binding",
-    ] {
-        if !turn.getattr(field)?.is_none() {
-            return Ok(false);
-        }
-    }
-    Ok(true)
 }
 
 fn merge_history<'py>(

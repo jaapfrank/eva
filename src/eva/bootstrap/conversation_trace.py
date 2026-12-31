@@ -16,7 +16,8 @@ from eva.adapters.postgres.external_conversation_tools import PostgresExternalCo
 from eva.adapters.postgres.operational_timeline import operational_events
 from eva.adapters.postgres.owner_initiatives import PostgresOwnerInitiatives
 from eva.adapters.postgres.people_memory_overview import PostgresOwnerMemorySources
-from eva.adapters.postgres.preference_sources import _data, _read
+from eva.adapters.postgres.preference_sources import _read
+from eva.application.task_runtime import engine as memory_engine
 from eva.application.outcome_learning import CATALOG
 from eva.application.preference_feedback import PreferenceExchange
 from eva.bootstrap.contact_catalog import _ALWAYS_VISIBLE_APPLIANCE_TOOLS, _DEFERRED_SECONDARY_HA_AND_PROC_TOOLS
@@ -194,7 +195,7 @@ def _telegram(conn: sa.Connection, owner: PostgresOwnerInitiatives, now: datetim
         if len(history) < 2 or [r.event_type for r in history[:2]] != [
                 "TELEGRAM_INGRESS_ADMITTED", "TELEGRAM_REPLY_PREPARED"]:
             continue
-        inbound, prepared = _data(history[0]), _data(history[1])
+        inbound, prepared = memory_engine().retention_event_data(history[0]), memory_engine().retention_event_data(history[1])
         if not inbound or not prepared:
             continue
         actor, sender, number = inbound.get("principal_id"), inbound.get("sender_id"), inbound.get("message_id")
@@ -216,7 +217,7 @@ def _telegram(conn: sa.Connection, owner: PostgresOwnerInitiatives, now: datetim
                 or history[0].occurred_at != turns[key].at or history[0].sequence != 1
                 or history[1].occurred_at < datetime.fromisoformat(markers[key][-1]["at"]).replace(microsecond=0)):
             continue
-        claimed, result = _data(history[2]), _data(history[-1])
+        claimed, result = memory_engine().retention_event_data(history[2]), memory_engine().retention_event_data(history[-1])
         digest = sha256(replies[key].encode()).hexdigest()
         if (not claimed or not result or prepared.get("principal_id") != actor
                 or prepared.get("conversation_id") != key[1] or prepared.get("message_id") != key[2]
@@ -353,7 +354,7 @@ def traces(conn: sa.Connection, owner: PostgresOwnerInitiatives, principals: set
             e.tenant_id == owner._scope.tenant_id, e.installation_id == owner._scope.installation_id,
             e.event_type == "REPLY_COMMITTED", e.sequence > 1, e.occurred_at <= now,
             e.thread_id.in_(["conversation:" + k[2] for k in turns]), e.checkpoint_id == e.thread_id + ":reply")):
-        data = _data(row)
+        data = memory_engine().retention_event_data(row)
         if not data or data.get("kind") != "conversation_reply" or data.get("project_id") is not None:
             continue
         actor, channel, message = data.get("principal_id"), data.get("conversation_id"), data.get("message_id")

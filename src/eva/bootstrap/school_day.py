@@ -36,20 +36,19 @@ def snapshot(member, now):
                 or (profile / "SingletonLock").is_symlink()):
             return {}
         path = root / "school.json"
-        if path.is_symlink() or not path.is_file() or path.stat().st_mode & 0o077 or path.stat().st_size > 131072:
+        from eva.adapters.connectors.somtoday_snapshot import _private_json, _bound_snapshot, _grade_scope
+        if path.is_symlink() or not path.is_file() or path.stat().st_mode & 0o077:
             return {}
-        from eva.adapters.connectors.somtoday import login_generation, selection_digest
-        doc = json.loads(path.read_bytes())
-        if doc.get("login") != login_generation(root) or doc.get("selection") != selection_digest(cfg):
-            return {}
-        if (doc.get("source") != "Somtoday" or doc.get("status") != "ok"
-                or any(doc.get(k) != cfg[k] for k in ("principal", "binding", "student"))):
+        try:
+            doc = _private_json(path, 131072)
+            if not _bound_snapshot(doc, _grade_scope(root, cfg)):
+                return {}
+        except ValueError:
             return {}
         when = datetime.fromisoformat(doc["checked_at"])
         if not timedelta() <= now.astimezone(UTC) - when <= timedelta(minutes=90):
             return {}
-        from eva.adapters.connectors.somtoday import valid_snapshot
-        return doc if valid_snapshot(doc) else {}
+        return doc
     except (OSError, KeyError, TypeError, ValueError, AttributeError, OverflowError):
         return None
 
@@ -161,7 +160,7 @@ def school_hook(settings_dir):
             cfg = school_config()
             if not cfg or cfg.get("sync") is not True:
                 return
-            local = now.astimezone(ZoneInfo("Europe/Amsterdam"))
+            local = now.astimezone(_ZONE)
             if not 6 <= local.hour < 22 or lock.locked():
                 return
             root = Path(cfg["directory"])

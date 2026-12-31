@@ -70,7 +70,7 @@ from eva.adapters.postgres.delegated_work import (
     DelegatedWorkReleaseSelector,
     PostgresDelegatedWorkStore,
 )
-from eva.adapters.postgres.connection import sqlalchemy_postgres_dsn
+from eva.adapters.postgres.connection import create_runtime_engine
 from eva.adapters.postgres.operational_timeline import (
     TimelineScope, TIMELINE_SCHEMA as _SCHEMA_HEAD,
     external_timeline_scope, require_timeline_schema,
@@ -605,14 +605,7 @@ async def serve_delegated_work_service(
         selected.database_dsn_file,
         setting_name="EVA_DATABASE_DSN_FILE",
     )
-    engine = sa.create_engine(
-        sqlalchemy_postgres_dsn(database_dsn),
-        pool_pre_ping=True,
-        connect_args={
-            "prepare_threshold": None,
-            "options": "-c plan_cache_mode=force_custom_plan",
-        },
-    )
+    engine = create_runtime_engine(database_dsn)
     try:
         require_restore_activation(engine)
         require_timeline_schema(engine)
@@ -774,14 +767,7 @@ def check_openai_delegated_work(
         selected.service.database_dsn_file,
         setting_name="EVA_DATABASE_DSN_FILE",
     )
-    engine = sa.create_engine(
-        sqlalchemy_postgres_dsn(database_dsn),
-        pool_pre_ping=True,
-        connect_args={
-            "prepare_threshold": None,
-            "options": "-c plan_cache_mode=force_custom_plan",
-        },
-    )
+    engine = create_runtime_engine(database_dsn)
     try:
         if selected.digital_enabled:
             from eva.bootstrap.runtime_settings import RuntimeSettings

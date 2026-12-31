@@ -29,7 +29,11 @@ def _selections(prefs):
 
 def project_snapshots(prefs, now, *, ids=None, read=project_progress):
     """Only call after authenticating the person and matching their profile binding."""
-    selected = [p for key, p in _selections(prefs).items() if ids is None or key in ids]
+    return _snapshots(_selections(prefs), now, ids, read)
+
+
+def _snapshots(catalog, now, ids, read):
+    selected = [p for key, p in catalog.items() if ids is None or key in ids]
 
     def snapshot(p):
         base = {key: p[key] for key in ("project_id", "name", "kind")}
@@ -48,11 +52,14 @@ def project_snapshots(prefs, now, *, ids=None, read=project_progress):
         return list(pool.map(snapshot, selected))
 
 
-def attach_projects(facts, prefs, now, read, ids=None):
+def attach_projects(facts, prefs, now, read, ids=None, *, catalog=None):
     if ids is not None and not ids:
         return
-    for row in project_snapshots(prefs, now, ids=ids, read=read):
-        if row["project_id"] == _default_id(prefs):
+    primary = _default_id(prefs)
+    if catalog is None:
+        catalog = _selections(prefs)
+    for row in _snapshots(catalog, now, ids, read):
+        if row["project_id"] == primary:
             facts["project"] = row
         else:
             facts.setdefault("projects", []).append(row)
@@ -80,15 +87,17 @@ def opening_id(option, prefs):
     return None
 
 
-def openings_for(prefs):
+def openings_for(prefs, catalog=None):
     """Bind new openings to one id, checkout and ref. Retain legacy scopes."""
-    return task_runtime.engine().household_openings(prefs, _selections(prefs))
+    return task_runtime.engine().household_openings(prefs, _selections(prefs) if catalog is None else catalog)
 
 
-def project_view(facts, option, prefs):
+def project_view(facts, option, prefs, catalog=None):
     """Neither another project nor the general portfolio belongs in a proposal."""
     key = opening_id(option, prefs)
-    return task_runtime.engine().household_project_view(facts, key, _selections(prefs) if key is not None else {})
+    if catalog is None:
+        catalog = _selections(prefs) if key is not None else {}
+    return task_runtime.engine().household_project_view(facts, key, catalog)
 
 
 def topic_for(option):

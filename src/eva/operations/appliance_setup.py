@@ -86,7 +86,6 @@ from eva.operations.appliance_pocket_voice import PocketVoiceHandoff
 from eva.data_paths import configured_data_dir, wizard_codex_auth_file
 from eva.operations.appliance_realtime_voice import (
     current_codex_voice_call,
-    REALTIME_MODEL_CATALOG,
     SUPPORTED_LANGUAGES_PUBLIC,
     RealtimeVoiceHub,
     VALID_REALTIME_MODELS,
@@ -3192,6 +3191,7 @@ class ApplianceSetupService:
         *,
         guest_mode_active: bool,
         shared_wall: bool = False,
+        required_client: str | None = None,
     ) -> tuple[str, str | None]:
         """Resolve `('guest' | 'household_member' | 'owner', member_id)` for Stage / `/wand` turns."""
         if guest_mode_active:
@@ -3207,7 +3207,7 @@ class ApplianceSetupService:
         members = ()
         if str(evidence.get("status") or "").strip() == "household_voice_candidate":
             members = self._read_household_view().get("members") or ()
-        return _appliance_engine().setup_audience(evidence, members)
+        return _appliance_engine().setup_audience(evidence, members, required_client=required_client)
 
     def _try_core_conversation_turn(
         self,
@@ -3303,7 +3303,7 @@ class ApplianceSetupService:
             match = {"status": "superseded" if monitor else "unknown_voice"}
         if monitor:
             from eva.operations.voice_speaker_routing import wall_monitor_result
-            return wall_monitor_result(self, match, bool(payload.get("speaker_turn")))
+            return wall_monitor_result(self, match, bool(payload.get("speaker_turn")), payload.get("client_id"))
         return {"ok": True, "match": dict(match), "stage": self.living_stage_snapshot()}
 
     def set_onboarding_wizard_state(self, payload: Mapping[str, Any]) -> dict[str, Any]:
@@ -4736,22 +4736,9 @@ class ApplianceSetupService:
 
     def _stage_guest(self, payload: Mapping[str, Any]) -> bool:
         """Check the audience before sharing cached replies, shortcuts or preference handlers."""
-        from eva.bootstrap.calm_escalation_runtime import is_guest_mode_active
+        from eva.operations.stage_turns import stage_audience
 
-        channel = str(payload.get("channel") or "").casefold()
-        hint = payload.get("speaker_match")
-        if "wand" in channel and isinstance(hint, Mapping) and hint.get("status") == "household_voice_candidate":
-            observed = self._recent_live_speaker_match(max_age_s=28.0)
-            if not observed or observed.get("status") != hint["status"] or observed.get("member_id") != hint.get("member_id"):
-                hint = None  # An unverified wall hint cannot override an enrolled voiceprint.
-        if not isinstance(hint, Mapping):
-            hint = (self._recent_live_speaker_match(max_age_s=28.0)
-                    if any(k in channel for k in ("live", "spraak", "voice")) and "wand" not in channel else None)
-        shield = bool(self._load_state().get("guest_mode_active")) or is_guest_mode_active(
-            self._model_providers_dir(), self.runtime_root)
-        return self._resolve_living_turn_audience(
-            hint, guest_mode_active=shield, shared_wall="wand" in channel,
-        )[0] == "guest"
+        return stage_audience(self, payload).mode == "guest"
 
     def _guest_stage_reply(self, payload: Mapping[str, Any], text: str) -> dict[str, Any]:
         from eva.application.living_onboarding import _GUEST_OFF_RE
@@ -4786,10 +4773,79 @@ class ApplianceSetupService:
         raw_text = str(payload.get("text") or payload.get("message") or "").strip()
         if len(raw_text) > 2400:
             raise ApplianceSetupError("bericht mag maximaal 2400 tekens bevatten")
-        if self._stage_guest(payload):
+        from eva.operations.stage_turns import dispatch_once, stage_audience, stage_shielded
+
+        audio = str(payload.get("audio_pcm_b64") or "").strip()
+        if not audio:
+            return dispatch_once(self, payload, raw_text, base_origin)
+        self._stage_turns.interrupt()
+        if raw_text.startswith("/") or stage_shielded(self):
             return self._guest_stage_reply(payload, raw_text)
-        from eva.operations.stage_turns import dispatch_once
-        return dispatch_once(self, payload, raw_text, base_origin)
+        # Only the paired, private setup screen may bootstrap the first
+        # voiceprint. An enrollment request on a microphone is not proof.
+        if (payload.get("channel") in (None, "", "💬 Gesprek", "💬 3D Podium")
+                and payload.get("speaker_match") is None
+                and self._resolve_living_turn_audience(None, guest_mode_active=False, shared_wall=True)[0] == "owner"):
+            if payload.get("enroll_voice") or parse_awakening_utterance(
+                raw_text, current_owner=self._load_state()["profile"].get("owner_name", "Jaap"),
+                current_eva_name=self._load_character().get("display_name", "Eva"),
+            ).get("owner_name"):
+                return dispatch_once(self, payload, raw_text, base_origin)
+
+        probe, started = begin_speaker_probe(self)
+        try:
+            observed = self._observe_speaker_pcm_if_valid(audio)
+            accepted = observed is not None and record_live_speaker_match(
+                self, observed, started_at=started, client_id=payload.get("client_id"),
+            )
+        finally:
+            finish_speaker_probe(self, probe)
+        if not accepted or not observed or observed.get("status") != "household_voice_candidate":
+            return self._guest_stage_reply(payload, raw_text)
+        # The submitted clip, never an older positive result or an untrusted
+        # name, must match the server observation for this particular device.
+        hint = payload.get("speaker_match")
+        bound = dict(payload, speaker_match=observed if hint is None else hint)
+        scope = stage_audience(self, bound)
+        if (scope.speaker is None or scope.epoch != started
+                or (payload.get("enroll_voice") and scope.mode != "owner")):
+            return self._guest_stage_reply(payload, raw_text)
+        return dispatch_once(self, bound, raw_text, base_origin, audience=scope)
+
+    def _stage_shortcut(
+        self, payload: Mapping[str, Any], text: str, identity: tuple[str, str],
+    ) -> dict[str, Any] | None:
+        # A model-owned action must not run a second time via the screen shortcut.
+        return self._fastpath.try_fast_conversational_turn(
+            text, owner_name=identity[0], speaker_member_id=identity[1],
+            guest_mode=False, allow_home_assistant=not bool(payload.get("_voice_fast_only")),
+        )
+
+    def _early_stage_reply(
+        self, payload: Mapping[str, Any], text: str, state: Mapping[str, Any],
+        speaker: dict[str, Any] | None, *, stream: bool = False,
+    ) -> tuple[dict[str, Any] | None, tuple[str, str] | None, Any]:
+        native = _appliance_engine()
+        identity = native.install_early_turn(speaker, state["profile"], bool(state.get("guest_mode_active")), text)
+        # A stream needs the starting connection only for a later panel change.
+        # Public arithmetic never needs the integration store.
+        if stream and identity is not None:
+            from eva.operations.spoken_numbers import dashboard_number
+
+            started = time.monotonic()
+            if answer := dashboard_number(text):
+                hit = {"reply_text": answer, "fastpath_kind": "local_number",
+                       "latency_ms": round((time.monotonic() - started) * 1000)}
+                self.record_stage_activity()
+                return native.setup_short_reply(hit, speaker, True, None, None), identity, None
+        hub = self._integration_hub() if stream else None
+        before = (hub.get_pending_connection() or {}).get("requested_at") if hub else None
+        result = self._stage_shortcut(payload, text, identity) if identity is not None else None
+        if not result or not result.get("reply_text"):
+            return None, identity, before
+        self.record_stage_activity()
+        pending = hub.get_pending_connection() if hub else None
+        return native.setup_short_reply(result, speaker, stream, pending, before), identity, before
 
     def _handle_living_turn_inner(
         self, payload: Mapping[str, Any], *, base_origin: str | None = None,
@@ -4849,18 +4905,11 @@ class ApplianceSetupService:
 
         speaker_hint = payload.get("speaker_match")
         passed_spk = dict(speaker_hint) if isinstance(speaker_hint, Mapping) else None
-        quick = None if audio_pcm_b64 or explicit_enroll or clicked_preset or complete_awakening else (
-            native.install_early_turn(passed_spk, state["profile"], bool(state.get("guest_mode_active")), raw_text)
-        )
-        if quick is not None:
-            fast_early = self._fastpath.try_fast_conversational_turn(
-                raw_text, owner_name=quick[0], speaker_member_id=quick[1],
-                guest_mode=False,
-                allow_home_assistant=not model_selects_home_action,
-            )
-            if fast_early is not None and fast_early.get("reply_text"):
-                self.record_stage_activity()
-                return with_stage(native.setup_short_reply(fast_early, passed_spk, False, None, None))
+        quick = None
+        if not (audio_pcm_b64 or explicit_enroll or clicked_preset or complete_awakening):
+            early, quick, _ = self._early_stage_reply(payload, raw_text, state, passed_spk)
+            if early is not None:
+                return with_stage(early)
 
         # Only the household projection is needed to validate a speaker. Avoid
         # enumerating devices, model connections and tasks before each reply.
@@ -4875,23 +4924,15 @@ class ApplianceSetupService:
         )
 
         voice_res: dict[str, Any] | None = None
-        speaker_match: dict[str, Any] | None = None
-        if audio_pcm_b64:
-            if explicit_enroll or (not enrolled and awakening.get("owner_name")):
-                voice_res = self._enroll_member_pcm_if_valid(
-                    member_id=owner_id,
-                    audio_pcm_b64=audio_pcm_b64,
-                )
-            else:
-                started = time.monotonic()
-                obs_sp = self._observe_speaker_pcm_if_valid(audio_pcm_b64)
-                if isinstance(obs_sp, dict) and obs_sp.get("status") in {"household_voice_candidate", "unknown_voice"}:
-                    accepted = record_live_speaker_match(self, obs_sp, started_at=started)
-                    speaker_match = dict(obs_sp) if accepted else {"status": "unknown_voice"}
-        if speaker_match is None:
-            speaker_match = suggested
-            if speaker_match is None and any(k in turn_channel.lower() for k in ("live", "spraak", "voice")):
-                speaker_match = self._recent_live_speaker_match(max_age_s=28.0)
+        speaker_match = passed_spk if audio_pcm_b64 else suggested
+        if audio_pcm_b64 and (explicit_enroll or (not passed_spk and not enrolled and awakening.get("owner_name"))):
+            if passed_spk and passed_spk.get("member_id") != owner_id:
+                return self._guest_stage_reply(payload, raw_text)
+            voice_res = self._enroll_member_pcm_if_valid(member_id=owner_id, audio_pcm_b64=audio_pcm_b64)
+        if not audio_pcm_b64 and speaker_match is None and any(
+            k in turn_channel.lower() for k in ("live", "spraak", "voice")
+        ):
+            speaker_match = self._recent_live_speaker_match(max_age_s=28.0)
 
         if self._resolve_living_turn_audience(speaker_match,
                 guest_mode_active=bool(pre_snap["household"].get("guest_mode_active")),
@@ -5046,8 +5087,10 @@ class ApplianceSetupService:
             and speaker_match.get("display_name")
             else owner_nm
         )
-        shared_wall_turn = "wand" in turn_channel.lower()
-        unknown_voice = (isinstance(speaker_match, dict) and speaker_match.get("status") == "unknown_voice") or (shared_wall_turn and self._resolve_living_turn_audience(speaker_match, guest_mode_active=False, shared_wall=True)[0] == "guest")
+        shield = bool(snap_now["household"].get("guest_mode_active", False))
+        aud_mode, aud_member_id = self._resolve_living_turn_audience(
+            speaker_match, guest_mode_active=shield, shared_wall="wand" in turn_channel.lower(),
+        )
         eva_nm = snap_now["eva"]["display_name"]
         fam_members = snap_now["household"]["family_members"]
         pure_local_preference = bool(reply_text) or (
@@ -5058,15 +5101,10 @@ class ApplianceSetupService:
         # A miss may already have contacted a tool. Never replay it for the same
         # input and speaker. Re-evaluate only after a changed context or settings.
         member_id = str((speaker_match or {}).get("member_id") or "")
-        shield = bool(snap_now["household"].get("guest_mode_active", False))
-        tried = quick == (speaker_nm, member_id) and not shield and not applied_changes
-        if raw_text and not tried and not pure_local_preference and conjure_panel is None and not unknown_voice:
+        tried = quick == (speaker_nm, member_id) and not applied_changes
+        if raw_text and not tried and not pure_local_preference and conjure_panel is None and aud_mode != "guest":
             prev_fp_req = (self._integration_hub().get_pending_connection() or {}).get("requested_at")
-            fast_hit = self._fastpath.try_fast_conversational_turn(
-                raw_text, owner_name=speaker_nm,
-                speaker_member_id=member_id, guest_mode=shield,
-                allow_home_assistant=not model_selects_home_action,
-            )
+            fast_hit = self._stage_shortcut(payload, raw_text, (speaker_nm, member_id))
             if fast_hit is not None and fast_hit.get("reply_text"):
                 reply_text = str(fast_hit["reply_text"])
                 open_spatial_tab, navigate_url = fast_hit.get("open_spatial_tab"), fast_hit.get("navigate_url")
@@ -5082,9 +5120,6 @@ class ApplianceSetupService:
         if not reply_text and raw_text and snap_now["core_ready"] and not pure_local_preference:
             pend_before = self._integration_hub().get_pending_connection()
             prev_req_at = (pend_before or {}).get("requested_at")
-            aud_mode, aud_member_id = self._resolve_living_turn_audience(
-                speaker_match, guest_mode_active=shield, shared_wall=shared_wall_turn,
-            )
             reply_text, core_error_detail = self._try_core_conversation_turn(
                 raw_text, audience_mode=aud_mode, member_id=aud_member_id, speaker_match=speaker_match,
             )
@@ -5229,17 +5264,15 @@ class ApplianceSetupService:
             self._load_character().get("display_name", "Eva"), wishes,
         )
 
-    def synthesize_living_speech(self, text: str) -> tuple[bytes, str] | None:
+    def synthesize_living_speech(self, text: str, *, unpaid_only: bool = False) -> tuple[bytes, str] | None:
         """Synthesize natural spoken audio matched to the configured household language via Edge TTS or cloud TTS."""
         clean_text = re.sub(r"\s+", " ", (text or "").strip())[:1400]
         if not clean_text:
             return None
-        lang_profile = resolve_language_profile(
-            str(self._load_state().get("profile", {}).get("language") or "nl-NL")
-        )
-
+        language = self._load_state().get("profile", {}).get("language") or "nl-NL"
         return self._speech_fallback.synthesize(
-            clean_text, lang_profile, synthesize_neural_dutch_mp3, self._find_realtime_api_key,
+            clean_text, resolve_language_profile(str(language)), synthesize_neural_dutch_mp3,
+            (lambda _: None) if unpaid_only else self._find_realtime_api_key,
         )
 
     # ------------------------------------------------------------------
@@ -5253,28 +5286,8 @@ class ApplianceSetupService:
     def _realtime_voice_status(
         self, state: Mapping[str, Any], codex_status: Mapping[str, Any]
     ) -> dict[str, Any]:
-        from eva.operations.voice_core_session import live_choice
-        choice = live_choice(state)
-        sel_model, sel_voice = choice["model"], choice["voice"]
-        spec = VALID_REALTIME_MODELS[sel_model]
-        has_oai = bool(self._find_realtime_api_key("openai"))
-        has_gem = bool(self._find_realtime_api_key("gemini"))
-        codex_ok = bool(
-            codex_status.get("logged_in")
-            or (self.runtime_root / "model-lease" / "auth.json").is_file()
-        )
-        ready = (has_oai or codex_ok) if spec["provider"] == "openai_realtime" else has_gem
-        return {
-            "selected_model": sel_model,
-            "selected_voice": sel_voice,
-            "transport": spec["transport"],
-            "ready": ready,
-            "has_openai_key": has_oai,
-            "has_gemini_key": has_gem,
-            "codex_webrtc_ready": codex_ok,
-            "wake_word": self._wake_daemon.status(),
-            "models": list(REALTIME_MODEL_CATALOG),
-        }
+        from eva.operations.voice_core_session import realtime_voice_status
+        return realtime_voice_status(self, state, codex_status)
 
     def save_realtime_voice_preference(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         state = self._load_state()
@@ -6036,46 +6049,24 @@ class ApplianceSetupService:
 
         raw_text = str(payload.get("text") or payload.get("message") or "").strip()
         defer_stage = payload.get("defer_stage_snapshot") is True
-        guest = self._stage_guest(payload)
-        if not guest:
-            self._record_active_voice_client(payload.get("client_id"))
-        owner_nm = "" if guest else str(self._load_state()["profile"].get("owner_name") or "Jaap")
+        from eva.operations.stage_turns import StageAudience, dispatch_once, stage_audience
+
+        guest = True  # Suppress progress until the worker has checked the audience.
         q: SimpleQueue[dict[str, Any] | None] = SimpleQueue()
 
-        def _stream_result(payload: Mapping[str, Any]) -> dict[str, Any]:
+        def _stream_result(payload: Mapping[str, Any], audience: StageAudience) -> dict[str, Any]:
             low = raw_text.lower()
-            raw_sp_stream = payload.get("speaker_match")
-            sp_stream = dict(raw_sp_stream) if isinstance(raw_sp_stream, Mapping) else None
-            speaker_nm_s = (
-                str(sp_stream["display_name"])
-                if isinstance(sp_stream, Mapping) and sp_stream.get("status") == "household_voice_candidate" and sp_stream.get("display_name")
-                else owner_nm
+            sp_stream = audience.speaker
+            result, _, prev_req_at = self._early_stage_reply(
+                payload, raw_text, self._load_state(), sp_stream, stream=True,
             )
-            pend_before = self._integration_hub().get_pending_connection()
-            prev_req_at = (pend_before or {}).get("requested_at")
-
-            fast_hit = self._fastpath.try_fast_conversational_turn(
-                raw_text, owner_name=speaker_nm_s,
-                speaker_member_id=str((sp_stream or {}).get("member_id") or ""),
-                guest_mode=bool(self._read_household_view().get("guest_mode_active", False)),
-            )
-            if fast_hit is not None and fast_hit.get("reply_text"):
-                result = _appliance_engine().setup_short_reply(
-                    fast_hit, None, True, self._integration_hub().get_pending_connection(), prev_req_at
-                )
-                self.record_stage_activity()
+            if result is not None:
                 result["stage"] = (None if defer_stage or "wand" in str(payload.get("channel")).lower()
                                    else self.living_stage_snapshot(base_origin=base_origin))
                 return result
 
-            guest_shield_stream = bool(self._load_state().get("guest_mode_active", False))
-            aud_mode_s, aud_mid_s = self._resolve_living_turn_audience(
-                sp_stream if isinstance(sp_stream, Mapping) else None,
-                guest_mode_active=guest_shield_stream,
-                shared_wall=("wand" in str(payload.get("channel") or "").lower()),
-            )
             stream_path, stream_body = _appliance_engine().setup_turn(
-                raw_text, aud_mode_s, aud_mid_s, sp_stream, True
+                raw_text, audience.mode, audience.principal, sp_stream, True
             )
             status_code, _, stream_or_bytes = self._stream_core_reply(stream_path, stream_body, ascii_only=False)
             reply_text = ""
@@ -6114,33 +6105,38 @@ class ApplianceSetupService:
 
 
         def _worker() -> None:
+            nonlocal guest
             handle = self._foreground_work.begin()
             try:
                 if len(raw_text) > 2400:
                     raise ApplianceSetupError("bericht mag maximaal 2400 tekens bevatten")
                 if len(raw_text.encode("utf-8")) > 4096:
                     raise ApplianceSetupError("Dit bericht is te lang. Ik heb niets verstuurd.")
-                if guest:
-                    out = self._guest_stage_reply(payload, raw_text)
-                    q.put({"type": "speech_clause", "text": out["reply_text"]})
-                    q.put({"type": "final", **out})
-                    return
+                # A submitted clip is its own evidence. Never ask an earlier
+                # microphone observation for permission to check this one.
+                audience = None if payload.get("audio_pcm_b64") else stage_audience(self, payload)
+                guest = audience is None or audience.mode == "guest"
                 is_special = (
-                    not raw_text
-                    or bool(payload.get("preset_id") or payload.get("audio_pcm_b64"))
+                    guest or not raw_text
+                    or bool(payload.get("preset_id"))
+                    or bool(payload.get("complete_awakening") or payload.get("enroll_voice"))
                     or raw_text.startswith("/")
                     or detect_living_intent(raw_text)["kind"] != "none"
                     or self._detect_module_or_hey_eva_intent(raw_text) is not None
                 )
                 if is_special or self.dry_run_apply:
-                    out = self.handle_living_turn(payload, base_origin=base_origin)
+                    if audience is not None and guest:
+                        self._stage_turns.interrupt()
+                        out = self._guest_stage_reply(payload, raw_text)
+                    else:
+                        out = self.handle_living_turn(payload, base_origin=base_origin)
                     if out.get("reply_text"):
                         q.put({"type": "speech_clause", "text": out["reply_text"]})
                     q.put({"type": "final", **out})
                     return
 
-                from eva.operations.stage_turns import dispatch_once
-                out = dispatch_once(self, payload, raw_text, base_origin, _stream_result)
+                self._record_active_voice_client(payload.get("client_id"))
+                out = dispatch_once(self, payload, raw_text, base_origin, _stream_result, audience=audience)
                 reply_text = str(out.get("reply_text") or "")
                 if out.get("ok") and reply_text:
                     q.put({"type": "delta", "text": reply_text})
@@ -6281,8 +6277,9 @@ class ApplianceSetupService:
         snap["boards"] = boards_list
         snap["server_boot_id"] = self._server_boot_id
         snap["language"] = resolve_language_profile(str(state["profile"].get("language") or "nl-NL")).code
-        from eva.operations.voice_core_session import live_choice
+        from eva.operations.voice_core_session import live_choice, paid_audio_enabled
         snap["realtime_voice"] = live_choice(state)
+        snap["wall_speech_parts"] = not paid_audio_enabled(state)
         from eva.operations.doorbell_tts_ring import read_wall_proactive_alerts
 
         hub = self._integration_hub()

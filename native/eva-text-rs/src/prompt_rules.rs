@@ -257,7 +257,7 @@ fn prompt_context(
     Ok((lines.join("\n"), devices.join("\n"), work.join("\n")))
 }
 
-fn sha256_hex(value: &[u8]) -> String {
+pub(crate) fn sha256_hex(value: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let digest: [u8; 32] = Sha256::digest(value).into();

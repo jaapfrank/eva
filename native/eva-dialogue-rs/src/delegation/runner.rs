@@ -28,6 +28,16 @@ fn delegation_limits<'p>(grant: &Obj<'p>, actual: &Obj<'p>, request: bool) -> Py
                 return exhausted(py, "background model budget exceeded");
             }
         }
+        let n = actual.getattr("model_attempts")?;
+        let responses = default_attr(grant, "maximum_completed_model_responses")?;
+        let input = actual.getattr("input_tokens")?;
+        let output = actual.getattr("output_tokens")?;
+        let total = default_attr(grant, "maximum_total_tokens")?;
+        if (!responses.is_none() && !n.is_none() && n.gt(responses)?)
+            || (!total.is_none() && !input.is_none() && !output.is_none() && input.add(output)?.gt(total)?)
+        {
+            return exhausted(py, "background model budget exceeded");
+        }
         return Ok(None);
     }
     let measurement = actual.getattr("measurement")?;
@@ -37,16 +47,32 @@ fn delegation_limits<'p>(grant: &Obj<'p>, actual: &Obj<'p>, request: bool) -> Py
         0_i64.into_pyobject(py)?.into_any()
     };
     if measurement.eq("partial")? || used.is_none() {
-        return Err(PyErr::from_value(py.import(RUNNER)?.getattr("ConversationModelUsageError")?.call(
-            ("background model output usage is incomplete",),
-            Some(&dict!(py,"model_usage"=>actual)),
-        )?));
+        return Err(PyErr::from_value(
+            py.import(RUNNER)?.getattr("ConversationModelUsageError")?.call(
+                ("background model output usage is incomplete",),
+                Some(&dict!(py,"model_usage"=>actual)),
+            )?,
+        ));
     }
     let inputs = actual.getattr("input_tokens")?;
     if !inputs.is_none() && inputs.ge(grant.getattr("maximum_input_tokens")?)? {
         return exhausted(py, "background model input budget exhausted");
     }
-    let remaining = grant.getattr("maximum_output_tokens")?.sub(used)?;
+    let attempts = actual.getattr("model_attempts")?;
+    if !attempts.is_none()
+        && (attempts.ge(grant.getattr("maximum_model_runs")?)?
+            || at_capacity(grant, "maximum_completed_model_responses", &attempts)?)
+    {
+        return exhausted(py, "background model response budget exhausted");
+    }
+    let mut remaining = grant.getattr("maximum_output_tokens")?.sub(&used)?;
+    let total = default_attr(grant, "maximum_total_tokens")?;
+    if !total.is_none() && !inputs.is_none() {
+        let shared = total.sub(inputs)?.sub(used)?;
+        if shared.lt(&remaining)? {
+            remaining = shared
+        }
+    }
     if remaining.le(0)? {
         return exhausted(py, "background model output budget exhausted");
     }
@@ -55,7 +81,9 @@ fn delegation_limits<'p>(grant: &Obj<'p>, actual: &Obj<'p>, request: bool) -> Py
 #[pyfunction]
 fn delegation_usage<'p>(actual: &Obj<'p>, tools: &Obj<'p>) -> PyResult<Obj<'p>> {
     let py = actual.py();
-    let result = py.import("eva.contracts.delegated_work")?.getattr("DelegatedWorkUsage")?;
+    let result = py
+        .import("eva.contracts.delegated_work")?
+        .getattr("DelegatedWorkUsage")?;
     if actual.getattr("measurement")?.eq("unmeasured")? {
         return result.call_method0("unmeasured");
     }
@@ -85,7 +113,12 @@ fn delegation_budget(grant: &Obj<'_>, actual: &Obj<'_>, args: &Obj<'_>) -> PyRes
         let maximum = grant.getattr(format!("maximum_{field}"))?;
         let amount = actual.getattr(key)?;
         let left = if measured {
-            Some(maximum.extract::<i128>()?.saturating_sub(amount.extract()?).max(0))
+            Some(
+                maximum
+                    .extract::<i128>()?
+                    .saturating_sub(amount.extract()?)
+                    .max(0),
+            )
         } else {
             None
         };
@@ -114,15 +147,19 @@ fn delegation_budget(grant: &Obj<'_>, actual: &Obj<'_>, args: &Obj<'_>) -> PyRes
     }
     remaining.set_item("wall_seconds", args.get_item("remaining_wall_seconds")?)?;
     let rounds = if measured {
-        Some(grant.getattr("maximum_completed_model_responses")?.sub(actual.getattr("model_attempts")?)?)
+        Some(
+            grant
+                .getattr("maximum_completed_model_responses")?
+                .sub(actual.getattr("model_attempts")?)?,
+        )
     } else {
         None
     };
-    let projection = py
-        .import("eva.adapters.connectors.delegated_completion")?
-        .call_method1("completion_capacity", (&remaining, args.get_item("receipts")?, rounds))?;
+    let headroom = rounds.unwrap_or_else(|| py.None().into_bound(py));
+    let (projection, guidance) =
+        crate::evidence::completion_capacity(&remaining, &args.get_item("receipts")?, &headroom)?;
     let context = dict!(py,"measurement"=>measurement,"limits"=>limits,"used"=>used,"remaining"=>remaining);
-    context.call_method1("update", (projection.get_item(0)?,))?;
+    context.call_method1("update", (projection,))?;
     let clock = args.get_item("observed_at")?;
     if !clock.is_none() {
         if !aware(&clock)? {
@@ -132,8 +169,9 @@ fn delegation_budget(grant: &Obj<'_>, actual: &Obj<'_>, args: &Obj<'_>) -> PyRes
         context.set_item("source_message_timestamp_is_historical", true)?;
     }
     let body =
-        py.import("json")?.call_method("dumps", (context,), Some(&dict!(py,"separators"=>(",",":"))))?;
-    Ok(format!("Resterend budget van deze poging (null = onbekend, deelmeting is onvolledig): {body} {}Elke modelcall betaalt eerdere context en toolresultaten opnieuw. Haal alleen noodzakelijke gegevens op. Reserveer een call voor het eindantwoord. wall_seconds bij responsstart omvat denken, uitvoering, opslaan, teruglezen en opleveren. Rond af zodra het bewijs volstaat. Sla geen controle over. Past essentieel werk niet, bewaar de voortgang zonder voltooiing te claimen of mandaat, deadline of budget te verruimen.",projection.get_item(1)?))
+        py.import("json")?
+            .call_method("dumps", (context,), Some(&dict!(py,"separators"=>(",",":"))))?;
+    Ok(format!("Resterend budget van deze poging (null = onbekend, deelmeting is onvolledig): {body} {}Elke modelcall betaalt eerdere context en toolresultaten opnieuw. Haal alleen noodzakelijke gegevens op. Reserveer een call voor het eindantwoord. wall_seconds bij responsstart omvat denken, uitvoering, opslaan, teruglezen en opleveren. Rond af zodra het bewijs volstaat. Sla geen controle over. Past essentieel werk niet, bewaar de voortgang zonder voltooiing te claimen of mandaat, deadline of budget te verruimen.",guidance))
 }
 #[pyfunction]
 fn delegation_memory_scope<'p>(source: &Obj<'p>) -> PyResult<Dict<'p>> {
@@ -149,7 +187,10 @@ fn delegation_memory_scope<'p>(source: &Obj<'p>) -> PyResult<Dict<'p>> {
             }
             let observation = source.getattr("observation_binding")?;
             if !observation.is_none() {
-                value.set_item("observation_binding_sha256", observation.getattr("binding_sha256")?)?
+                value.set_item(
+                    "observation_binding_sha256",
+                    observation.getattr("binding_sha256")?,
+                )?
             }
             Ok(value)
         }
@@ -165,24 +206,35 @@ fn delegation_query(memory: &Obj<'_>, query: &Obj<'_>) -> PyResult<String> {
     let py = memory.py();
     let source = memory.getattr("_source")?;
     let msg = "background memory query differs from its source";
-    for k in ["tenant_id", "installation_id", "principal_id", "audience", "conversation_id", "project_id"] {
+    for k in [
+        "tenant_id",
+        "installation_id",
+        "principal_id",
+        "audience",
+        "conversation_id",
+        "project_id",
+    ] {
         if query.getattr(k)?.ne(source.getattr(k)?)? {
             return conflict(py, msg);
         }
     }
-    if query.getattr("subject_ids")?.ne((source.getattr("principal_id")?,))?
+    if query
+        .getattr("subject_ids")?
+        .ne((source.getattr("principal_id")?,))?
         || query.getattr("scope")?.ne(memory.getattr("_scope")?)?
         || query.getattr("query_purpose")?.ne("conversation_reply")?
     {
         return conflict(py, msg);
     }
     let task = memory.getattr("_task")?.extract::<String>()?;
-    let bound =
-        py.import("eva.application.background_execution")?.call_method1("independent_task", (&source,))?;
+    let bound = py
+        .import("eva.application.background_execution")?
+        .call_method1("independent_task", (&source,))?;
     let original = source.getattr("text")?;
     let raw = query.getattr("query_text")?;
     let mut text = if bound.is_truthy()? {
-        raw.call_method1("replace", (&original, &bound))?.extract::<String>()?
+        raw.call_method1("replace", (&original, &bound))?
+            .extract::<String>()?
     } else {
         raw.extract()?
     };
@@ -237,7 +289,71 @@ fn delegation_proposal(receipts: &Obj<'_>) -> PyResult<bool> {
     }
     Ok(false)
 }
+fn at_capacity(grant: &Obj<'_>, field: &str, current: &Obj<'_>) -> PyResult<bool> {
+    let limit = default_attr(grant, field)?;
+    Ok(!limit.is_none() && current.ge(limit)?)
+}
+
+// A completed reply is valid exactly at its ceiling. Reserve room only when
+// the worker needs another round, using the current journal, not prompt text.
+#[pyfunction]
+fn delegation_continuation_budget(
+    grant: &Obj<'_>,
+    actual: &Obj<'_>,
+    actions: &Obj<'_>,
+    kind: &str,
+) -> PyResult<bool> {
+    let py = grant.py();
+    let attempts = actual.getattr("model_attempts")?;
+    let input = actual.getattr("input_tokens")?;
+    let output = actual.getattr("output_tokens")?;
+    let blocked = kind == "blocked";
+    if actual.getattr("measurement")?.ne("measured")?
+        || attempts.is_none()
+        || input.is_none()
+        || output.is_none()
+    {
+        if blocked {
+            return Ok(false);
+        }
+        return failure(
+            py,
+            RUNNER,
+            "_UnfinishedWorkPlan",
+            "remaining attempt usage is not measured",
+        );
+    }
+    let (rounds, tools, msg) = match kind {
+        "blocked" => (3, 2, "task plan contains a recorded blocker"),
+        "website" => (1, 0, "remaining attempt budget cannot recover hidden answer"),
+        "rejection" => (1, 1, "remaining attempt budget cannot recover invalid tool call"),
+        "continue" => (1, 1, "remaining attempt budget cannot continue the plan"),
+        _ => return invalid("unknown continuation budget"),
+    };
+    let before_last = attempts.add(rounds - 1)?;
+    let exhausted_tools = tools > 0
+        && actions
+            .getattr("calls")?
+            .extract::<u64>()?
+            .max(actions.getattr("dispatches")?.extract::<u64>()?)
+            .saturating_add(tools)
+            > grant.getattr("maximum_tool_calls")?.extract::<u64>()?;
+    if exhausted_tools
+        || before_last.ge(grant.getattr("maximum_model_runs")?)?
+        || at_capacity(grant, "maximum_completed_model_responses", &before_last)?
+        || input.ge(grant.getattr("maximum_input_tokens")?)?
+        || output.ge(grant.getattr("maximum_output_tokens")?)?
+        || at_capacity(grant, "maximum_total_tokens", &input.add(output)?)?
+    {
+        if blocked {
+            return Ok(false);
+        }
+        return exhausted(py, msg);
+    }
+    Ok(true)
+}
 register!(
+    delegation_continuation_budget,
     delegation_limits,
     delegation_usage,
     delegation_budget,

@@ -12,7 +12,6 @@ from eva.adapters.local_tokenizer import native_text
 from eva.application.conversation import ConversationConflict, ConversationToolPreparation, ConversationActionInputRejected
 from eva.application.cancellation import run_cancellable, run_in_cancellation_thread
 from eva.application.initiative_execution import require_initiative_context
-from eva.application.orchestration import ToolDispatchResult, ToolProofObservation
 from eva.contracts.canonical_json import canonical_sha256
 
 
@@ -101,8 +100,18 @@ class NativeResearchTool:
         self.validate_arguments = validate_arguments
 
     @staticmethod
-    def _mode(arguments):
-        return {"research_mode": arguments["research_mode"]} if "research_mode" in arguments else {}
+    def _query(arguments):
+        query = {"question": arguments["question"], "options": tuple(arguments["options"])}
+        if "research_mode" in arguments:
+            query["research_mode"] = arguments["research_mode"]
+        return query
+
+    @staticmethod
+    def _recovery(events, **evidence):
+        return {"evidence": {**evidence, "admission_sha256": events[0].payload_sha256,
+            "terminal_event_sha256": events[-1].payload_sha256,
+            "event_chain_sha256": canonical_sha256([
+                {"type": event.event_type, "payload_sha256": event.payload_sha256} for event in events])}}
 
     async def prepare(self, turn, call):
         if require_initiative_context(turn) is None or call.name not in self.action_names:
@@ -182,13 +191,9 @@ class NativeResearchTool:
                 return None
         except (ConversationConflict, ConversationActionInputRejected, KeyError, TypeError, ValueError, AttributeError):
             return None
-        return {"evidence": {"source": "native_research_explicit_owner_resume",
-            "operation_kind": "read", "provider_execution": "unknown",
-            "artifact_status": "no_recorded_artifact", "prior_usage": "unknown_or_partial",
-            "resume_binding": binding, "admission_sha256": events[0].payload_sha256,
-            "terminal_event_sha256": events[-1].payload_sha256,
-            "event_chain_sha256": canonical_sha256([
-                {"type": event.event_type, "payload_sha256": event.payload_sha256} for event in events])}}
+        return self._recovery(events, source="native_research_explicit_owner_resume",
+            operation_kind="read", provider_execution="unknown", artifact_status="no_recorded_artifact",
+            prior_usage="unknown_or_partial", resume_binding=binding)
 
     def _configuration_sha256(self):
         return self.research.research_configuration_sha256()
@@ -198,8 +203,7 @@ class NativeResearchTool:
             validate_public_projection(arguments)
 
     def _preparation(self, arguments, review):
-        envelope = self.research.research_request_payload(
-            question=arguments["question"], options=tuple(arguments["options"]), **self._mode(arguments))
+        envelope = self.research.research_request_payload(**self._query(arguments))
         envelope_hash = canonical_sha256(envelope)
         return ConversationToolPreparation(
             tool_name=self.tool_name, arguments=arguments,
@@ -222,16 +226,9 @@ class NativeResearchTool:
                 or request.observation_tool_name != self.tool_name
                 or request.arguments != request.observation_arguments
                 or request.expected_proof != {"provider_envelope_sha256": canonical_sha256(
-                    self.research.research_request_payload(question=request.arguments["question"],
-                        options=tuple(request.arguments["options"]), **self._mode(request.arguments)))}
+                    self.research.research_request_payload(**self._query(request.arguments)))}
                 or request.tool_configuration_sha256 != self._configuration_sha256()):
             raise ConversationConflict("native research configuration or request binding differs")
-
-    @staticmethod
-    def _request_hash(request):
-        return canonical_sha256({"operation_id": request.operation_id,
-            "configuration_sha256": request.tool_configuration_sha256,
-            "arguments": request.arguments})
 
     async def execute(self, request):
         self._check(request)
@@ -240,9 +237,8 @@ class NativeResearchTool:
         try:
             artifact = await run_cancellable(lambda: run_in_cancellation_thread(
                 lambda: self.research.research_current_options(
-                    question=request.arguments["question"], title=request.arguments["title"],
-                    options=tuple(request.arguments["options"]),
-                    researched_at=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"), **self._mode(request.arguments))))
+                    title=request.arguments["title"], **self._query(request.arguments),
+                    researched_at=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"))))
         except ResearchSourceCoverageError as error:
             usage = error.model_usage
             if (usage is None or usage.measurement != "measured" or usage.model_attempts != 1
@@ -252,60 +248,13 @@ class NativeResearchTool:
             # accepted; allow a different authorized reader, never replay here.
             failure = {"code": "required_source_missing", "required_source": error.required_source,
                        "model_usage": usage.to_wire(), "provider_completed": True}
-            digest = canonical_sha256(failure)
-            return ToolDispatchResult(True, digest, {"research_read_error": failure,
-                "request_sha256": self._request_hash(request), "read_error_sha256": digest})
-        output = {"title": artifact.title, "question": artifact.question,
-            "content": artifact.content, "content_sha256": artifact.content_sha256,
-            "provider": artifact.provider, "researched_at": artifact.researched_at,
-            "sources": [{"title": s.title, "url": s.url} for s in artifact.sources],
-            "model_usage": artifact.usage.to_wire(),
-            "verification_scope": "research_artifact_only",
-            "source_coverage": "cited_topic_sources" if request.arguments.get("research_mode") == "topic" else "named_options",
-            "semantic_claims_independently_verified": False}
-        if (artifact.question != request.arguments["question"]
-                or artifact.title != request.arguments["title"]
-                or hashlib.sha256(artifact.content.encode()).hexdigest() != artifact.content_sha256):
-            raise ConversationConflict("research artifact differs from its admitted request")
-        digest = canonical_sha256(output)
-        return ToolDispatchResult(True, digest, {"research_artifact": output,
-            "request_sha256": self._request_hash(request), "artifact_sha256": digest})
+            return native_text().model_research_dispatch(request, None, failure)
+        return native_text().model_research_dispatch(request, artifact, None)
 
     async def observe(self, request, dispatch):
-        # No research/model/network call here, including after interrupted dispatch.
+        # Recovery checks the recorded proof without another provider call.
         self._check(request)
-        if dispatch is None:
-            return ToolProofObservation("conflict", {}, {"outcome": "unknown",
-                "model_usage": {"measurement": "unknown"},
-                "reason": "Research may have started; automatic replay is disabled."})
-        data = dispatch.details
-        failure = data.get("research_read_error")
-        if failure is not None:
-            from eva.application.conversation import ConversationModelUsage
-            if (not dispatch.accepted or not isinstance(failure, dict)
-                    or set(failure) != {"code", "required_source", "model_usage", "provider_completed"}
-                    or failure.get("code") != "required_source_missing"
-                    or failure.get("required_source") not in request.arguments["options"]
-                    or failure.get("provider_completed") is not True
-                    or data.get("request_sha256") != self._request_hash(request)
-                    or data.get("read_error_sha256") != canonical_sha256(failure)
-                    or dispatch.provider_ref != canonical_sha256(failure)):
-                raise ConversationConflict("durable research failure binding differs")
-            usage = ConversationModelUsage.from_wire(failure["model_usage"])
-            if usage.measurement != "measured" or usage.model_attempts != 1:
-                raise ConversationConflict("research failure usage is not one completed response")
-            return ToolProofObservation("conflict", {}, {
-                "source": "public_research_source_read_error", "operation_kind": "read",
-                "provider_completed": True, "external_state_verified": False, "error": failure})
-        output = data.get("research_artifact")
-        if (not dispatch.accepted or not isinstance(output, dict)
-                or data.get("request_sha256") != self._request_hash(request)
-                or data.get("artifact_sha256") != canonical_sha256(output)
-                or dispatch.provider_ref != canonical_sha256(output)):
-            raise ConversationConflict("durable research receipt binding differs")
-        return ToolProofObservation("verified", dict(request.expected_proof), {"observation": output,
-            "artifact_sha256": dispatch.provider_ref,
-            "verification_scope": "research_artifact_only", "external_state_verified": False})
+        return native_text().model_research_observe(request, dispatch)
 
 
 class OwnerResearchContinuationTool(NativeResearchTool):
@@ -362,22 +311,16 @@ class OwnerResearchContinuationTool(NativeResearchTool):
             self._validate_execution_input(arguments)
             if (arguments != raw or "options" not in arguments
                     or checks != {"policy": "ordinary_requested_research"}
-                    or body != self.research.research_request_payload(
-                        question=arguments["question"], options=tuple(arguments["options"]),
-                        **self._mode(arguments))):
+                    or body != self.research.research_request_payload(**self._query(arguments))):
                 return None
         except (ConversationConflict, ConversationActionInputRejected, KeyError, TypeError, ValueError, AttributeError):
             return None
         check_cancellation()
         authorize(turn)
-        return {"evidence": {"source": "public_research_source_read_error",
-            "operation_kind": "read", "provider_completed": True, "external_state_verified": False,
-            "error": {"code": "research_response_output_rejected", "model_usage": usage.to_wire(),
-                "error_fingerprint": output_error, "artifact_status": "no_recorded_artifact"},
-            "admission_sha256": events[0].payload_sha256,
-            "terminal_event_sha256": events[-1].payload_sha256,
-            "event_chain_sha256": canonical_sha256([
-                {"type": event.event_type, "payload_sha256": event.payload_sha256} for event in events])}}
+        return self._recovery(events, source="public_research_source_read_error", operation_kind="read",
+            provider_completed=True, external_state_verified=False,
+            error={"code": "research_response_output_rejected", "model_usage": usage.to_wire(),
+                   "error_fingerprint": output_error, "artifact_status": "no_recorded_artifact"})
 
     def _configuration_sha256(self):
         return canonical_sha256({"research": super()._configuration_sha256(),

@@ -149,9 +149,9 @@ class OptionalConversationModel:
             pass
 
     def _run_configured_connection(self, identifier: str, turn, *args, selected: bool = False, **kwargs):
+        check_cancellation()
         from eva.adapters.model.optional_backends import OptionalBackend
 
-        check_cancellation()
         configured_model = copy(self.baseline)
         configured_model._model_backend = OptionalBackend(
             self.control.settings,
@@ -559,12 +559,13 @@ class OptionalModelProviders:
         from eva.operations.installer_secret_store import InstallerSecretStoreError
 
         try:
-            identifier = self.settings.read()["selected_id"]
+            state = self.settings.read(verify_selected=True)
+            identifier = state["selected_id"]
             if identifier is None:
                 return None
             if not isinstance(identifier, str):
                 return ConversationCredentialStatus(False, "invalid")
-            row, _ = self.settings.connection(identifier, selected=True)
+            row = state["connections"][identifier]
             if row["check_state"] != "ready" or self.budget_blocked(row):
                 return ConversationCredentialStatus(False, "invalid")
         except (InstallerSecretStoreError, KeyError, OSError, RuntimeError, ValueError):
@@ -574,7 +575,7 @@ class OptionalModelProviders:
     def status(self):
         state = self.settings.read()
         default = self.baseline.credential_status()
-        base_cd = self.cooldown_remaining(_BASELINE_COOLDOWN_KEY)
+        installed = {name: importlib.util.find_spec(name) is not None for name in ("openai", "anthropic")}
         return {
             "contract": "EvaModelProviders/v1",
             "scope": "private_text_conversations",
@@ -583,7 +584,7 @@ class OptionalModelProviders:
                 "label": "Bestaande ChatGPT-verbinding",
                 "ready": default.ready,
                 "state": default.state,
-                "cooldown_remaining_seconds": base_cd,
+                "cooldown_remaining_seconds": self.cooldown_remaining(_BASELINE_COOLDOWN_KEY),
             },
             "connections": [
                 {k: v for k, v in row.items() if k != "workspace_id"}
@@ -598,7 +599,7 @@ class OptionalModelProviders:
                 {
                     "kind": kind,
                     "label": label,
-                    "installed": importlib.util.find_spec(module) is not None,
+                    "installed": installed[module],
                 }
                 for kind, label, module in [
                     ("gemini", "Google Gemini (Cloud API)", "openai"),
@@ -615,12 +616,11 @@ class OptionalModelProviders:
         }
 
     def check(self, identifier, *, admission_check=None):
+        self.require_budget(identifier)
         from typing import Literal
         from pydantic import BaseModel
         from pydantic_ai import Agent, ToolOutput
         from eva.adapters.model.optional_backends import OptionalBackend
-
-        self.require_budget(identifier)
 
         class Confirmation(BaseModel):
             echoed: Literal["eva-provider-check"]

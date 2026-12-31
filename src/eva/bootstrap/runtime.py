@@ -24,7 +24,10 @@ from eva.adapters.postgres.conversation_actions import (
     PostgresConversationActions,
     PostgresPersonalInterestStore,
 )
-from eva.adapters.postgres.connection import sqlalchemy_postgres_dsn
+from eva.adapters.postgres.connection import (
+    create_runtime_engine,
+    sqlalchemy_postgres_dsn as sqlalchemy_postgres_dsn,  # Used by the component work producer.
+)
 from eva.adapters.postgres.conversation_journal import PostgresConversationJournal
 from eva.adapters.postgres.memory_outbox import PostgresMemoryOutbox
 from eva.adapters.postgres.runtime_resource_usage import (
@@ -86,7 +89,7 @@ from eva.application.people_memory_overview import (
 )
 from eva.contracts.workboard import WorkBoard
 from eva.application.telegram_group_consent import TelegramGroupConsentStorePort
-from eva.application.telegram_ingress import TelegramPrincipalBindings
+from eva.application.telegram_ingress import TelegramPrincipalBindings, private_memory_target
 from eva.application.durable_goals import DurableGoalSpec, DurableGoalState
 from eva.application.memory_background import HindsightColdPathWorker
 from eva.application.personal_interests import PersonalInterestWorker
@@ -385,37 +388,10 @@ class PostgresHindsightMemoryRuntime:
             raise RuntimeError("owner memory sources unavailable")
         bindings = (self._telegram_principal_bindings if self._telegram_principal_bindings_loader is None
                     else self._telegram_principal_bindings_loader())
-        target_owner = self._dashboard_owner_principal_id
-        target_binding = self._dashboard_principal_binding_id
-        owner_alias = (
-            None
-            if bindings is None
-            else bindings.private_bridge_principal(
-                principal_id=str(target_owner),
-                principal_binding_id=target_binding,
-            )
-        )
-        if principal_id and principal_id not in {str(target_owner), owner_alias}:
-            matched_b = (
-                None
-                if bindings is None
-                else next(
-                    (
-                        b
-                        for b in bindings._by_user.values()
-                        if (b.principal_id == principal_id or f"telegram:{b.telegram_user_id}" == principal_id)
-                        and b.principal_binding_id is not None
-                    ),
-                    None,
-                )
-            )
-            if matched_b is None:
-                raise LookupError("private memory principal is not bound")
-            try:
-                target_owner = UUID(matched_b.principal_id)
-                target_binding = UUID(matched_b.principal_binding_id)
-            except ValueError as exc:
-                raise LookupError("private memory principal binding is invalid") from exc
+        target_owner, target_binding = private_memory_target(
+            str(self._dashboard_owner_principal_id) if principal_id is None else principal_id,
+            owner=self._dashboard_owner_principal_id, binding=self._dashboard_principal_binding_id,
+            bindings=bindings)
         return PostgresOwnerMemorySources(
             self._engine, tenant_id=self._runtime_tenant_id,
             installation_id=self._runtime_installation_id,
@@ -766,14 +742,7 @@ def create_runtime_app() -> FastAPI:
 
     cat_env = preboot_sync_gateway_catalog_from_env()
     settings = RuntimeSettings.from_environment()
-    engine = sa.create_engine(
-        sqlalchemy_postgres_dsn(settings.database_dsn),
-        pool_pre_ping=True,
-        connect_args={
-            "prepare_threshold": None,
-            "options": "-c plan_cache_mode=force_custom_plan -c timezone=UTC",
-        },
-    )
+    engine = create_runtime_engine(settings.database_dsn, utc=True)
     try:
         require_restore_activation(engine)
         require_timeline_schema(engine, runtime=True)

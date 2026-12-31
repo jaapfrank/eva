@@ -95,6 +95,12 @@ def encode_connector_result(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
 
 
+def source_response(observation, *, legacy=False):
+    """Expose the same bounded fields to current views and historical validators."""
+    keys = LEGACY_SOURCE_RESPONSE_FIELDS if legacy else SOURCE_RESPONSE_FIELDS
+    return {key: observation[key] for key in keys if key in observation}
+
+
 def retained_source_navigation(observation):
     """Expose only bounded navigation already bound by the original receipt.
 
@@ -240,6 +246,6 @@ def ancestor_action_presentation(receipt, projection, *, compact_reader=False):
     for key in ("result", "inventory"):
         observation = receipt.output.get(key)
         if isinstance(observation, dict):
-            output["source_response"] = {k: observation[k] for k in SOURCE_RESPONSE_FIELDS if k in observation}
+            output["source_response"] = source_response(observation)
     return arguments, output
 

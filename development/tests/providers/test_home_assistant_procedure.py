@@ -468,3 +468,24 @@ def test_fixed_camera_runner_accepts_only_supported_operations(tmp_path, source,
         assert json.loads(result.stdout) == {"action": "none", "reason": "no_faces", "version": "1"}
     else:
         assert result.returncode != 0 and not result.stdout
+
+
+def test_batch_child_cannot_expire_during_health_read(tmp_path, monkeypatch):
+    p, wrapped, now, inputs, output, _ = configured(tmp_path, monkeypatch)
+    clock = frozen_clock(monkeypatch, now)
+    child = camera_child(wrapped, now, age=2)
+    output_for_child(output, child)
+    batch = store_shaped_batch(p, [sensor_child(now), child])
+    context = p(batch, now=now)
+    assert context is not None
+    original = p._binding
+
+    def slow_health(observation):
+        binding = original(observation)
+        clock[0] += timedelta(seconds=28)
+        return binding
+
+    monkeypatch.setattr(p, "_binding", slow_health)
+    with pytest.raises(ValueError, match="selection changed or expired"):
+        p.validate_current(context)
+    assert len(inputs) == 1

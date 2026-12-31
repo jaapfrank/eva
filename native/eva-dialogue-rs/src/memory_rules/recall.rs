@@ -159,16 +159,16 @@ fn ranked<'p>(batches: &Obj<'p>) -> PyResult<Vec<Candidate<'p>>> {
     Ok(rows)
 }
 
-fn allowed_subject(
-    owner: &Obj<'_>,
-    query: &Obj<'_>,
-    audience: &Obj<'_>,
-    private: &Obj<'_>,
-    subject: &Obj<'_>,
-    data: &Obj<'_>,
+/// Validate each row's provenance even if another row shares its consent.
+fn source_reference<'p>(
+    query: &Obj<'p>,
+    audience: &Obj<'p>,
+    private: &Obj<'p>,
+    subject: &Obj<'p>,
+    data: &Obj<'p>,
     kind: &str,
-) -> PyResult<bool> {
-    let py = owner.py();
+) -> PyResult<Option<Obj<'p>>> {
+    let py = query.py();
     let returned_kind = get(data, "audience_kind")?;
     match kind {
         "telegram_group" => {
@@ -218,12 +218,24 @@ fn allowed_subject(
                     return scope_error(py, "private alias source authority differs");
                 }
             }
-            return Ok(true);
+            return Ok(None);
         }
     }
-    owner
-        .call_method1("_active_source_consent", (audience, subject, get(data, "consent_operation_id")?))?
-        .is_truthy()
+    let (class, field, error) = if kind == "telegram_group" {
+        ("TelegramGroupConsentReference", "group_chat_id", "Hindsight group memory has invalid consent metadata")
+    } else {
+        ("HouseholdConsentReference", "household_id", "Hindsight household memory lacks exact mandate")
+    };
+    let args = (subject, audience.getattr(field)?, get(data, "consent_operation_id")?);
+    match py.import(HINDSIGHT)?.call_method1(class, args) {
+        Ok(reference) => Ok(Some(reference)),
+        Err(err) if err.is_instance_of::<pyo3::exceptions::PyValueError>(py) => scope_error(py, error),
+        Err(err) => Err(err),
+    }
+}
+
+fn active(owner: &Obj<'_>, audience: &Obj<'_>, reference: &Obj<'_>) -> PyResult<bool> {
+    owner.call_method1("_active_reference", (audience, reference.getattr("principal_id")?))?.eq(reference)
 }
 
 #[pyfunction]
@@ -260,8 +272,13 @@ fn memory_recall_presence<'p>(
             }
         }
     }
+    // Confine a decision to consecutive rows in this one post-HTTP result.
+    // Never use the caller's pre-read permission as source permission.
+    let mut last: Option<(Obj<'p>, bool)> = None;
+    let grants = shared.then(|| PyDict::new(py));
     let mut chars = 0;
     for row in &rows {
+        let previous = last.take();
         let raw = &row.raw;
         let raw_kind = get(raw, "type")?;
         let memory_type = if raw_kind.is_truthy()? { raw_kind.extract::<&str>().unwrap_or("") } else { "world" };
@@ -315,9 +332,7 @@ fn memory_recall_presence<'p>(
         }
         chars += size;
         let subject = data.call_method1("get", ("principal_id", query.getattr("principal_id")?))?;
-        if !allowed_subject(owner, query, &audience, private, &subject, &data, &kind)? {
-            continue;
-        }
+        let reference = source_reference(query, &audience, private, &subject, &data, &kind)?;
         let project = data.call_method1("get", ("project_id", get(raw, "_eva_memory_project_id")?))?;
         if !project.is_none() && project.ne(query.getattr("project_id")?)? {
             continue;
@@ -329,6 +344,17 @@ fn memory_recall_presence<'p>(
         let privacy = data.call_method1("get", ("privacy_class", "internal"))?;
         if !query.getattr("allowed_privacy_classes")?.contains(privacy)? {
             continue;
+        }
+        if let (Some(grants), Some(reference)) = (&grants, reference) {
+            let allowed = match previous {
+                Some((grant, allowed)) if grant.eq(&reference)? => allowed,
+                _ => active(owner, &audience, &reference)?,
+            };
+            last = Some((reference.clone(), allowed));
+            if !allowed {
+                continue;
+            }
+            grants.set_item(reference, ())?;
         }
         let trust = if memory_type == "observation" {
             "model_inference_unconfirmed".to_owned()
@@ -352,9 +378,6 @@ fn memory_recall_presence<'p>(
             break;
         }
     }
-    if kind == "household" && !owner.call_method1("_household_admitted", (&audience,))?.is_truthy()? {
-        return owner.call_method1("_empty_presence", (query,));
-    }
     let api = py.import(HINDSIGHT)?;
     let kwargs = PyDict::new(py);
     kwargs.set_item("projection_version", api.getattr("_PROJECTION_VERSION")?)?;
@@ -368,12 +391,40 @@ fn memory_recall_presence<'p>(
         owner.call_method1("_recall_style_mirror", (plan.get_item(3)?, query.getattr("principal_id")?))?
     };
     let memory = api.call_method1("PresenceMemory", (&recall, confirmed.to_tuple(), style))?;
-    if private.ne(owner.call_method1("_private_recall_principals", (query,))?)? {
+    if !shared && private.ne(owner.call_method1("_private_recall_principals", (query,))?)? {
         return owner.call_method1("_empty_presence", (query,));
     }
-    if api.getattr("_LOGGER")?.call_method1("isEnabledFor", (py.import("logging")?.getattr("INFO")?,))?.is_truthy()? {
+    let logging = api.getattr("_LOGGER")?.call_method1("isEnabledFor", (py.import("logging")?.getattr("INFO")?,))?.is_truthy()?;
+    if logging {
         let results = PyList::new(py, rows.iter().map(|row| &row.raw))?;
         owner.call_method1("_log_selection", (query, results, recall))?;
     }
-    crate::retention::retention_presence(py, owner, query, &memory)
+    // Fresh shared rows contain no private journal fields. Avoid copying and
+    // rewriting every fact as a private source when there is no other projection.
+    let development = !owner.getattr("_development_projection")?.is_none();
+    let current = if shared && !development {
+        memory
+    } else {
+        crate::retention::retention_presence(py, owner, query, &memory)?
+    };
+    if let Some(grants) = grants {
+        // Revalidate after optional callbacks, other principals' I/O and before
+        // publishing. Include the requesting grant even for another author's facts.
+        let household = kind == "household";
+        let caller = audience.getattr(if household { "household_consent_ref" } else { "consent_ref" })?;
+        let callbacks = logging || development;
+        if household || !grants.is_empty() {
+            grants.set_item(&caller, ())?;
+        }
+        for (reference, _) in grants.iter() {
+            let just_checked = matches!(&last, Some((previous, true)) if previous.eq(&reference)?);
+            if !just_checked || callbacks || (household && caller.eq(&reference)?) {
+                last = None;
+                if !active(owner, &audience, &reference)? {
+                    return owner.call_method1("_empty_presence", (query,));
+                }
+            }
+        }
+    }
+    Ok(current)
 }

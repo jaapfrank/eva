@@ -1,5 +1,6 @@
 //! Snapshot-bound Home Assistant discovery. Only explicitly public fields leave the registry.
 mod ambient;
+mod inventory_question;
 use super::relevance::folded;
 use pyo3::{exceptions::{PyRuntimeError, PyValueError}, prelude::*};
 use pyo3::types::{PyDict, PyFloat, PyInt, PyList, PyString};
@@ -17,6 +18,8 @@ macro_rules! row {
         d
     }};
 }
+
+mod devices;
 
 fn field<'p>(d: &Map<'p>, k: &str) -> PyResult<Obj<'p>> {
     Ok(d.get_item(k)?.unwrap_or_else(|| d.py().None().into_bound(d.py())))
@@ -516,6 +519,8 @@ fn runtime_settings<'p>(py: Python<'p>, raw: &str, mode: &str) -> PyResult<Map<'
 pub(super) fn register(m: &Bound<'_,PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(runtime_settings, m)?)?;
     ambient::register(m)?;
+    devices::register(m)?;
+    inventory_question::register(m)?;
     m.add_function(wrap_pyfunction!(ha_inventory,m)?)?;
     m.add_function(wrap_pyfunction!(ha_inventory_query,m)?)?;
     m.add_function(wrap_pyfunction!(ha_inventory_validate,m)?)?;

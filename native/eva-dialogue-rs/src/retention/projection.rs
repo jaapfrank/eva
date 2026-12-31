@@ -32,6 +32,12 @@ fn yes(value: &Obj<'_>) -> PyResult<bool> {
     Ok(value.is_instance_of::<PyBool>() && value.is_truthy()?)
 }
 
+fn admitted(owner: &Obj<'_>, audience: &Obj<'_>, reference: &Obj<'_>) -> PyResult<bool> {
+    Ok(!reference.is_none()
+        && owner.call_method1("_active_reference", (audience, audience.getattr("principal_id")?))?
+            .eq(reference)?)
+}
+
 #[pyfunction]
 fn retention_item<'p>(
     py: Python<'p>,
@@ -53,18 +59,19 @@ fn retention_item<'p>(
         metadata.set_item("audience_id", a.getattr("audience_id")?)?;
         metadata.set_item("audience_kind", &kind)?;
         if kind.eq("household")? {
-            if !owner.call_method1("_household_admitted", (&a,))?.is_truthy()? {
+            let reference = a.getattr("household_consent_ref")?;
+            if !admitted(owner, &a, &reference)? {
                 return scope(py, "household memory mandate is not active and exact");
             }
             let id = a.getattr("household_id")?;
             metadata.set_item("household_id", &id)?;
-            metadata.set_item(
-                "consent_operation_id",
-                a.getattr("household_consent_ref")?.getattr("operation_id")?,
-            )?;
+            metadata.set_item("consent_operation_id", reference.getattr("operation_id")?)?;
             owner.call_method1("_household_tag", (id,))?
         } else {
-            let reference = owner.call_method1("_require_active_group_audience", (&a,))?;
+            let reference = a.getattr("consent_ref")?;
+            if !admitted(owner, &a, &reference)? {
+                return scope(py, "Telegram group memory consent is not active and exact");
+            }
             let chat = a.getattr("group_chat_id")?;
             let prefix = format!("telegram:{chat}:");
             const ERROR: &str = "Telegram group memory document is not bound to its group";
@@ -749,7 +756,7 @@ fn retention_plan<'p>(py: Python<'p>, owner: &Obj<'p>, query: &Obj<'p>) -> PyRes
     let project = query.getattr("project_id")?;
     let permissions = query.getattr("scope")?;
     let tags = if kind.eq("household")? {
-        if !owner.call_method1("_household_admitted", (&audience,))?.is_truthy()? {
+        if !admitted(owner, &audience, &audience.getattr("household_consent_ref")?)? {
             return Ok(None);
         }
         owner.call_method1("_household_tag", (audience.getattr("household_id")?,))?
@@ -764,10 +771,7 @@ fn retention_plan<'p>(py: Python<'p>, owner: &Obj<'p>, query: &Obj<'p>) -> PyRes
         {
             return scope(py, "Telegram group recall is not bound to its group");
         }
-        let args = PyDict::new(py);
-        args.set_item("principal_id", &principal)?;
-        args.set_item("group_chat_id", &group)?;
-        if owner.call_method("_resolve_active_group_reference", (), Some(&args))?.ne(&reference)? {
+        if !admitted(owner, &audience, &reference)? {
             return Ok(None);
         }
         owner.call_method1("_group_tag", (group,))?

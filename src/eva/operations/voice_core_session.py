@@ -33,10 +33,41 @@ def live_choice(state: Mapping[str, Any]) -> dict[str, Any]:
             "transport": spec["transport"], "models": list(REALTIME_MODEL_CATALOG)}
 
 
+def realtime_voice_status(
+    service, state: Mapping[str, Any], codex_status: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Report the selected voice and readiness without exposing any credentials."""
+    from eva.operations.appliance_realtime_voice import VALID_REALTIME_MODELS
+
+    choice = live_choice(state)
+    provider = VALID_REALTIME_MODELS[choice["model"]]["provider"]
+    has_openai = bool(service._find_realtime_api_key("openai"))
+    has_gemini = bool(service._find_realtime_api_key("gemini"))
+    codex_ready = bool(
+        codex_status.get("logged_in")
+        or (service.runtime_root / "model-lease" / "auth.json").is_file()
+    )
+    return {
+        "selected_model": choice["model"],
+        "selected_voice": choice["voice"],
+        "transport": choice["transport"],
+        "ready": (has_openai or codex_ready) if provider == "openai_realtime" else has_gemini,
+        "has_openai_key": has_openai,
+        "has_gemini_key": has_gemini,
+        "codex_webrtc_ready": codex_ready,
+        "wake_word": service._wake_daemon.status(),
+        "models": choice["models"],
+    }
+
+
+def paid_audio_enabled(state: Mapping[str, Any]) -> bool:
+    raw_rt = state.get("realtime_voice")
+    return isinstance(raw_rt, Mapping) and raw_rt.get("allow_paid_audio_api") is True
+
+
 def audio_key(service, kind: str) -> str | None:
     """Only explicit audio opt-in can release a configured provider key."""
-    raw_rt = service._load_state().get("realtime_voice")
-    if not isinstance(raw_rt, Mapping) or raw_rt.get("allow_paid_audio_api") is not True:
+    if not paid_audio_enabled(service._load_state()):
         return None
     if kind not in {"openai", "gemini"}:
         return None
@@ -190,6 +221,20 @@ class CoreTurns:
         self.reader_setup = threading.Lock()
         self.current: str | None = None
         self.expected: tuple[bytes, float] | None = None
+        self._last_voice_scope: tuple[str, str | None] | None = None
+
+    def observe_speaker(self, call, audience: str, member: str | None) -> None:
+        """A speaker change breaks references. This lease tag grants no access."""
+        from eva.operations.spoken_continuation import note_guest_turn
+
+        # Reuse only the server's audience binding for this lease.
+        scope = (audience, member if audience == "household_member" else None)
+        with self.lock:
+            if call.speaker_turn != f"{call.session_id}:{self.current}":
+                return
+            if self._last_voice_scope is not None and scope != self._last_voice_scope:
+                note_guest_turn(call)
+            self._last_voice_scope = scope
 
     def preview(self, turn_id: str) -> None:
         with self.lock:
@@ -262,6 +307,23 @@ def prepare_voice_audio(service, payload: Mapping[str, Any]) -> dict[str, Any]:
 def prepare_voice_turn(service, payload: Mapping[str, Any]) -> dict[str, Any]:
     """Tentative words can only request a transient public calculation."""
     from eva.operations.public_computation import preview_public
+
+    if payload.get("transport_only") is True:
+        # A late handoff can arrive after the final transcript. Its ID is
+        # sufficient to prepare a local reader while the upload completes.
+        from eva.operations.display_stream import prepare
+        from eva.operations.voice_speaker_routing import require_live_microphone
+
+        call, turns = microphone(service._realtime_hub, payload)
+        turn_id = payload.get("turn_id")
+        if (not turns.server_pcm or not turns.bind_speaker_turn or turns.gemini_language
+                or payload.get("handoff") is not True or payload.get("stream_audio") is not True
+                or not isinstance(turn_id, str) or "transcript" in payload):
+            raise InactiveTurn()
+        require_live_microphone(service, call)
+        turns.preview(turn_id)
+        prepare(service, call, turns, turn_id, speculative=True)
+        return {"turn_id": turn_id, "text": None, "preview_complete": True}
 
     call, turns, turn_id, words = _validated_input(service, payload)
     turns.preview(turn_id)
@@ -465,6 +527,7 @@ def negotiate_voice(service, payload: Mapping[str, Any]) -> tuple[bool, dict[str
                     turns.server_pcm = True
                     response["display_pcm"] = True
                 response["stream_preview"] = True
+                response["prepare_transport"] = True
             return live, response
         response["prepare_voice"] = True
         if local:

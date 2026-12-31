@@ -26,15 +26,18 @@ class HouseholdDigitalAuthority:
     def __getattr__(self, name):
         return getattr(self.parent, name)
 
-    def validate_current(self):
+    def _current_settings(self):
         self.parent.validate_current()
         settings = self._settings_loader()
         if settings is None or not settings.api_enabled:
             raise ValueError("household digital work requires the configured HA API")
+        return settings
+
+    def validate_current(self):
+        self._current_settings()
 
     def validate_actor(self, actor):
-        self.validate_current()
-        settings = self._settings_loader()
+        settings = self._current_settings()
         if (actor not in {"household-device:" + value for value in self.policy.devices.values()}
                 or hashlib.sha256(actor.encode()).hexdigest() not in settings.effect_principal_sha256_allowlist):
             raise ValueError("household digital actor lacks HA access")
@@ -57,10 +60,12 @@ class HouseholdDigitalAuthority:
 
 
 def with_household_digital(parent, profile, settings_loader=None):
+    if profile is None:
+        return parent
     from eva.providers.runtime import load_provider_digital_settings
     loader = settings_loader or load_provider_digital_settings
     settings = loader()
-    if profile is None or settings is None or not settings.api_enabled:
+    if settings is None or not settings.api_enabled:
         return parent
     return HouseholdDigitalAuthority(parent, profile, loader)
 

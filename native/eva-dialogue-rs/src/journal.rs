@@ -116,6 +116,7 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(journal_permit, m)?)?;
     m.add_function(wrap_pyfunction!(journal_physical, m)?)?;
     m.add_function(wrap_pyfunction!(journal_plan, m)?)?;
+    m.add_function(wrap_pyfunction!(journal_prepared, m)?)?;
     m.add_function(wrap_pyfunction!(journal_progress, m)?)?;
     m.add_function(wrap_pyfunction!(journal_projection, m)?)?;
     m.add_function(wrap_pyfunction!(journal_read_authority, m)?)?;

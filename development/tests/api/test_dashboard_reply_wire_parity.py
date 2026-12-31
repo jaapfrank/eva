@@ -140,7 +140,7 @@ def test_household_observation_counts_only_a_final_stream_reply(room, failed, tm
     else:
         assert response.json()["contract"] == "EvaInternalGroundedReply/v1"
         observation.record_turn.assert_called_once_with(principal_id="household-shared" if room else "owner-jaap",
-            channel="room" if room else "cockpit", model_usage=ANY, elapsed_ms=ANY)
+            channel="room" if room else "cockpit", model_usage=ANY, elapsed_ms=ANY, used_model=None)
         assert observation.record_turn.call_args.kwargs["elapsed_ms"] >= 0
 
 

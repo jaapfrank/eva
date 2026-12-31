@@ -4,7 +4,7 @@ use super::runner::default_attr;
 use super::*;
 const CHECKS: &str = "eva.adapters.connectors.independent_checks";
 const DISCOVERY: &str = "eva.application.tool_discovery";
-const COMPLETION: &str = "eva.adapters.connectors.delegated_completion";
+use crate::evidence::{completion_read_error, completion_recoverable};
 const SAVE: &str = "save_work_progress";
 
 fn blocked<T>(py: Python<'_>, msg: &str) -> PyResult<T> {
@@ -28,7 +28,11 @@ fn delegation_catalog<'p>(actor: &Obj<'p>) -> PyResult<Dict<'p>> {
             by_name.set_item(key, &tool)?;
         }
     }
-    if !actor.getattr("_allowed")?.call_method1("issubset", (&by_name,))?.is_truthy()? {
+    if !actor
+        .getattr("_allowed")?
+        .call_method1("issubset", (&by_name,))?
+        .is_truthy()?
+    {
         return invalid(msg);
     }
     Ok(by_name)
@@ -44,8 +48,11 @@ fn delegation_names<'p>(actor: &Obj<'p>, turn: &Obj<'p>, final_only: bool) -> Py
             continue;
         }
         let filter = default_attr(&tool, "available_action_names")?;
-        let offered =
-            if filter.is_callable() { filter.call1((turn,))? } else { tool.getattr("action_names")? };
+        let offered = if filter.is_callable() {
+            filter.call1((turn,))?
+        } else {
+            tool.getattr("action_names")?
+        };
         let configured = tool.getattr("action_names")?;
         for name in offered.try_iter()? {
             let key = name?;
@@ -82,14 +89,16 @@ fn delegation_checks(actor: &Obj<'_>, turn: &Obj<'_>, progress: &Obj<'_>) -> PyR
     let receipts = actor.getattr("receipts")?;
     for receipt in receipts.try_iter()? {
         let r = receipt?;
-        if get(&r.getattr("output")?, "status")?.ne("verified")?
-            && !py.import(COMPLETION)?.call_method1("recoverable_completion_context", (r,))?.is_truthy()?
-        {
+        if get(&r.getattr("output")?, "status")?.ne("verified")? && !completion_recoverable(&r)? {
             return Ok(false);
         }
     }
-    let available = py.import("builtins")?.call_method1("set", (delegation_names(actor, turn, false)?,))?;
-    let independent = py.import(CHECKS)?.call_method1("IndependentChecks", (receipts, &available))?;
+    let available = py
+        .import("builtins")?
+        .call_method1("set", (delegation_names(actor, turn, false)?,))?;
+    let independent = py
+        .import(CHECKS)?
+        .call_method1("IndependentChecks", (receipts, &available))?;
     actor.setattr("_independent", &independent)?;
     let names = independent.getattr("names")?;
     if !available.contains(SAVE)? || !names.is_truthy()? {
@@ -107,11 +116,17 @@ fn delegation_checks(actor: &Obj<'_>, turn: &Obj<'_>, progress: &Obj<'_>) -> PyR
 fn selected_steps<'p>(call: &Obj<'p>, blocked: bool) -> PyResult<Bound<'p, PySet>> {
     let py = call.py();
     let selected = PySet::empty(py)?;
-    let steps = call.getattr("arguments")?.call_method1("get", ("steps", PyTuple::empty(py)))?;
+    let steps = call
+        .getattr("arguments")?
+        .call_method1("get", ("steps", PyTuple::empty(py)))?;
     for step in steps.try_iter()? {
         let step = step?;
         let state = get(&step, "state")?;
-        if if blocked { state.eq("blocked")? } else { state.eq("done")? || state.eq("skipped")? } {
+        if if blocked {
+            state.eq("blocked")?
+        } else {
+            state.eq("done")? || state.eq("skipped")?
+        } {
             selected.add(step.get_item("id")?)?;
         }
     }
@@ -141,7 +156,11 @@ fn new_evidence(receipts: &Obj<'_>, call: &Obj<'_>) -> PyResult<()> {
                 continue;
             }
             let newer = PyList::new(py, evidence.iter().rev().cloned())?;
-            if !py.import(RUNNER)?.call_method1("_has_completed_tool_evidence", (newer,))?.is_truthy()? {
+            if !py
+                .import(RUNNER)?
+                .call_method1("_has_completed_tool_evidence", (newer,))?
+                .is_truthy()?
+            {
                 let kw = dict!(py,"prompt"=>"Voor die geblokkeerde stap ontbreekt nog een nieuwe controle. Controleer eerst het resultaat via een toegestane bron of behoud de blokkade.");
                 return Err(PyErr::from_value(
                     py.import(CONVERSATION)?
@@ -154,7 +173,9 @@ fn new_evidence(receipts: &Obj<'_>, call: &Obj<'_>) -> PyResult<()> {
                 return Ok(());
             }
         } else if name.ne("manage_connected_services")?
-            && !discovery.call_method1("archive_receipt", (&receipt,))?.is_truthy()?
+            && !discovery
+                .call_method1("archive_receipt", (&receipt,))?
+                .is_truthy()?
             && !discovery
                 .call_method1("catalog_receipt", (&receipt, ordered.get_slice(0, index)))?
                 .is_truthy()?
@@ -173,7 +194,9 @@ fn delegation_advance(actor: &Obj<'_>, progress: &Obj<'_>, id: &Obj<'_>) -> PyRe
         || get(&last.getattr("output")?, "status")?.ne("verified")?
         || !progress.is_truthy()?
         || get(progress, "work_id")?.ne(id)?
-        || progress.get_item("steps")?.ne(call.getattr("arguments")?.get_item("steps")?)?
+        || progress
+            .get_item("steps")?
+            .ne(call.getattr("arguments")?.get_item("steps")?)?
         || !py
             .import(CHECKS)?
             .call_method1(
@@ -247,7 +270,10 @@ fn physical<'p>(actor: &Obj<'p>, logical: &Obj<'p>) -> PyResult<(Obj<'p>, Option
     }
     let mut slots = actor.getattr("_recovered_slots")?;
     if slots.is_none() {
-        slots = actor.py().import("builtins")?.call_method1("tuple", (read.call0()?,))?;
+        slots = actor
+            .py()
+            .import("builtins")?
+            .call_method1("tuple", (read.call0()?,))?;
         let mut next = 0_i64.into_pyobject(actor.py())?.into_any();
         for row in slots.try_iter()? {
             let step = row?.get_item(0)?;
@@ -302,7 +328,10 @@ fn normalize<'p>(r: Obj<'p>) -> PyResult<Obj<'p>> {
     ) {
         return py.import(CONVERSATION)?.call_method1(
             "ConversationActionReceipt",
-            (call, dict!(py,"status"=>"verified","operation_result"=>r.getattr("output")?)),
+            (
+                call,
+                dict!(py,"status"=>"verified","operation_result"=>r.getattr("output")?),
+            ),
         );
     }
     Ok(r)
@@ -332,7 +361,10 @@ fn delegation_pending<'p>(actor: &Obj<'p>, turn: &Obj<'p>, logical: &Obj<'p>) ->
     } else {
         for tool in actor.getattr("_tools")?.try_iter()? {
             let tool = tool?;
-            if !allowed.call_method1("intersection", (tool.getattr("action_names")?,))?.is_truthy()? {
+            if !allowed
+                .call_method1("intersection", (tool.getattr("action_names")?,))?
+                .is_truthy()?
+            {
                 continue;
             }
             let r = tool.call_method("pending", (turn,), Some(&kwargs))?;
@@ -375,7 +407,10 @@ fn delegation_begin<'p>(
         return conflict(py, "recorded background action must be recovered before new work");
     }
     let name = call.getattr("name")?;
-    if !actor.call_method1("available_action_names", (turn,))?.contains(&name)? {
+    if !actor
+        .call_method1("available_action_names", (turn,))?
+        .contains(&name)?
+    {
         if !actor.getattr("_final_checks")?.is_none() {
             return blocked(py, "final check cannot dispatch this action");
         }
@@ -385,9 +420,15 @@ fn delegation_begin<'p>(
     let repair = actor.getattr("connector_repair")?;
     if !repair.is_none()
         && (repair.get_item(0)?.ne(&step)?
-            || !repair.get_item(1)?.call_method1("accepts", (call, &receipts))?.is_truthy()?)
+            || !repair
+                .get_item(1)?
+                .call_method1("accepts", (call, &receipts))?
+                .is_truthy()?)
     {
-        return blocked(py, "connector correction must preserve the slot and avoid repeated effects");
+        return blocked(
+            py,
+            "connector correction must preserve the slot and avoid repeated effects",
+        );
     }
     let failed = actor.getattr("_failed_reads")?;
     if failed.is_truthy()? && failed.contains((&name, canonical(&call.getattr("arguments")?)?))? {
@@ -417,21 +458,29 @@ fn delegation_begin<'p>(
             let steps = call.getattr("arguments")?.get_item("steps")?;
             if !py
                 .import(CHECKS)?
-                .call_method1("progress_advances", (progress, steps, independent.getattr("blocked_only")?))?
+                .call_method1(
+                    "progress_advances",
+                    (progress, steps, independent.getattr("blocked_only")?),
+                )?
                 .is_truthy()?
             {
                 return blocked(py, "final check must preserve blockers and prior results");
             }
         } else if !independent.call_method1("permits", (call,))?.is_truthy()? {
             return blocked(py, "final check must stay on an existing source");
-        } else if independent.call_method1("duplicate", (call, &receipts))?.is_truthy()? {
+        } else if independent
+            .call_method1("duplicate", (call, &receipts))?
+            .is_truthy()?
+        {
             return blocked(py, "final check already present in the task journal");
         }
     }
     let maximum = actor.getattr("_maximum_calls")?;
     let calls = actor.getattr("calls")?;
     if calls.ge(&maximum)? || actor.getattr("dispatches")?.ge(&maximum)? {
-        return Err(PyErr::from_value(py.import(RUNNER)?.call_method0("_StepNotStarted")?));
+        return Err(PyErr::from_value(
+            py.import(RUNNER)?.call_method0("_StepNotStarted")?,
+        ));
     }
     actor.setattr("calls", calls.add(1)?)?;
     let observer = actor.getattr("_activity_observer")?;
@@ -468,19 +517,23 @@ fn delegation_end<'p>(
                 } else {
                     0_i64.into_pyobject(py)?.into_any()
                 };
-                return Err(PyErr::from_value(py.import(RUNNER)?.call_method1("_StepNotStarted", (count,))?));
+                return Err(PyErr::from_value(
+                    py.import(RUNNER)?.call_method1("_StepNotStarted", (count,))?,
+                ));
             }
         }
     }
     actor.setattr("duplicate_read_declined", false)?;
-    if py.import(COMPLETION)?.call_method1("recoverable_read_error", (receipt,))?.is_truthy()? {
+    if completion_read_error(receipt)? {
         actor
             .getattr("_failed_reads")?
             .call_method1("add", ((name, canonical(&call.getattr("arguments")?)?),))?;
     }
     if !actor.getattr("_final_checks")?.is_none() {
         let validator = py.import(RUNNER)?.getattr("_has_completed_tool_evidence")?;
-        let checks = actor.getattr("_independent")?.call_method1("after_check", (receipt, validator))?;
+        let checks = actor
+            .getattr("_independent")?
+            .call_method1("after_check", (receipt, validator))?;
         actor.setattr("_final_checks", checks)?;
     }
     authorize(actor, turn)?;
