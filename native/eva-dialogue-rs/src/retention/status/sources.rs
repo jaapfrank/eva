@@ -5,6 +5,7 @@ use pyo3::types::PySet;
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(retention_status_source, m)?)?;
+    m.add_function(wrap_pyfunction!(retention_evidence, m)?)?;
     m.add_function(wrap_pyfunction!(retention_preference_rows, m)?)?;
     m.add_function(wrap_pyfunction!(retention_preference_replies, m)?)
 }
@@ -62,6 +63,14 @@ fn retention_status_source<'p>(
         (Some(sha(&doc.getattr("content")?)?), payload)
     };
     Ok((doc, queued, hash, payload, erased_at, closed).into_pyobject(py)?)
+}
+
+#[pyfunction]
+fn retention_evidence<'p>(row: &Obj<'p>) -> PyResult<Option<Obj<'p>>> {
+    if row.is_none() {
+        return Ok(None);
+    }
+    evidence(row.py().import(PEOPLE)?.as_any(), row)
 }
 
 fn evidence<'p>(api: &Obj<'p>, row: &Obj<'p>) -> PyResult<Option<Obj<'p>>> {
