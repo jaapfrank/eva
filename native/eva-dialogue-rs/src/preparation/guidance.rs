@@ -11,7 +11,7 @@ fn extend<'py>(values: &mut Vec<Obj<'py>>, source: &Obj<'py>) -> PyResult<()> {
 }
 
 impl<'py> Preparation<'py> {
-    pub(super) fn apply_guidance(&mut self, context: &Obj<'py>) -> PyResult<()> {
+    pub(crate) fn apply_guidance(&mut self, context: &Obj<'py>) -> PyResult<bool> {
         let py = self.py;
         let cues = py.import("eva.application.conversation_guidance")?;
         let mut lines = Vec::new();
@@ -103,7 +103,6 @@ impl<'py> Preparation<'py> {
                 break;
             }
         }
-        self.ports.setattr("bridge", offered)?;
         if !self.voice.is_none() {
             extend(&mut lines, &self.voice.call_method0("instructions")?)?;
             let mut names = Vec::new();
@@ -122,7 +121,8 @@ impl<'py> Preparation<'py> {
         if !self.initiative.is_none() {
             lines.push(self.initiative.call_method0("instructions")?);
         }
-        self.ports.setattr("context", PyTuple::new(py, lines)?)
+        self.ports.setattr("context", PyTuple::new(py, lines)?)?;
+        Ok(offered)
     }
 }
 

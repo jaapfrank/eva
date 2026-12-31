@@ -1,7 +1,7 @@
 //! The foreground model/tool state machine. Mutable state has a lifetime of
 //! one turn. Neither an exception nor a cancellation can switch engines.
 use super::{Obj, CANCEL, CONVERSATION};
-use super::preparation::{actions::*, guidance::conversation_commentary, provider::conversation_generate};
+use super::preparation::{Preparation, actions::*, guidance::conversation_commentary, provider::conversation_generate};
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyList, PyString, PyTuple};
@@ -30,6 +30,17 @@ struct Cycle<'py> {
     bridge: bool,
 }
 
+struct Decision<'py> {
+    model: Obj<'py>,
+    prior: Bound<'py, PyList>,
+    advice: Obj<'py>,
+    measurement: Obj<'py>,
+    contact: bool,
+    promote_memory: bool,
+    changed: bool,
+    repairing: bool,
+}
+
 struct Attempt<'py> {
     generated: Obj<'py>,
     guard: Obj<'py>,
@@ -44,8 +55,9 @@ struct Attempt<'py> {
 
 type Step<'py> = PyResult<Option<Obj<'py>>>;
 
-#[pyfunction]
-pub(super) fn run_model_cycle<'py>(py: Python<'py>, ports: Obj<'py>) -> PyResult<Obj<'py>> {
+pub(super) fn run<'py>(mut preparation: Preparation<'py>) -> PyResult<Obj<'py>> {
+    let py = preparation.py;
+    let ports = preparation.ports.clone();
     let mut state = Cycle {
         py,
         api: py.import(CONVERSATION)?.into_any(),
@@ -57,14 +69,23 @@ pub(super) fn run_model_cycle<'py>(py: Python<'py>, ports: Obj<'py>) -> PyResult
         recovery: py.import("eva.application.turn_recovery")?.into_any(),
         receipts: ports.getattr("receipts")?.cast_into::<PyList>()?,
         completed: ports.getattr("completed")?,
-        names: ports.getattr("names")?,
-        memory: ports.getattr("memory")?,
-        bridge: ports.getattr("bridge")?.is_truthy()?,
+        names: preparation.names.clone(),
+        memory: py.None().into_bound(py),
+        bridge: false,
         search: None,
         repaired: false,
         prompt: PyString::new(py, "").into_any(),
         ports,
     };
+    // Select the first model and the corresponding memory scope together.
+    // The advisor and review run once, before either reader can start.
+    let first = state.decide()?;
+    let context;
+    (state.memory, context) = preparation.prepare_memory(first.contact)?;
+    preparation.names = state.names;
+    state.bridge = preparation.apply_guidance(&context)?;
+    state.names = preparation.names;
+    let mut initial = Some(first);
     loop {
         if let Some(reply) = state.silent()? {
             return Ok(reply);
@@ -74,7 +95,11 @@ pub(super) fn run_model_cycle<'py>(py: Python<'py>, ports: Obj<'py>) -> PyResult
         if let Some(reply) = state.preflight(&reader, &factory)? {
             return Ok(reply);
         }
-        let attempt = state.route(factory)?;
+        let decision = match initial.take() {
+            Some(first) => first,
+            None => state.decide()?,
+        };
+        let attempt = state.route(factory, decision)?;
         let call = attempt.generated.getattr("action_call")?;
         let reply = if attempt.timer_question {
             Some(state.finish(&attempt.generated, &attempt.guard)?)

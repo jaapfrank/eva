@@ -44,7 +44,9 @@ def _needs_eager_personal_memory_recall(text: str) -> bool:
     """Return True when the turn explicitly asks about personal memory, preferences, or prior session continuity."""
     if not isinstance(text, str) or not text.strip():
         return False
-    return bool(_EAGER_PERSONAL_MEMORY_RE.search(text))
+    from eva.application.direct_contact import routing_text
+
+    return bool(_EAGER_PERSONAL_MEMORY_RE.search(routing_text(text)))
 
 _SILENT_COMPLETION_SUPPORTED = ContextVar("silent_completion_supported", default=False)
 

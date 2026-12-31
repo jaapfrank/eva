@@ -73,7 +73,7 @@ impl<'py> Cycle<'py> {
         Ok((PyTuple::new(self.py, advice)?.into_any(), measurement))
     }
 
-    pub(super) fn route(&mut self, factory: Obj<'py>) -> PyResult<Attempt<'py>> {
+    pub(super) fn decide(&mut self) -> PyResult<Decision<'py>> {
         let contact = self.ports.getattr("contact")?;
         if !contact.is_none() {
             self.filtered()?;
@@ -85,7 +85,6 @@ impl<'py> Cycle<'py> {
         let guidance = self
             .review
             .call_method1("instructions", (&self.completed, &self.receipts))?;
-        self.names = self.review.call_method1("authorized", (&self.names,))?;
         let (advice, measurement) = self.advise(&guidance)?;
         let eligible = self
             .py
@@ -108,10 +107,14 @@ impl<'py> Cycle<'py> {
         } else {
             self.ports.getattr("runtime")?.getattr("_model")?
         };
-        if !use_contact && self.deferred()? {
-            self.memory = self.ports.call_method0("initial_memory")?;
-            self.check()?;
-        }
+        let changed = !guidance.is_truthy()? && eligible && !model.is(&contact);
+        let promote_memory = !use_contact && !self.memory.is_none() && self.deferred()?;
+        Ok(Decision { model, prior, advice, measurement, contact: use_contact, promote_memory, changed, repairing })
+    }
+
+    pub(super) fn route(&mut self, factory: Obj<'py>, decision: Decision<'py>) -> PyResult<Attempt<'py>> {
+        let Decision { model, prior, advice, measurement, promote_memory, changed, repairing, .. } = decision;
+        self.names = self.review.call_method1("authorized", (&self.names,))?;
         let alternative = self.recovery.call_method1(
             "next_action",
             (&self.turn, &self.completed, &self.receipts, &self.names),
@@ -161,7 +164,11 @@ impl<'py> Cycle<'py> {
                 self.none(),
             )
         } else {
-            let changed = !guidance.is_truthy()? && eligible && !model.is(&contact);
+            // Only a later, substantive tool result may promote a deferred turn.
+            if promote_memory {
+                self.memory = self.ports.call_method0("initial_memory")?;
+                self.check()?;
+            }
             conversation_generate(
                 &self.ports, &model, &self.memory, &self.names, &self.completed,
                 &advice, &prior, &measurement, changed, repairing,

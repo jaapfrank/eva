@@ -337,7 +337,7 @@ def require_runtime() -> None:
     dialogue = engine()
     text = import_module("eva_text_rs")
     versions = getattr(dialogue, "DIRECT_CYCLE_VERSION", None), getattr(text, "RENDER_PARTS_VERSION", None)
-    if versions != (1, 1) or getattr(text, "SELECTION_VERSION", None) != 3 or any(
+    if versions != (2, 1) or getattr(text, "SELECTION_VERSION", None) != 3 or any(
         getattr(text, key, None) != 1 for key in ("WYOMING_VERSION", "SPEECH_PCM_VERSION", "BIOMETRICS_VERSION", "FACE_VERSION", "MODEL_ADAPTER_VERSION")
     ) or any(
         not callable(getattr(text, name, None)) for name in (

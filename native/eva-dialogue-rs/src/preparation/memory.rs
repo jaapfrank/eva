@@ -11,7 +11,15 @@ fn query<'py>(ports: &Obj<'py>, text: &Obj<'py>) -> PyResult<Obj<'py>> {
     let person = turn.getattr("principal_id")?;
     let project = turn.getattr("project_id")?;
     let binding = turn.getattr("observation_binding")?;
-    let mut grounded = text.clone();
+    let mut grounded = if binding.is_none()
+        && kind.eq("private_person")?
+        && turn.getattr("conversation_id")?.call_method1("startswith", ("dashboard:",))?.is_truthy()?
+        && text.eq(turn.getattr("text")?)?
+    {
+        py.import("eva.application.direct_contact")?.call_method1("routing_text", (text,))?
+    } else {
+        text.clone()
+    };
     if !binding.is_none() {
         let mut words=format!("{}\n{}\nZoek binnen exact deze gebonden foto en onderwerpregio naar eerdere correcties, identiteit en persoonsnaam.",
             text.str()?,binding.getattr("model_context")?.str()?);
@@ -134,10 +142,10 @@ impl<'py> Preparation<'py> {
         Ok((memory, context))
     }
 
-    pub(super) fn prepare_memory(&self) -> PyResult<Obj<'py>> {
+    pub(crate) fn prepare_memory(&self, contact: bool) -> PyResult<(Obj<'py>, Obj<'py>)> {
         let start = self.api.call_method0("monotonic")?;
         let text = self.turn.getattr("text")?;
-        let deferred = !self.contact.is_none()
+        let deferred = contact
             && self.receipts.is_empty()
             && self.turn.getattr("observation_binding")?.is_none()
             && !self
@@ -159,7 +167,6 @@ impl<'py> Preparation<'py> {
         self.ports
             .call_method1("preparation_timing", (start, deferred))?;
         self.py.import(CANCEL)?.call_method0("check_cancellation")?;
-        self.ports.setattr("memory", memory)?;
-        Ok(context)
+        Ok((memory, context))
     }
 }

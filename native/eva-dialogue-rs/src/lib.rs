@@ -164,7 +164,7 @@ fn eva_dialogue_rs(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("CHANNEL_VERSION", 1)?;
     module.add("MODEL_CYCLE_VERSION", 1)?;
     module.add("PREPARATION_VERSION", 1)?;
-    module.add("DIRECT_CYCLE_VERSION", 1)?;
+    module.add("DIRECT_CYCLE_VERSION", 2)?;
     module.add("CONTEXT_SELECTION_VERSION", 1)?;
     module.add("RECEIPT_INDEX_VERSION", 1)?;
     module.add("RECEIPT_RENDER_VERSION", 1)?;
@@ -201,7 +201,6 @@ fn eva_dialogue_rs(module: &Bound<'_, PyModule>) -> PyResult<()> {
         preparation::memory::recall_conversation,
         module
     )?)?;
-    module.add_function(wrap_pyfunction!(cycle::run_model_cycle, module)?)?;
     module.add_function(wrap_pyfunction!(channel::build_shared_room_turn, module)?)?;
     module.add_function(wrap_pyfunction!(channel::shared_room_turn, module)?)?;
     module.add_function(wrap_pyfunction!(channel::dashboard_turn, module)?)?;

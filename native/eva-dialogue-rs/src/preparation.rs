@@ -12,9 +12,9 @@ pub(crate) mod provider;
 const VOICE: &str = "eva.application.voice_context";
 const READ: &str = "eva.application.read_alternative";
 
-struct Preparation<'py> {
-    py: Python<'py>,
-    ports: Obj<'py>,
+pub(super) struct Preparation<'py> {
+    pub(super) py: Python<'py>,
+    pub(super) ports: Obj<'py>,
     runtime: Obj<'py>,
     api: Obj<'py>,
     turn: Obj<'py>,
@@ -27,7 +27,7 @@ struct Preparation<'py> {
     receipts: Bound<'py, PyList>,
     seen: Bound<'py, PySet>,
     direct: bool,
-    names: Obj<'py>,
+    pub(super) names: Obj<'py>,
 }
 
 fn conflict<T>(api: &Obj<'_>, message: &str) -> PyResult<T> {
@@ -73,8 +73,6 @@ pub(crate) fn prepare_conversation<'py>(py: Python<'py>, ports: Obj<'py>) -> PyR
         return Ok(reply);
     }
     state.select_actions()?;
-    let context = state.prepare_memory()?;
-    state.apply_guidance(&context)?;
     let args = PyDict::new(py);
     args.set_item("private", state.initiative.is_none() && !state.guest)?;
     args.set_item("voice", &state.voice)?;
@@ -86,9 +84,8 @@ pub(crate) fn prepare_conversation<'py>(py: Python<'py>, ports: Obj<'py>) -> PyR
     state.ports.setattr("voice", &state.voice)?;
     state.ports.setattr("direct", state.direct)?;
     state.ports.setattr("completed", &state.completed)?;
-    state.ports.setattr("names", &state.names)?;
     state.ports.setattr("seen", &state.seen)?;
-    super::cycle::run_model_cycle(py, state.ports)
+    super::cycle::run(state)
 }
 
 impl<'py> Preparation<'py> {
