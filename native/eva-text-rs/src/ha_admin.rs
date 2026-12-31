@@ -1,6 +1,5 @@
 //! Snapshot-bound Home Assistant discovery. Only explicitly public fields leave the registry.
 mod ambient;
-mod devices;
 mod inventory_question;
 use super::relevance::folded;
 use pyo3::{exceptions::{PyRuntimeError, PyValueError}, prelude::*};
@@ -19,6 +18,8 @@ macro_rules! row {
         d
     }};
 }
+
+mod devices;
 
 fn field<'p>(d: &Map<'p>, k: &str) -> PyResult<Obj<'p>> {
     Ok(d.get_item(k)?.unwrap_or_else(|| d.py().None().into_bound(d.py())))
