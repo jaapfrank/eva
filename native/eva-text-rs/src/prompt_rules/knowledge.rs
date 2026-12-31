@@ -165,6 +165,19 @@ fn completed_pair(user: &Obj<'_>, reply: &Obj<'_>) -> PyResult<bool> {
 
 fn previous_question(item: &Obj<'_>, raw: &str) -> PyResult<bool> {
     let direct = item.py().import("eva.application.direct_contact")?;
+    // The caller has already checked the complete source-bound exchange.
+    // Only the exact host frame can separate display instructions from speech.
+    if raw.starts_with('[') && raw.contains("[Wandscherm,") {
+        let frame = direct.call_method1("screen_frame", (raw,))?;
+        if !frame.is_none() {
+            if direct.call_method1("after_unbound_turn", (raw,))?.is_truthy()? {
+                return Ok(false);
+            }
+            let question = frame.get_item(2)?.extract::<String>()?;
+            return Ok(!question.contains(['[', ']', '\n', '\r'])
+                && closed_request(&question.to_lowercase()));
+        }
+    }
     let parts = direct.call_method1("split_device", (raw,))?;
     let (_, rest) = parts.extract::<(&str, &str)>()?;
     let spoken = rest.starts_with("[Stemherkenning: geverifieerde spreker is ");
