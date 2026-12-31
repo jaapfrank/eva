@@ -1,6 +1,7 @@
 //! Request-only context selection for closed, timeless knowledge questions.
 //! No answers, tool selection, grants or persistent data are stored here.
 use super::*;
+pub(super) mod local;
 use regex::Regex;
 use std::sync::LazyLock;
 
@@ -71,7 +72,7 @@ fn continuing_instruction(text: &str) -> bool {
 
 // In the current conversation, free-form requests may govern future turns.
 fn closed_request(text: &str) -> bool {
-    if independent(text) || crate::resident_facts::resident_fact(text).is_some() {
+    if independent(text) || local::public_knowledge(text).is_some() || crate::resident_facts::resident_fact(text).is_some() {
         return true;
     }
     let text = text.trim();

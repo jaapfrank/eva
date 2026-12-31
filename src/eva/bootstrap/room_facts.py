@@ -75,7 +75,14 @@ def _ambient(provider: Any, turn: ConversationTurn, question: dict[str, str | No
 def room_answer(runtime: Any, turn: ConversationTurn, words: str, recent=None) -> str | None:
     if recent is None and (answer := compute_public(words)):
         return answer
-    if not words or len(words) > 240 or require_initiative_context(turn) is not None:
+    if not words or "\n" in turn.text or require_initiative_context(turn) is not None:
+        return None
+    if recent is not None:
+        from eva.adapters.local_tokenizer import native_text
+
+        if answer := native_text().public_knowledge_answer(turn, recent):
+            return answer
+    if len(words) > 240:
         return None
     try:
         now = datetime.now(configured_timezone(fallback="UTC"))

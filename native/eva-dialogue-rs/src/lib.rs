@@ -397,7 +397,7 @@ fn run_turn<'py>(
                 .call_method1("compute_public", (&utterance,))?;
             if answer.is_truthy()? {
                 if let Some(reply) = public_reply(answer)? { return Ok(reply); }
-            } else if utterance.len()? <= 240 {
+            } else if utterance.len()? <= 240 || direct.call_method1("screen_frame", (&text,))?.is_truthy()? {
                 let calendar = !text.contains(direct.getattr("UNBOUND_TURN")?)?
                     && !authority::guest_turn(turn)?
                     && turn.getattr("audience")?.getattr("principal_id")?.eq(turn.getattr("principal_id")?)?;
