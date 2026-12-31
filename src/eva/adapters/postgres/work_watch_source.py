@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import re
 from dataclasses import replace
 from typing import TYPE_CHECKING, cast
 
@@ -21,7 +20,7 @@ from eva.adapters.postgres.operational_timeline import (
     operational_events,
 )
 from eva.application.background_execution import background_execution_namespace
-from eva.application.effect_verification import _pointer_tokens
+from eva.application.effect_verification import EffectVerificationField, EffectVerificationProjection
 from eva.application.guest_conversation import guest_turn
 from eva.application.orchestration import AsyncToolPort
 from eva.contracts.canonical_json import canonical_sha256
@@ -57,15 +56,9 @@ def _digest(evidence, pointer, arguments=None):
 
 
 def _select(result, pointer):
-    for part in _pointer_tokens(pointer):
-        if isinstance(result, dict) and part in result:
-            result = result[part]
-        elif (isinstance(result, list) and re.fullmatch(r"0|[1-9][0-9]*", part)
-              and int(part) < len(result)):
-            result = result[int(part)]
-        else:
-            raise ValueError("Invalid or missing watch selection")
-    return canonical_sha256(result)
+    field = EffectVerificationField("value", "arguments", "", pointer)
+    selected = EffectVerificationProjection((field,)).project_observed(result)
+    return canonical_sha256(selected["value"])
 
 
 class WorkWatchSource:
