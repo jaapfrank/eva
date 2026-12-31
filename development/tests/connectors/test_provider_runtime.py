@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 from pathlib import Path
 
 import pytest
@@ -30,15 +31,17 @@ def test_generic_provider_compositor_contains_no_provider_specific_identifiers()
     assert not {item for item in forbidden if item in source.casefold()}
 
 
+def _clear_provider_environment(monkeypatch: pytest.MonkeyPatch, *prefixes: str) -> None:
+    monkeypatch.delenv("EVA_EXTERNAL_PROVIDER_PLUGINS", raising=False)
+    for name in tuple(os.environ):
+        if name.startswith(prefixes):
+            monkeypatch.delenv(name, raising=False)
+
+
 def test_provider_settings_stay_outside_core_and_fail_closed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    for name in tuple(provider_runtime.os.environ):
-        if name.startswith(
-            ("EVA_HOME_ASSISTANT_", "EVA_AGENTMAIL_", "EVA_MCP_GATEWAY_")
-        ):
-            monkeypatch.delenv(name, raising=False)
-    monkeypatch.delenv("EVA_EXTERNAL_PROVIDER_PLUGINS", raising=False)
+    _clear_provider_environment(monkeypatch, "EVA_HOME_ASSISTANT_", "EVA_AGENTMAIL_", "EVA_MCP_GATEWAY_")
     assert load_external_provider_settings() is None
 
     monkeypatch.setenv("EVA_HOME_ASSISTANT_URL", "http://provider:8123")
@@ -62,12 +65,7 @@ def test_email_provider_settings_are_file_only_and_live_outside_core(
     monkeypatch: pytest.MonkeyPatch,
     private_tmp_path: Path,
 ) -> None:
-    for name in tuple(provider_runtime.os.environ):
-        if name.startswith(
-            ("EVA_HOME_ASSISTANT_", "EVA_AGENTMAIL_", "EVA_MCP_GATEWAY_")
-        ):
-            monkeypatch.delenv(name, raising=False)
-    monkeypatch.delenv("EVA_EXTERNAL_PROVIDER_PLUGINS", raising=False)
+    _clear_provider_environment(monkeypatch, "EVA_HOME_ASSISTANT_", "EVA_AGENTMAIL_", "EVA_MCP_GATEWAY_")
     key = private_tmp_path / "agentmail-key"
     key.write_text("private-test-key\n")
     key.chmod(0o600)
@@ -95,10 +93,7 @@ def test_provider_bundle_registers_tools_without_core_branch(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     principal = hashlib.sha256(b"person:owner").hexdigest()
-    monkeypatch.delenv("EVA_EXTERNAL_PROVIDER_PLUGINS", raising=False)
-    for name in tuple(provider_runtime.os.environ):
-        if name.startswith("EVA_MCP_GATEWAY_"):
-            monkeypatch.delenv(name, raising=False)
+    _clear_provider_environment(monkeypatch, "EVA_MCP_GATEWAY_")
     monkeypatch.setattr(
         home_assistant_provider.HomeAssistantProviderFactory,
         "load_settings",
@@ -111,8 +106,6 @@ def test_provider_bundle_registers_tools_without_core_branch(
             event_domains=("light",),
         )),
     )
-    from eva.providers.agentmail import AgentMailProviderFactory
-
     monkeypatch.setattr(
         AgentMailProviderFactory,
         "load_settings",

@@ -1,4 +1,5 @@
 """Owner credentials do not override the cockpit privacy shield."""
+import os
 from types import SimpleNamespace
 import pytest
 from fastapi import FastAPI
@@ -76,23 +77,32 @@ def test_unreadable_privacy_source_is_not_owner_clearance(tmp_path, monkeypatch,
     client = client_for(callback)
     assert call(client, "list").status_code == 200
     calls.clear()
+    denied = []
     if bad == "link":
         path.symlink_to(tmp_path / "missing")
     elif bad == "nested":
         path.write_text('{"guest_shield":[],"living":[]}')
     elif bad == "denied":
         path.write_text("{}")
-        read = type(path).read_text
 
-        def denied(p, *args, **kwargs):
-            if p == path:
-                raise PermissionError()
-            return read(p, *args, **kwargs)
+        def block_target(reader):
+            def read(p, *args, **kwargs):
+                if p == path:
+                    denied.append(p)
+                    raise PermissionError()
+                return reader(p, *args, **kwargs)
+            return read
 
-        monkeypatch.setattr(type(path), "read_text", denied)
+        # The household shield opens a checked descriptor. The appliance
+        # switch is also checked via pathlib by the legacy state reader.
+        monkeypatch.setattr(os, "open", block_target(os.open))
+        monkeypatch.setattr(type(path), "read_text", block_target(type(path).read_text))
     else:
         path.write_text(bad)
-    assert call(client, "list").status_code == 403
+    response = call(client, "list")
+    if bad == "denied":
+        assert denied, "the privacy source was never denied"
+    assert response.status_code == 403
     assert not calls
     assert call(client, "stop").json() == {"operation": "stop", "private_view": False}
     assert len(calls) == 1

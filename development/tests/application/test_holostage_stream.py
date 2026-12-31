@@ -80,8 +80,9 @@ def emit(text):
 @pytest.mark.parametrize("attempts", [0, 2])
 def test_stage_observes_only_final_usage_including_partial_vision_totals(endpoint, attempts, monkeypatch):
     ledger = endpoint.runtime._household_observation
+    member = {"member_id": "owner-jaap", "role": "gezinshoofd", "display_name": "Test", "status": "active"}
     monkeypatch.setattr(endpoint.mgr.biometrics.speaker, "_active_household_map",
-                        lambda now: {"owner-jaap": {"role": "owner"}})
+                        lambda now: {member["member_id"]: member})
 
     def generate():
         ledger.record_turn.assert_not_called()

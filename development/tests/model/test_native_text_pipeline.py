@@ -223,7 +223,7 @@ def test_private_question_uses_discovery_without_dropping_authority_or_active_co
              "stop_related_work", "revoke_website_permission", "custom", "gateway_tool")
     hidden = frozenset({"gateway_tool"})
     context = ("active task", DIGITAL_WORK_GUIDANCE)
-    turn = SimpleNamespace(text="Wat betekent dit?", reply_context=None, media_context=None, project_id=None)
+    turn = SimpleNamespace(conversation_id="dashboard:fixture", text="Wat betekent dit?", reply_context=None, media_context=None, project_id=None)
     def phase(receipts=(), preferred=frozenset()):
         return phase_catalog(names, hidden, receipts, preferred, False, context, turn)
     offered, guide, kept = phase()
