@@ -83,6 +83,7 @@ fn model_preference(
         && plain(turn)?
         && (voice.is_none() || private_voice)
         && available.contains("discover_tools")?
+        && deferred.is_truthy()?
         && audience
             .getattr("principal_id")?
             .eq(turn.getattr("principal_id")?)?
