@@ -5,6 +5,8 @@ use pyo3::types::{PyBool, PyBytes, PyInt, PyList, PyString};
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(connector_reader_parts, m)?)?;
     m.add_function(wrap_pyfunction!(connector_capture_bytes, m)?)?;
+    m.add_function(wrap_pyfunction!(connector_capture_source, m)?)?;
+    m.add_function(wrap_pyfunction!(connector_projection, m)?)?;
     m.add_function(wrap_pyfunction!(connector_source_identity, m)?)?;
     m.add_function(wrap_pyfunction!(connector_source_matches, m)?)?;
     m.add_function(wrap_pyfunction!(connector_local_pages, m)?)?;
@@ -37,7 +39,8 @@ fn checksum<'p>(value: &Obj<'p>) -> PyResult<Obj<'p>> {
 fn connector_reader_parts(reader: &Obj<'_>, prefix: &str) -> Option<(String, String)> {
     let value = reader.extract::<&str>().ok()?;
     let (id, digest) = value.strip_prefix(prefix)?.split_once(':')?;
-    (crate::valid_sha256(id) && crate::valid_sha256(digest)).then(|| (id.to_owned(), digest.to_owned()))
+    (crate::valid_sha256(id) && crate::valid_sha256(digest))
+        .then(|| (id.to_owned(), digest.to_owned()))
 }
 
 fn data<'p>(event: &Obj<'p>) -> PyResult<Obj<'p>> {
@@ -63,7 +66,10 @@ fn connector_capture_bytes<'p>(
     }
     let binding = data(&events.get_item(0)?)?;
     if !get(&binding, "owner")?.eq(owner)? || !checksum(&binding)?.eq(identifier)? {
-        return Err(conflict(py, "stored connector result owner or request differs"));
+        return Err(conflict(
+            py,
+            "stored connector result owner or request differs",
+        ));
     }
     let end = events.get_item(count - 1)?;
     if !end.getattr("event_type")?.eq("CONNECTOR_CAPTURE_SEALED")? {
@@ -82,7 +88,9 @@ fn connector_capture_bytes<'p>(
     for position in 1..count - 1 {
         let event = events.get_item(position)?;
         let chunk = data(&event)?;
-        if !event.getattr("event_type")?.eq("CONNECTOR_CAPTURE_CHUNK")? || !get(&chunk, "index")?.eq(position - 1)? {
+        if !event.getattr("event_type")?.eq("CONNECTOR_CAPTURE_CHUNK")?
+            || !get(&chunk, "index")?.eq(position - 1)?
+        {
             return Err(conflict(py, "stored connector result chunks differ"));
         }
         let decoded = decode.call((chunk.get_item("bytes")?,), Some(&options))?;
@@ -170,7 +178,8 @@ fn connector_source_matches(source: &Obj<'_>, receipt: &Obj<'_>) -> PyResult<boo
 }
 
 fn local(row: &Obj<'_>) -> PyResult<bool> {
-    Ok(row.is_instance_of::<PyDict>() && get(row, "external_state_verified")?.is(PyBool::new(row.py(), false)))
+    Ok(row.is_instance_of::<PyDict>()
+        && get(row, "external_state_verified")?.is(PyBool::new(row.py(), false)))
 }
 
 #[pyfunction]
@@ -196,7 +205,10 @@ fn connector_local_pages(output: &Obj<'_>, digest: &str) -> PyResult<bool> {
     }
     let mut total = 0;
     for page in pages.iter() {
-        if !local(&page)? || !get(&page, "contract")?.eq(PAGE)? || !get(&page, "sha256")?.eq(digest)? {
+        if !local(&page)?
+            || !get(&page, "contract")?.eq(PAGE)?
+            || !get(&page, "sha256")?.eq(digest)?
+        {
             return Ok(false);
         }
         let text = get(&page, "text")?;
@@ -218,7 +230,12 @@ fn connector_local_pages(output: &Obj<'_>, digest: &str) -> PyResult<bool> {
 }
 
 #[pyfunction]
-fn connector_selection_slot(row: &Obj<'_>, owner: &str, threads: &Obj<'_>, prefix: &str) -> PyResult<()> {
+fn connector_selection_slot(
+    row: &Obj<'_>,
+    owner: &str,
+    threads: &Obj<'_>,
+    prefix: &str,
+) -> PyResult<()> {
     let py = row.py();
     let api = py.import("eva.application.connector_receipts")?;
     let action = api.getattr("CONNECTOR_ACTION_NAME")?;
@@ -240,7 +257,9 @@ fn connector_selection_slot(row: &Obj<'_>, owner: &str, threads: &Obj<'_>, prefi
         return Err(conflict(py, "stored selection slot binding differs"));
     }
     let call = api.call_method1("ConversationActionCall", (call_id, action, arguments))?;
-    let reader = api.call_method1("parse_connector_arguments", (call,))?.get_item(0)?;
+    let reader = api
+        .call_method1("parse_connector_arguments", (call,))?
+        .get_item(0)?;
     if !reader.call_method1("startswith", (prefix,))?.is_truthy()? {
         return Err(conflict(py, "stored selection reader differs"));
     }
@@ -255,7 +274,9 @@ fn connector_selection_slot(row: &Obj<'_>, owner: &str, threads: &Obj<'_>, prefi
     if !revision.eq(2)?
         || !phase.eq("selection_completed")?
         || !status.eq("completed")?
-        || !row.get_item("final_type")?.eq("CONNECTOR_SELECTION_COMPLETED")?
+        || !row
+            .get_item("final_type")?
+            .eq("CONNECTOR_SELECTION_COMPLETED")?
         || !final_payload.is_instance_of::<PyDict>()
         || !checksum(&final_payload)?.eq(py
             .import("builtins")?
@@ -267,7 +288,8 @@ fn connector_selection_slot(row: &Obj<'_>, owner: &str, threads: &Obj<'_>, prefi
     let output = get(&final_payload.get_item("data")?, "receipt_output")?;
     if !local(&output)?
         || !get(&output, "source")?.eq("stored_connector_result")?
-        || !(get(&output, "status")?.eq("verified")? || get(&output, "status")?.eq("selection_invalid")?)
+        || !(get(&output, "status")?.eq("verified")?
+            || get(&output, "status")?.eq("selection_invalid")?)
     {
         return Err(conflict(py, "stored selection receipt differs"));
     }
@@ -275,4 +297,72 @@ fn connector_selection_slot(row: &Obj<'_>, owner: &str, threads: &Obj<'_>, prefi
         return Err(conflict(py, "stored selection lacks a local page"));
     }
     Ok(())
+}
+
+// The writer supplies hashes already checked against retained bytes. The
+// reader omits source and derives its expectation from the original receipt.
+#[pyfunction]
+fn connector_projection<'p>(
+    output: &Obj<'p>,
+    key: &str,
+    manifest: &Obj<'p>,
+    source: &Obj<'p>,
+) -> PyResult<Map<'p>> {
+    let py = output.py();
+    if !matches!(key, "result" | "inventory") {
+        return Err(conflict(py, "retained read source is malformed"));
+    }
+    let proof = output.get_item("proof")?;
+    let (receipt_hash, proof_hash) = if source.is_none() {
+        (checksum(output)?, checksum(&proof)?)
+    } else {
+        (
+            source.get_item("receipt_sha256")?,
+            source.get_item("proof_sha256")?,
+        )
+    };
+    let reference = PyDict::new(py);
+    reference.set_item("model_view_reference", format!("/{key}"))?;
+    reference.set_item("observation_sha256", checksum(&output.get_item(key)?)?)?;
+    reference.set_item("durable_proof_sha256", &proof_hash)?;
+    let metadata = PyDict::new(py);
+    metadata.set_item("contract", "EvaRetainedActionModelView/v1")?;
+    metadata.set_item("source_receipt_sha256", receipt_hash)?;
+    metadata.set_item("source_proof_sha256", proof_hash)?;
+    metadata.set_item("observation_key", key)?;
+    let evidence = proof.get_item("evidence")?.cast::<PyDict>()?.copy()?;
+    evidence.set_item("observation", reference)?;
+    let proof = proof.cast::<PyDict>()?.copy()?;
+    proof.set_item("evidence", evidence)?;
+    let view = output.cast::<PyDict>()?.copy()?;
+    view.set_item(key, manifest)?;
+    view.set_item("proof", proof)?;
+    view.set_item("model_projection", metadata)?;
+    Ok(view)
+}
+
+#[pyfunction]
+fn connector_capture_source<'p>(
+    receipt: &Obj<'p>,
+    thread: &Obj<'p>,
+    step: &Obj<'p>,
+    key: &str,
+    ingress: &Obj<'p>,
+) -> PyResult<Map<'p>> {
+    let py = receipt.py();
+    let output = receipt.getattr("output")?;
+    let proof = if key == "action_body" {
+        get(&output, "proof")?
+    } else {
+        output.get_item("proof")?
+    };
+    let d = PyDict::new(py);
+    d.set_item("thread_id", thread)?;
+    d.set_item("call_id", receipt.getattr("call")?.getattr("call_id")?)?;
+    d.set_item("step_index", step)?;
+    d.set_item("observation_key", key)?;
+    d.set_item("receipt_sha256", checksum(&output)?)?;
+    d.set_item("proof_sha256", checksum(&proof)?)?;
+    d.set_item("source_ingress_sha256", checksum(ingress)?)?;
+    Ok(d)
 }

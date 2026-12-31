@@ -50,6 +50,7 @@ mod schedule_rules;
 mod extensions;
 mod person;
 mod actions;
+mod action_results;
 mod action_jobs;
 mod appliance;
 mod artifact_pages;
@@ -142,6 +143,7 @@ fn eva_dialogue_rs(module: &Bound<'_, PyModule>) -> PyResult<()> {
     retention::register(module)?;
     person::register(module)?;
     actions::register(module)?;
+    action_results::register(module)?;
     appliance::register(module)?;
     consolidation::register(module)?;
     authority::register(module)?;

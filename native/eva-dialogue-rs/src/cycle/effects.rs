@@ -38,12 +38,7 @@ impl<'py> Cycle<'py> {
                 .is(&self.receipts.get_item(self.receipts.len() - 1)?)
             && !self.rejected_timer()?
         {
-            self.py
-                .import("eva.application.read_alternative")?
-                .call_method1(
-                    "recheck_alternative",
-                    (&self.actions, &self.turn, &self.receipts, call),
-                )?;
+            crate::evidence::reads::read_recheck(&self.actions, &self.turn, &self.receipts, call)?;
         }
         let args = PyDict::new(self.py);
         args.set_item("step_index", slot)?;

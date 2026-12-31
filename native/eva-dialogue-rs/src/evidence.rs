@@ -12,6 +12,7 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     macro_rules! register {
         ($($f:ident),+) => { $(m.add_function(wrap_pyfunction!($f,m)?)?;)+ };
     }
+    reads::register(m)?;
     register!(
         completed_tool_evidence,
         completion_read_error,
@@ -252,7 +253,7 @@ fn verified(receipts: &Obj<'_>) -> PyResult<bool> {
     Ok(done && !failed && home && procedure && selection_valid && unsaved.is_none())
 }
 
-const READS: &str = "eva.application.read_alternative";
+pub(crate) mod reads;
 const API: &str = "home_assistant_request";
 const INVENTORY: &str = "read_home_assistant_inventory";
 const STATE: &str = "read_home_assistant_state";
@@ -271,11 +272,7 @@ fn classify(row: &Obj<'_>, name: &str, out: &Obj<'_>, target_failed: Option<bool
     if name == API
         && match target_failed {
             Some(failed) => failed,
-            None => row
-                .py()
-                .import(READS)?
-                .call_method1("failed_state_target", (row,))?
-                .is_truthy()?,
+            None => reads::read_failed_target(row, API)?.is_some(),
         }
     {
         return Ok(Context::Read);
@@ -453,12 +450,7 @@ fn completion_catalog(rows: &Obj<'_>, alternatives: bool) -> PyResult<bool> {
         let name = row.getattr("call")?.getattr("name")?;
         let name = name.extract::<&str>()?;
         let out = row.getattr("output")?;
-        let target = name == API
-            && rows
-                .py()
-                .import(READS)?
-                .call_method1("failed_state_target", (&row,))?
-                .is_truthy()?;
+        let target = name == API && reads::read_failed_target(&row, API)?.is_some();
         if target || field(&out, "status")?.ne("verified")? {
             let kind = classify(&row, name, &out, Some(target))?;
             if alternatives && !found && kind == Context::Read {
@@ -506,18 +498,13 @@ fn completion_unresolved(rows: &Obj<'_>) -> PyResult<bool> {
         let call = row.getattr("call")?;
         let name = call.getattr("name")?;
         let name = name.extract::<&str>()?;
-        let failure = match name {
-            API => "failed_state_target",
-            INVENTORY => "failed_inventory_target",
-            STATE if !missing.is_empty() => "",
-            _ => continue,
-        };
-        if !failure.is_empty() {
-            let failed = py.import(READS)?.call_method1(failure, (&row,))?;
-            if failed.is_truthy()? {
-                missing.insert(failed.extract()?);
+        if matches!(name, API | INVENTORY) {
+            if let Some(target) = reads::read_failed_target(&row, name)? {
+                missing.insert(target);
                 continue;
             }
+        } else if name != STATE {
+            continue;
         }
         if missing.is_empty() {
             continue;
@@ -556,10 +543,8 @@ fn completion_unresolved(rows: &Obj<'_>) -> PyResult<bool> {
                 if !result.is_instance_of::<PyDict>() || flag(&result, "success")? != Some(true) {
                     continue;
                 }
-                let target = py.import(READS)?.call_method1("state_read_target", (&row,))?;
-                let Ok(id) = target.extract::<&str>() else {
-                    continue;
-                };
+                let Some(target) = reads::read_state_target(&row)? else { continue };
+                let id = target.as_str();
                 if !missing.contains(id) {
                     continue;
                 }
