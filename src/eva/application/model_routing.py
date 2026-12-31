@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 from copy import copy
-from eva.application.direct_contact import current_utterance
+from eva.application.direct_contact import current_utterance, routing_text
 
 ASTRA = "gpt-6.3-astra"
 _DEEP = re.compile(
@@ -20,7 +20,7 @@ _FAILED = frozenset({"failed", "unavailable", "invalid_input", "read_already_fai
 
 
 def request_effort(text, completed=None, prior=()):
-    clause = " ".join(current_utterance(text).casefold().split())
+    clause = " ".join(current_utterance(routing_text(text)).casefold().split())
     history = (*prior, completed) if completed is not None else prior
     failures = sum(item.output.get("status") in _FAILED for item in history)
     if failures >= 2 or _DEEP.search(clause):

@@ -15,6 +15,72 @@ from tests.application.test_contact_model import Actions, IDENTITY, Model, turn
 from tests.application.test_conversation import _Memory, NOW
 
 
+class RoutedActions(Actions):
+    def memory_query_hints(self, turn):
+        return ()
+
+
+def test_router_uses_one_reader_for_a_framed_question_and_a_real_work_request():
+    from eva.adapters.local_tokenizer import native_text
+    from eva.application.model_routing import ASTRA
+    from eva.operations.display_speech import screen_prompt
+
+    class Readers(_Memory):
+        def read_contact_context(self, query):
+            calls.append(("contact", query.query_text))
+            return super().recall_for_presence(query)
+
+        def recall_for_presence_fast(self, query):
+            calls.append(("history", query.query_text))
+            return super().recall_for_presence(query)
+
+    class Contact(Model):
+        _model = ASTRA
+
+    contact = Contact(lambda *_: "Antwoord.")
+    work = Model(lambda *_: "Onderzoek.")
+    flow = LivingConversation(Readers(), work, IDENTITY, RoutedActions(), contact_model=contact)
+    native = native_text()
+    surface = native.media_voice_surface(True, True, "Testkamer")
+    for words, reader, model in (
+        ("Waarom is de lucht blauw? Antwoord met één korte zin.", "contact", contact),
+        ("Vergelijk deze plannen en onderbouw je keuze.", "history", work),
+        ("Wat weet je nog over mijn afspraken?", "history", contact),
+    ):
+        calls = []
+        spoken = native.voice_prompt(words, "owner", "owner", False, "Testpersoon", 88)
+        placed = native.voice_surface_prompt(spoken, words, surface, True)
+        raw = screen_prompt(placed, words)
+        request = replace(turn(text=raw), conversation_id="dashboard:fixture")
+        flow.respond(request)
+        assert calls == [(reader, words)]
+        assert model.calls[-1][0][0] is request
+    assert len(contact.calls) == 2 and len(work.calls) == 1
+
+
+def test_advised_first_turn_reads_history_once_before_calling_work():
+    calls = []
+
+    class Readers(_Memory):
+        def read_contact_context(self, query):
+            pytest.fail("the already selected work model must not first read contact data")
+
+        def recall_for_presence_fast(self, query):
+            calls.append("history")
+            return super().recall_for_presence(query)
+
+    def advise(*args, **kwargs):
+        calls.append("advice")
+        return ("Use the previous correction.",), None
+
+    contact = Model(lambda *_: pytest.fail("contact model must not run"))
+    work = Model(lambda *_: "Gecorrigeerd.")
+    flow = LivingConversation(Readers(), work, IDENTITY, RoutedActions(), contact_model=contact, outcome_advisor=advise)
+    flow.respond(turn(), (RecentConversationMessage("Eva", "Eerdere zin.", NOW),))
+    assert calls == ["advice", "history"]
+    assert work.calls[0][1]["self_context"][-1] == "Use the previous correction."
+
+
 def test_first_contact_preserves_context_and_never_starts_historical_retrieval():
     class UnavailableMemory:
         def recall_for_presence(self, query):

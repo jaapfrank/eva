@@ -42,6 +42,15 @@ def current_utterance(text: str) -> str:
     return _SPEAKER.sub("", text.split("\n[Eerder in dit lopende spraakgesprek:", 1)[0].strip()).removeprefix(UNBOUND_TURN)
 
 
+def routing_text(text: str) -> str:
+    """Only for planning. Retain the original turn for authorization and evidence."""
+    device, spoken = split_device(text)
+    if not device and not _SPEAKER.match(spoken) and not spoken.startswith((UNBOUND_TURN, WALL_GUIDANCE)):
+        return text
+    words = current_utterance(spoken)
+    return words.removeprefix(WALL_GUIDANCE) or words or text
+
+
 def after_unbound_turn(text: str) -> bool:
     """A negative hint about continuity only. Never an identity or permission."""
     _, rest = split_device(text.strip())

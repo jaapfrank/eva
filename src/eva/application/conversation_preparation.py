@@ -32,10 +32,9 @@ def _load():
         raise ImportError("Incompatible Eva conversation preparation")
     required = (
         "prepare_conversation",
-        "run_model_cycle",
         "recall_conversation",
     )
-    if getattr(native, "DIRECT_CYCLE_VERSION", None) != 1 or any(
+    if getattr(native, "DIRECT_CYCLE_VERSION", None) != 2 or any(
         not callable(getattr(native, name, None)) for name in required
     ):
         raise ImportError("Incomplete Eva conversation preparation")
@@ -62,12 +61,9 @@ class TurnPorts:
         "direct",
         "initiative",
         "contact",
-        "names",
         "receipts",
-        "memory",
         "completed",
         "seen",
-        "bridge",
         "context",
         "usages",
         "_phase_usage",

@@ -209,7 +209,7 @@ def test_provider_failure_never_reopens_a_request(engine, individual):
 
 def test_partial_module_is_rejected_before_receipt_recovery(monkeypatch):
     library = SimpleNamespace(
-        INTERFACE_VERSION=2, MODEL_CYCLE_VERSION=1, PREPARATION_VERSION=1, DIRECT_CYCLE_VERSION=1
+        INTERFACE_VERSION=2, MODEL_CYCLE_VERSION=1, PREPARATION_VERSION=1, DIRECT_CYCLE_VERSION=2
     )
     monkeypatch.setattr(preparation, "import_module", lambda _: library)
     with pytest.raises(ImportError, match="Incomplete"):
