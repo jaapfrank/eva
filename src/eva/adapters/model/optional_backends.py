@@ -3,7 +3,7 @@ import asyncio
 from contextlib import asynccontextmanager
 from hmac import compare_digest
 from types import MappingProxyType
-from typing import cast
+from typing import Any, cast
 from urllib.parse import urlsplit
 
 from pydantic_ai.models.wrapper import WrapperModel
@@ -40,8 +40,7 @@ class OptionalBackend(WrapperModel):
         self.admission_check = admission_check
         self.used = False
         self.row = MappingProxyType({})
-        backend = self._make_backend()
-        super().__init__(backend)
+        super().__init__(self._make_backend())
 
     def _checked_key(self, client=None):
         row, key = self.registry.connection(self.identifier, selected=self.selected)
@@ -66,20 +65,21 @@ class OptionalBackend(WrapperModel):
         verify = httpx2.create_ssl_context(trust_env=True) if local and url.scheme == "https" else True
         http = httpx2.AsyncClient(transport=self.transport, timeout=60, follow_redirects=False,
                                   trust_env=not local, verify=verify)
-        if self.row['kind']=='anthropic':
+        options: dict[str, Any] = dict(api_key=key, base_url=self.row["endpoint"], http_client=http, max_retries=0)
+        if self.row["kind"] == "anthropic":
             from anthropic import AsyncAnthropic
             from pydantic_ai.models.anthropic import AnthropicModel
             from pydantic_ai.providers.anthropic import AnthropicProvider
-            headers = ({'anthropic-workspace-id':self.row['workspace_id']} if self.row['workspace_id'] else {})
-            self.client=AsyncAnthropic(api_key=key,base_url=self.row['endpoint'],http_client=http,max_retries=0,default_headers=headers)
-            backend=AnthropicModel(self.row['model'],provider=AnthropicProvider(anthropic_client=self.client))
-        else:
-            from openai import AsyncOpenAI
-            from pydantic_ai.models.openai import OpenAIChatModel
-            from pydantic_ai.providers.openai import OpenAIProvider
-            self.client=AsyncOpenAI(api_key=key,base_url=self.row['endpoint'],http_client=http,max_retries=0)
-            backend=OpenAIChatModel(self.row['model'],provider=OpenAIProvider(openai_client=self.client))
-        return backend
+            workspace = self.row["workspace_id"]
+            headers = {"anthropic-workspace-id": workspace} if workspace else {}
+            self.client = AsyncAnthropic(**options, default_headers=headers)
+            return AnthropicModel(self.row["model"], provider=AnthropicProvider(anthropic_client=self.client))
+
+        from openai import AsyncOpenAI
+        from pydantic_ai.models.openai import OpenAIChatModel
+        from pydantic_ai.providers.openai import OpenAIProvider
+        self.client = AsyncOpenAI(**options)
+        return OpenAIChatModel(self.row["model"], provider=OpenAIProvider(openai_client=self.client))
 
     def _next_backend(self):
         backend = self._make_backend() if self.used else self.wrapped
@@ -92,9 +92,8 @@ class OptionalBackend(WrapperModel):
         if self.admission_check is not None:
             self.admission_check()
         self._checked_key(client)
-        values = dict(model_settings or {})
-        if not self._openai_settings:
-            values = {key: value for key, value in values.items() if not key.startswith("openai_")}
+        values = {key: value for key, value in (model_settings or {}).items()
+                  if self._openai_settings or not key.startswith("openai_")}
         values["max_tokens"] = self.max_tokens
         return cast(ModelSettings, values)
 

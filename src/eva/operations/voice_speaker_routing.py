@@ -598,6 +598,11 @@ def live_codex_reply(service, call, clean, prepare, *, timeout):
                         result = ("Open een nieuw spraakgesprek." if gate.saturated
                                   else InconclusiveVoice("Ik twijfel even wie er spreekt. Zeg je dat nog eens?"))
                         return
+            elif speaker_turn:
+                from eva.operations.voice_core_session import CoreTurns
+                turns = call.extensions.get("core_turns")
+                if isinstance(turns, CoreTurns):
+                    turns.observe_speaker(call, audience, member)
             if not prompt or len(prompt.encode("utf-8")) > 4096:
                 result = too_long if prompt else "Ik verstond je vraag niet. Kun je die herhalen?"
                 return

@@ -36,7 +36,17 @@ def retains_action_body(action_name):
 
 def retained_source_action_names():
     """Select existing historical readers without constructing provider grants."""
-    return tuple(name for name in _POLICY_MODULES if retains_observation(name))
+    # Resolve each optional provider only once per lookup. Never cache absence
+    # across lookups, as providers are independently installable.
+    resolved = {}
+    names = []
+    for name, module in _POLICY_MODULES.items():
+        if module not in resolved:
+            resolved[module] = receipt_policy(name)
+        policy = resolved[module]
+        if policy is not None and name in policy.OBSERVATION_ACTION_NAMES:
+            names.append(name)
+    return tuple(names)
 
 
 def retained_source_observation(action_name, arguments):

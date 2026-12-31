@@ -565,7 +565,11 @@ def create_appliance_wizard_app(
             raise HTTPException(status_code=401, detail="koppeling vereist")
         _require_same_origin(request)
         body = await _read_json(request)
-        synth = await asyncio.to_thread(service.synthesize_living_speech, str(body.get("text", "")))
+        # Old servers ignore wall_part. A stale display can never spend on a prefetch.
+        if "wall_part" in body:
+            synth = await asyncio.to_thread(service.synthesize_living_speech, str(body["wall_part"]), unpaid_only=True)
+        else:
+            synth = await asyncio.to_thread(service.synthesize_living_speech, str(body.get("text", "")))
         if synth is None:
             return Response(status_code=204, headers={"Cache-Control": "no-store"})
         audio_bytes, media_type = synth

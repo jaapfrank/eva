@@ -306,7 +306,7 @@ class MemoryAuthority:
 
     def recall_for_presence(self, query: RecallCurrentFacts) -> PresenceMemory:
         validate_json_value(query.scope)
-        _, selected, confirmed = engine().recollect_memory(self._repository, query)
+        selected, confirmed = engine().recollect_memory(self._repository, query)
         recall = query.build_recall(projection_version=query.projection_version, selected=selected)
         return PresenceMemory(recall=recall, confirmed_facts=confirmed)
 

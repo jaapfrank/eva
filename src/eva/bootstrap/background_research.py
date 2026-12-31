@@ -1,32 +1,52 @@
 """Reuse native source research within one admitted digital task and its budget."""
-import hashlib
+from eva.adapters.local_tokenizer import native_text
 import re
-from urllib.parse import urlsplit
 
-from eva.contracts.canonical_json import canonical_sha256
 from eva.application.conversation import ConversationConflict, ConversationExecutionLimitReached, ConversationModelUsage
 
 
-class AccountedResearch:
+class JournaledResearch:
+    """One provider attempt has one closing entry, including failed or cancelled reads."""
+
+    def __init__(self, model, turn, journal, authorize):
+        self.model, self.turn, self.journal, self.authorize = model, turn, journal, authorize
+
+    def native_research_timeout_seconds(self):
+        return self.model.native_research_timeout_seconds()
+
+    def research_request_payload(self, **kwargs):
+        return self.model.research_request_payload(**kwargs)
+
+    def research_configuration_sha256(self):
+        return self.model.research_configuration_sha256()
+
+    def _request(self, **kwargs):
+        request_id = self.journal.begin_model_request(self.turn)
+        try:
+            artifact = self.model.research_current_options(**kwargs)
+        except BaseException as error:
+            usage = getattr(error, "model_usage", None)
+            if not isinstance(usage, ConversationModelUsage):
+                usage = ConversationModelUsage.unmeasured()
+            self.journal.complete_model_request(self.turn, request_id, usage, outcome="failed")
+            raise
+        # Persist consumption before cancellation or renewed authorization can fail.
+        self.journal.complete_model_request(self.turn, request_id, artifact.usage)
+        self.authorize(self.turn)
+        return artifact
+
+
+class AccountedResearch(JournaledResearch):
     """Bind native research to the task journal; replay remains owned by tools."""
 
     def __init__(self, research, *, turn, journal, authorize, grant, input_bound, output_bound):
-        self.research, self.turn, self.journal = research, turn, journal
-        self.authorize, self.grant = authorize, grant
+        super().__init__(research, turn, journal, authorize)
+        self.grant = grant
         if not input_bound or not output_bound:
             raise ValueError("research requires configured per-response bounds")
         self.input_bound, self.output_bound = input_bound, output_bound
         self.deadline_failure = None
         self.citation_failure = None
-
-    def native_research_timeout_seconds(self):
-        return self.research.native_research_timeout_seconds()
-
-    def research_request_payload(self, **kwargs):
-        return self.research.research_request_payload(**kwargs)
-
-    def research_configuration_sha256(self):
-        return self.research.research_configuration_sha256()
 
     def research_current_options(self, **kwargs):
         self.authorize(self.turn)
@@ -45,24 +65,15 @@ class AccountedResearch:
         # journal entry makes its usage unknown. The contact model's default
         # response size is not the remaining budget of a digital research task.
         remaining_output = self.grant.maximum_output_tokens - used.output_tokens
-        request_id = self.journal.begin_model_request(self.turn)
+        from eva.adapters.model.contracts import ConversationModelDeadlineExceeded, ResearchCitationError
         try:
-            artifact = self.research.research_current_options(
-                **kwargs, output_tokens_limit=remaining_output)
-        except BaseException as error:
-            usage = getattr(error, "model_usage", None)
-            if not isinstance(usage, ConversationModelUsage):
-                usage = ConversationModelUsage.unmeasured()
-            self.journal.complete_model_request(self.turn, request_id, usage, outcome="failed")
-            from eva.adapters.model.contracts import ConversationModelDeadlineExceeded, ResearchCitationError
-            if isinstance(error, ConversationModelDeadlineExceeded):
-                self.deadline_failure = error
-            elif isinstance(error, ResearchCitationError):
-                self.citation_failure = error
+            artifact = self._request(**kwargs, output_tokens_limit=remaining_output)
+        except ConversationModelDeadlineExceeded as error:
+            self.deadline_failure = error
             raise
-        # Complete once, before any subsequent validation or cancellation can fail.
-        self.journal.complete_model_request(self.turn, request_id, artifact.usage)
-        self.authorize(self.turn)
+        except ResearchCitationError as error:
+            self.citation_failure = error
+            raise
         if artifact.usage.measurement != "measured" or artifact.usage.model_attempts != 1:
             raise ConversationConflict("research usage is not one measured model request")
         actual = self.journal.model_usage(self.turn)
@@ -106,21 +117,19 @@ def task_research_tools(engine, model, *, turn, journal, authorize, grant, profi
     class TaskResearchTools(PostgresExternalConversationTools):
         # The generic orchestrator first persists its failed tool receipt. Surface
         # the original deadline before unknown usage can mask it as budget failure.
-        def execute(self, *args, **kwargs):
-            result = super().execute(*args, **kwargs)
+        @staticmethod
+        def _checked(result):
             if research.deadline_failure is not None:
                 raise research.deadline_failure
             if research.citation_failure is not None:
                 raise research.citation_failure
             return result
 
+        def execute(self, *args, **kwargs):
+            return self._checked(super().execute(*args, **kwargs))
+
         def pending(self, *args, **kwargs):
-            result = super().pending(*args, **kwargs)
-            if research.deadline_failure is not None:
-                raise research.deadline_failure
-            if research.citation_failure is not None:
-                raise research.citation_failure
-            return result
+            return self._checked(super().pending(*args, **kwargs))
 
     return TaskResearchTools(engine, adapter, adapter, authorize_turn=authorize)
 
@@ -168,39 +177,6 @@ def report_delivery(spec, corrections):
     return (guidance,), not _FIXED_FORMAT.search(task)
 
 
-def verified_artifact_urls(receipt, title):
-    """Check the stored artifact and its binding before presenting any citations."""
-    data = receipt.output
-    if (data.get("status") != "verified"
-            or data.get("verification_scope") != "research_artifact_only"):
-        return
-    artifact, proof = data.get("result"), data.get("proof")
-    if not isinstance(artifact, dict) or not isinstance(proof, dict):
-        return
-    evidence, content, sources = proof.get("evidence"), artifact.get("content"), artifact.get("sources")
-    if (not isinstance(evidence, dict) or not isinstance(content, str) or not isinstance(sources, list)
-            or artifact.get("verification_scope") != "research_artifact_only"
-            or artifact.get("question") != receipt.call.arguments.get("question")
-            or artifact.get("title") != title):
-        return
-    try:
-        if (evidence.get("artifact_sha256") != canonical_sha256(artifact)
-                or artifact.get("content_sha256") != hashlib.sha256(content.encode()).hexdigest()):
-            return
-    except (ValueError, TypeError):
-        return
-    for source in sources:
-        url = source.get("url") if isinstance(source, dict) else None
-        if not isinstance(url, str) or len(url) > 2048 or not re.fullmatch(r'https://[^\s\x00-\x1f\x7f<>"\\]+', url):
-            continue
-        try:
-            parsed = urlsplit(url)
-            if parsed.hostname and parsed.username is None and parsed.port != 0:
-                yield url
-        except ValueError:
-            continue
-
-
 def retain_research_sources(text, receipts):
     """Recover omitted links, never interpolating untrusted page titles or clipping the model's answer."""
     if not text.strip() or text.lstrip().startswith(("{", "[{", "```", "<")):
@@ -213,7 +189,7 @@ def retain_research_sources(text, receipts):
     for receipt in receipts:
         if receipt.call.name != "research_current_options":
             continue
-        for url in verified_artifact_urls(receipt, receipt.call.arguments.get("title")):
+        for url in native_text().model_research_urls(receipt, receipt.call.arguments.get("title")):
             if url in seen:
                 continue
             seen.add(url)

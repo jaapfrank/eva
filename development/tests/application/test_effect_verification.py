@@ -120,3 +120,22 @@ def test_missing_selected_state_fails_closed() -> None:
         _projection().project_observed(
             {"entity_id": "input_boolean.eva_test"}
         )
+
+
+def test_pointer_decodes_escaped_keys_once_and_selects_array_items() -> None:
+    projection = EffectVerificationProjection((
+        EffectVerificationField("status", "arguments", "/~01/", "/~1/~0/1"),
+    ))
+    assert projection.matches(
+        resource="device", arguments={"~1": {"": True}},
+        observed_state={"/": {"~": [False, True]}},
+    )
+
+
+@pytest.mark.parametrize("index", ["+1", "01", "-", "١", "9" * 100])
+def test_array_index_must_be_canonical_and_in_range(index: str) -> None:
+    projection = EffectVerificationProjection((
+        EffectVerificationField("status", "arguments", "", f"/{index}"),
+    ))
+    with pytest.raises(EffectVerificationError, match="array"):
+        projection.project_observed(["first", "second"])

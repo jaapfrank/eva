@@ -107,10 +107,9 @@ def test_compacted_ingress_replay_is_explicitly_expired_and_never_loaded(monkeyp
     class Timeline:
         def create_thread(self, **kwargs):
             raise CheckpointConflict("already exists")
-        def events(self, _):
-            return (durable,)
-        def load(self, _):
-            pytest.fail("compacted ingress must never resume")
+        def load_with_events(self, _, *, journal_order):
+            assert journal_order
+            return object(), (durable,)
     j._timeline = Timeline()
     original = canonical_sha256(durable.payload)
     with pytest.raises(ConversationConflict, match="day text has expired"):
@@ -203,7 +202,7 @@ def test_expired_ingress_still_rejects_reused_message_identity(monkeypatch, chan
     durable.occurred_at = j._timestamp(turn().occurred_at)
     def duplicate(**kwargs):
         raise CheckpointConflict("already exists")
-    j._timeline = SimpleNamespace(create_thread=duplicate, events=lambda _: (durable,))
+    j._timeline = SimpleNamespace(create_thread=duplicate, load_with_events=lambda _, **kw: (object(), (durable,)))
     changes = {"text": {"text": "Different synthetic input"},
         "principal": {"principal_id": "person:other", "audience": None},
         "timestamp": {"occurred_at": "2026-10-18T10:01:00Z"}}[change]

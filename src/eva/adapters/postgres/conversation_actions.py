@@ -379,16 +379,7 @@ class PostgresConversationActions:
             )
         except ValueError as error:
             raise ConversationConflict(str(error)) from error
-        timeline = self._timeline(turn)
-        thread_id = self._validated_file_edit_thread_id(turn)
-        data = _actions().journal_action_data(turn, call, "edit_plan", arguments, plan)
-        events = self._admit_action(timeline, turn, thread_id, data, checkpoint="prepared",
-            event_type="VALIDATED_FILE_EDIT_PREPARED", phase="validated_file_edit_prepared",
-            operation_id=self._validated_file_edit_operation_id(turn), conflict="validated file edit replay differs")
-        if len(events) == 1:
-            self._resume_validated_file_edit(turn, events)
-            events = timeline.events(thread_id)
-        return self._validated_file_edit_receipt(turn, events)
+        return _actions().journal_prepared(self, turn, call, "edit_plan", arguments, plan)
 
     def _execute_repository_improvement(
         self, turn: ConversationTurn, call: ConversationActionCall
@@ -408,16 +399,7 @@ class PostgresConversationActions:
             raise ConversationConflict(str(error)) from error
         if not snapshot.failed_checks:
             raise ConversationConflict("repository has no evidenced improvement")
-        thread_id = self._repository_improvement_thread_id(turn)
-        data = _actions().journal_action_data(turn, call, "snapshot", None, snapshot)
-        timeline = self._timeline(turn)
-        events = self._admit_action(timeline, turn, thread_id, data, checkpoint="snapshot",
-            event_type="REPOSITORY_SNAPSHOT_RECORDED", phase="repository_snapshot_recorded",
-            operation_id=self._repository_improvement_operation_id(turn), conflict="repository improvement replay differs")
-        if events[-1].event_type not in _REPOSITORY_IMPROVEMENT_TERMINAL_EVENTS:
-            self._resume_repository_improvement(turn, events)
-            events = timeline.events(thread_id)
-        return self._repository_improvement_receipt(turn, events)
+        return _actions().journal_prepared(self, turn, call, "snapshot", None, snapshot)
 
     def _resume_repository_improvement(
         self, turn: ConversationTurn, events: tuple[TimelineEvent, ...]
@@ -455,16 +437,7 @@ class PostgresConversationActions:
             source_directory=str(arguments["source_directory"]),
             destination_directory=str(arguments["destination_directory"]),
         )
-        timeline = self._timeline(turn)
-        thread_id = self._file_batch_thread_id(turn)
-        data = _actions().journal_action_data(turn, call, "batch", arguments, plan)
-        events = self._admit_action(timeline, turn, thread_id, data, checkpoint="admitted",
-            event_type="FILE_BATCH_ADMITTED", phase="file_batch_admitted",
-            operation_id=self._file_batch_operation_id(turn), conflict="bestandsbatchreplay verschilt")
-        if len(events) == 1:
-            self._resume_file_batch(turn, events)
-            events = timeline.events(thread_id)
-        return self._file_batch_receipt(turn, events)
+        return _actions().journal_prepared(self, turn, call, "batch", arguments, plan)
 
     def _resume_file_batch(
         self, turn: ConversationTurn, events: tuple[TimelineEvent, ...]

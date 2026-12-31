@@ -8,7 +8,7 @@ const src = fs.readFileSync(path.resolve(__dirname,
   '../../../src/eva/adapters/api/dashboard_static/eva-voice.js'), 'utf8');
 const tick = () => new Promise(resolve=>setImmediate(resolve));
 
-function wall(mode, schedule=setTimeout, delayedTrack=false, turnReply={}) {
+function wall(mode, schedule=setTimeout, delayedTrack=false, turnReply={}, probe=null) {
   const calls=[], signals=[], errors=[], chunks=[], urls=[], audio=[];
   const now={ms:0};
   let output, opened, controller, releaseHeaders;
@@ -53,6 +53,7 @@ function wall(mode, schedule=setTimeout, delayedTrack=false, turnReply={}) {
     const body=JSON.parse(opts.body);
     calls.push(body);
     signals.push(opts.signal);
+    if (body.transport_only) return Response.json({turn_id:body.turn_id,text:null});
     if (!body.speech_for) return Response.json({turn_id:body.turn_id,text:'Voorbeeld.',...turnReply});
     if (mode==='old' || mode==='unsupported') return Response.json({turn_id:body.speech_for,wav:'UklG'});
     if (mode==='delayed') await new Promise(resolve=>releaseHeaders=resolve);
@@ -75,10 +76,11 @@ function wall(mode, schedule=setTimeout, delayedTrack=false, turnReply={}) {
     atob, TextDecoder, TextEncoder, AbortController, setTimeout:schedule, clearTimeout,
     Audio:Player, Date:{now:()=>now.ms}});
   window.evaBindCoreVoice(pc,dc,{protocol:'codex_v3',media:'input',direct_dialogue:true,
-    session_id:'mic',turn_token:'opaque',display_audio:true,display_pcm:mode==='pcm'}, msg=>errors.push(msg));
+    session_id:'mic',turn_token:'opaque',display_audio:true,display_pcm:mode==='pcm',prepare_transport:!!probe}, msg=>errors.push(msg));
   if (!delayedTrack) pc.ontrack({track,streams:[{}]});
   deliver({type:'session.started'});
   const turn={id:'u',role:'user',transcript:'Lees mijn bericht.'};
+  if (probe) pc.evaProbe={id:turn.id,check:probe};
   deliver({type:'turn.created',turn});
   if (!delayedTrack) {
     assert.equal(element.muted,true);
@@ -352,5 +354,36 @@ test('native interruption, privacy change or wrong turn cuts all queued speech',
     assert.equal(w.signals[1].aborted,true);
     assert.equal(w.calls.length,2);
     w.pc.evaCloseCore();
+  }
+});
+
+test('a late handoff can warm local transport once without sending any words or controlling playback',async t=>{
+  for (const interrupted of [false,true]) {
+    let release;
+    const pending=new Promise(resolve=>{release=resolve;});
+    const w=wall('pcm',setTimeout,false,{},pending);
+    t.after(()=>w.pc.evaCloseCore());
+    w.deliver({type:'delegation.created',item:{type:'delegation',target:'client',handoff_id:'h',user_bidi_turn_id:'u'}});
+    await new Promise(resolve=>setTimeout(resolve,10));
+    assert.deepEqual(w.calls,[{session_id:'mic',turn_token:'opaque',turn_id:'u',
+      stream_audio:true,handoff:true,transport_only:true}]);
+    assert.equal(w.queued.length,0);
+    if (interrupted) w.interrupt();
+    release();
+    await tick();
+    assert.equal(w.pc.evaDelivery.submitted,interrupted?0:1);
+    assert.equal(w.calls.length,interrupted?1:3);
+    if (interrupted) continue;
+    assert.equal(w.calls[2].speech_for,'u');
+    w.send(record({pcm24:Buffer.alloc(960,1).toString('base64')}));
+    await tick();
+    assert.equal(w.queued.length,1);
+    assert.equal(w.queued[0].when,1.085);
+    w.send(record({pcm24:Buffer.alloc(3840,1).toString('base64')})+record({done:true}));
+    await tick();
+    assert.ok(Math.abs(w.queued[1].when-1.105)<1e-6);
+    for (const n of w.queued) n.onended();
+    await tick();
+    assert.equal(w.pc.evaDelivery.played_replies,1);
   }
 });

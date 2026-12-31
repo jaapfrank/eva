@@ -280,6 +280,7 @@ class LocalDutchWakeWordDaemon:
     MODEL_DIR_NAME = "vosk-model-small-nl-0.22"
     RUST_EDGE_BIN = Path("/usr/local/bin/eva-edge-rs")
     IDLE_REAP_SECONDS = 120.0
+    PREPARE_RETRY_SECONDS = 1.0
     STT_IDLE_REAP_SECONDS = 30.0 if sys.platform.startswith("linux") else 60.0
 
     def __init__(self, runtime_root: Path, *, auto_warm: bool = False) -> None:
@@ -310,6 +311,11 @@ class LocalDutchWakeWordDaemon:
         self._keep_stt_ready = self._prewarm_stt and not 1 <= idle <= 86400
         self._reaper_running = False
         self._closed = False
+        # The daemon lock serializes starts. A close can signal the one startup
+        # watchdog while its owner is still blocked reading the readiness line.
+        self._startup_gate = threading.Lock()
+        self._startup_done = threading.Event()
+        self._prepare_after = 0.0
         self._preparing = False
         if auto_warm and os.name != "nt":
             threading.Thread(
@@ -339,6 +345,10 @@ class LocalDutchWakeWordDaemon:
             if self._prewarm_stt:
                 self._ensure_stt_worker_locked()
 
+    def _can_prepare_locked(self) -> bool:
+        return (not self._closed and time.monotonic() >= self._prepare_after
+                and (self._stt_proc is None or self._stt_proc.poll() is not None))
+
     def prepare_transcription(self) -> None:
         """Overlap the normal cold start with speech already in progress.
 
@@ -348,7 +358,7 @@ class LocalDutchWakeWordDaemon:
         if not self._lock.acquire(blocking=False):
             return
         try:
-            if self._closed or self._preparing or self._stt_proc is not None:
+            if self._preparing or not self._can_prepare_locked():
                 return
             self._preparing = True
             try:
@@ -361,14 +371,17 @@ class LocalDutchWakeWordDaemon:
     def _prepare_turn(self) -> None:
         with self._lock:
             try:
-                if not self._closed and self._stt_proc is None:
+                if self._can_prepare_locked():
                     self._ensure_stt_worker_locked(prepare=True)
             finally:
                 self._preparing = False
 
     def close(self) -> None:
-        with self._lock:
+        # Latch first. A startup watchdog may not have entered wait() yet.
+        with self._startup_gate:
             self._closed = True
+            self._startup_done.set()
+        with self._lock:
             proc, stt_proc = self._proc, self._stt_proc
             self._proc = self._stt_proc = None
             self._wake_uses_stt = False
@@ -482,14 +495,23 @@ class LocalDutchWakeWordDaemon:
     def _worker_reply(self, proc: subprocess.Popen[str], payload: dict[str, Any] | None = None) -> dict[str, Any]:
         # A stalled pipe holds the daemon lock, so the idle reaper cannot rescue it.
         # Kill only this process group, then let its caller close and retire the pipes.
-        expired = threading.Event()
+        starting = payload is None
+        deadline = self.START_TIMEOUT_SECONDS if starting else self.REPLY_TIMEOUT_SECONDS
+        finished = self._startup_done if starting else threading.Event()
+        if starting:
+            finished.clear()
+            if self._closed:
+                raise RuntimeError("local speech closed")
+        expired = False
 
-        def abort() -> None:
-            expired.set()
+        def watch() -> None:
+            nonlocal expired
+            if finished.wait(deadline) and not (starting and self._closed):
+                return
+            expired = True
             terminate_process_tree(proc, timeout_s=0.5)
 
-        guard = threading.Timer(self.START_TIMEOUT_SECONDS if payload is None else self.REPLY_TIMEOUT_SECONDS, abort)
-        guard.daemon = True
+        guard = threading.Thread(target=watch, daemon=True, name="eva-speech-watch")
         guard.start()
         try:
             assert proc.stdout is not None
@@ -499,15 +521,17 @@ class LocalDutchWakeWordDaemon:
                 proc.stdin.flush()
             line = proc.stdout.readline()
         finally:
-            guard.cancel()
+            finished.set()
             guard.join()  # A late timeout must never race with the next request.
-        if expired.is_set():
+        if expired:
             raise TimeoutError("local speech worker")
         return json.loads(line)
 
     def _start_worker(
         self, command: list[str], fallback: str, *, env: dict[str, str] | None = None,
     ) -> tuple[subprocess.Popen[str] | None, str]:
+        if self._closed:
+            return None, ""
         proc = None
         try:
             proc = subprocess.Popen(  # noqa: S603 - pinned offline recognizer
@@ -515,12 +539,24 @@ class LocalDutchWakeWordDaemon:
                 stderr=subprocess.DEVNULL, text=True, bufsize=1, start_new_session=(os.name != "nt"),
             )
             info = self._worker_reply(proc)
-            if info.get("ready"):
+            if info.get("ready") and not self._closed:
                 return proc, str(info.get("engine") or fallback)
         except Exception:
             pass
         self._terminate_proc(proc)
         return None, ""
+
+    def _publish_worker_locked(self, proc: subprocess.Popen[str], *, speech: bool) -> bool:
+        # Never publish a process if close won the race after its readiness line.
+        with self._startup_gate:
+            if not self._closed:
+                if speech:
+                    self._stt_proc = proc
+                else:
+                    self._proc = proc
+                return True
+        self._terminate_proc(proc)
+        return False
 
     def _ensure_worker_locked(self) -> subprocess.Popen[str] | None:
         if self._closed:
@@ -541,7 +577,8 @@ class LocalDutchWakeWordDaemon:
                 cmd.extend(["--vad-model", str(vad_path)])
             proc, engine = self._start_worker(cmd, "rust-sherpa-kws-3.3m")
             if proc is not None:
-                self._proc = proc
+                if not self._publish_worker_locked(proc, speech=False):
+                    return None
                 self._last_used_mono = time.monotonic()
                 self._available = True
                 self._engine_name = engine
@@ -569,12 +606,18 @@ class LocalDutchWakeWordDaemon:
         proc, self._stt_engine = (
             self._spawn_python_worker_locked(prepare=True) if prepare else self._spawn_python_worker_locked()
         )
-        self._stt_proc = proc
-        if proc is not None:
-            self._stt_last_used_mono = time.monotonic()
-            if self._prewarm_stt:
-                print(f"Eva local speech ready engine={self._stt_engine}", flush=True)
-            self._ensure_reaper_locked()
+        if proc is None:
+            if prepare:
+                # Only speculative hints back off. A real request can recover immediately.
+                self._prepare_after = time.monotonic() + self.PREPARE_RETRY_SECONDS
+            return None
+        if not self._publish_worker_locked(proc, speech=True):
+            return None
+        self._prepare_after = 0.0
+        self._stt_last_used_mono = time.monotonic()
+        if self._prewarm_stt:
+            print(f"Eva local speech ready engine={self._stt_engine}", flush=True)
+        self._ensure_reaper_locked()
         return proc
 
     def _exchange_locked(self, proc: subprocess.Popen[str], payload: dict[str, Any]) -> dict[str, Any] | None:
@@ -601,6 +644,7 @@ class LocalDutchWakeWordDaemon:
     def status(self) -> dict[str, Any]:
         import importlib.util
 
+        transcriber = self._stt_proc
         rust_ready = self._rust_assets_ready()
         has_whisper = importlib.util.find_spec("faster_whisper") is not None
         model_present = rust_ready or has_whisper or (self.model_dir / "conf").is_dir()
@@ -612,7 +656,7 @@ class LocalDutchWakeWordDaemon:
         return {
             "offline_model_ready": model_present,
             "engine": getattr(self, "_engine_name", default_engine),
-            "transcriber": self._stt_engine if self._stt_proc is not None else "",
+            "transcriber": self._stt_engine if transcriber is not None and transcriber.poll() is None else "",
             "wake_phrases": ["Hé Eva", "Hey Eva", "Hoi Eva", "Hallo Eva"],
         }
 

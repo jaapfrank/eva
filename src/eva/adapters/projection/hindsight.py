@@ -469,66 +469,29 @@ class HindsightMemoryEngine:
         digest = hashlib.sha256(household_id.encode("utf-8")).hexdigest()
         return f"eva-household-{digest[:32]}"
 
-    def _resolve_active_household_reference(
-        self, *, principal_id: str, household_id: str
-    ) -> HouseholdConsentReference | None:
-        resolver = self._active_household_consent_resolver
-        if resolver is None:
-            raise HindsightMemoryScopeError("household memory has no active mandate resolver")
-        try:
-            return resolver.active_reference(principal_id=principal_id, household_id=household_id,
-                now=datetime.now(tz=timezone.utc).replace(microsecond=0))
-        except Exception as error:
-            raise HindsightMemoryScopeError("household memory mandate could not be resolved") from error
-
-    def _household_admitted(self, audience: MemoryAudience) -> bool:
-        assert audience.household_id is not None
-        assert audience.household_consent_ref is not None
-        return self._resolve_active_household_reference(
-            principal_id=audience.principal_id, household_id=audience.household_id,
-        ) == audience.household_consent_ref
-
-    def _require_active_group_audience(
-        self, audience: MemoryAudience
-    ) -> TelegramGroupConsentReference:
-        """Resolve the live grant and bind it to the durable document audience."""
-
-        if audience.kind != "telegram_group":
-            raise HindsightMemoryScopeError("memory audience is not a Telegram group")
-        if self._active_group_consent_resolver is None:
-            raise HindsightMemoryScopeError(
-                "Telegram group memory has no active consent resolver"
-            )
-        assert audience.group_chat_id is not None
-        assert audience.consent_ref is not None
-        active = self._resolve_active_group_reference(
-            principal_id=audience.principal_id,
-            group_chat_id=audience.group_chat_id,
-        )
-        if active != audience.consent_ref:
-            raise HindsightMemoryScopeError(
-                "Telegram group memory consent is not active and exact"
-            )
-        return active
-
-    def _resolve_active_group_reference(
-        self, *, principal_id: str, group_chat_id: str
-    ) -> TelegramGroupConsentReference | None:
-        if self._active_group_consent_resolver is None:
-            raise HindsightMemoryScopeError(
-                "Telegram group memory has no active consent resolver"
-            )
+    def _active_reference(
+        self, audience: MemoryAudience, principal_id: str,
+    ) -> HouseholdConsentReference | TelegramGroupConsentReference | None:
+        """One live provider read. The caller checks the exact recorded operation."""
         now = datetime.now(tz=timezone.utc).replace(microsecond=0)
+        if audience.kind == "household" and audience.household_id is not None:
+            household = self._active_household_consent_resolver
+            if household is None:
+                raise HindsightMemoryScopeError("household memory has no active mandate resolver")
+            try:
+                return household.active_reference(
+                    principal_id=principal_id, household_id=audience.household_id, now=now)
+            except Exception as error:
+                raise HindsightMemoryScopeError("household memory mandate could not be resolved") from error
+        if audience.kind != "telegram_group" or audience.group_chat_id is None:
+            raise HindsightMemoryScopeError("memory audience is not a Telegram group")
+        group = self._active_group_consent_resolver
+        if group is None:
+            raise HindsightMemoryScopeError("Telegram group memory has no active consent resolver")
         try:
-            return self._active_group_consent_resolver.active_reference(
-                principal_id=principal_id,
-                group_chat_id=group_chat_id,
-                now=now,
-            )
+            return group.active_reference(principal_id=principal_id, group_chat_id=audience.group_chat_id, now=now)
         except Exception as error:
-            raise HindsightMemoryScopeError(
-                "Telegram group memory consent could not be resolved"
-            ) from error
+            raise HindsightMemoryScopeError("Telegram group memory consent could not be resolved") from error
 
     @staticmethod
     def _empty_presence(query: RecallCurrentFacts) -> PresenceMemory:
@@ -1394,35 +1357,6 @@ class HindsightMemoryEngine:
         self, bank_id: str, operation_id: str, *, retry_existing_failure: bool = False
     ) -> dict[str, Any]:
         return engine().retention_wait(self, bank_id, operation_id, retry_existing_failure)
-
-    def _active_source_consent(
-        self, audience: MemoryAudience, subject_id: str, operation_id: str,
-    ) -> bool:
-        """Re-read consent for the exact subject and recorded operation at recall time."""
-        if audience.kind == "telegram_group":
-            assert audience.group_chat_id is not None
-            try:
-                reference = TelegramGroupConsentReference(
-                    principal_id=subject_id, group_chat_id=audience.group_chat_id,
-                    operation_id=operation_id,
-                )
-            except ValueError as error:
-                raise HindsightMemoryScopeError(
-                    "Hindsight group memory has invalid consent metadata"
-                ) from error
-            return self._resolve_active_group_reference(
-                principal_id=subject_id, group_chat_id=audience.group_chat_id,
-            ) == reference
-        assert audience.kind == "household" and audience.household_id is not None
-        try:
-            retained = HouseholdConsentReference(
-                principal_id=subject_id, household_id=audience.household_id, operation_id=operation_id,
-            )
-        except ValueError as error:
-            raise HindsightMemoryScopeError("Hindsight household memory lacks exact mandate") from error
-        return self._resolve_active_household_reference(
-            principal_id=retained.principal_id, household_id=retained.household_id,
-        ) == retained
 
     def recall_for_presence(self, query: RecallCurrentFacts) -> PresenceMemory:
         """Recall semantic memories directly from Hindsight for model Presence."""

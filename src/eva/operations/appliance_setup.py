@@ -5265,17 +5265,15 @@ class ApplianceSetupService:
             self._load_character().get("display_name", "Eva"), wishes,
         )
 
-    def synthesize_living_speech(self, text: str) -> tuple[bytes, str] | None:
+    def synthesize_living_speech(self, text: str, *, unpaid_only: bool = False) -> tuple[bytes, str] | None:
         """Synthesize natural spoken audio matched to the configured household language via Edge TTS or cloud TTS."""
         clean_text = re.sub(r"\s+", " ", (text or "").strip())[:1400]
         if not clean_text:
             return None
-        lang_profile = resolve_language_profile(
-            str(self._load_state().get("profile", {}).get("language") or "nl-NL")
-        )
-
+        language = self._load_state().get("profile", {}).get("language") or "nl-NL"
         return self._speech_fallback.synthesize(
-            clean_text, lang_profile, synthesize_neural_dutch_mp3, self._find_realtime_api_key,
+            clean_text, resolve_language_profile(str(language)), synthesize_neural_dutch_mp3,
+            (lambda _: None) if unpaid_only else self._find_realtime_api_key,
         )
 
     # ------------------------------------------------------------------
@@ -6300,8 +6298,9 @@ class ApplianceSetupService:
         snap["boards"] = boards_list
         snap["server_boot_id"] = self._server_boot_id
         snap["language"] = resolve_language_profile(str(state["profile"].get("language") or "nl-NL")).code
-        from eva.operations.voice_core_session import live_choice
+        from eva.operations.voice_core_session import live_choice, paid_audio_enabled
         snap["realtime_voice"] = live_choice(state)
+        snap["wall_speech_parts"] = not paid_audio_enabled(state)
         from eva.operations.doorbell_tts_ring import read_wall_proactive_alerts
 
         hub = self._integration_hub()

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from importlib import metadata
-import os
 import re
 from typing import TYPE_CHECKING
 
@@ -25,10 +24,6 @@ if TYPE_CHECKING:
     from eva.application.module_registry import ModuleRegistry
 
 
-def _items(name: str) -> tuple[str, ...]:
-    return tuple(sorted({item.strip() for item in os.environ.get(name, "").split(",") if item.strip()}))
-
-
 _PROVIDER_ID = re.compile(r"^[a-z][a-z0-9_.-]{1,63}$")
 _ENTRY_POINT_GROUP = "eva2.external_providers"
 
@@ -36,14 +31,9 @@ _ENTRY_POINT_GROUP = "eva2.external_providers"
 def load_external_provider_settings() -> ExternalProviderSettings | None:
     """Load explicit provider factories without teaching bootstrap their semantics."""
 
-    loaded: list[LoadedProvider] = []
-    for factory in _provider_factories():
-        settings = factory.load_settings()
-        if settings is not None:
-            loaded.append(LoadedProvider(factory.provider_id, factory, settings))
-    if not loaded:
-        return None
-    return ExternalProviderSettings(tuple(loaded))
+    loaded = tuple(LoadedProvider(factory.provider_id, factory, settings)
+                   for factory in _provider_factories() if (settings := factory.load_settings()) is not None)
+    return ExternalProviderSettings(loaded) if loaded else None
 
 
 def build_external_provider_bundle(
@@ -99,48 +89,40 @@ def compose_provider_bundle(contributions: Iterable[tuple[str, ProviderContribut
 
 
 def _provider_factories() -> tuple[RuntimeProviderFactory, ...]:
-    from eva.providers.bundled import bundled_provider_factories, bundled_provider_ids
+    from eva.providers.bundled import bundled_provider_factories, bundled_provider_ids, provider_ids
 
-    disabled = _items("EVA_EXTERNAL_PROVIDERS_DISABLED")
+    disabled = provider_ids("EVA_EXTERNAL_PROVIDERS_DISABLED")
     if any(_PROVIDER_ID.fullmatch(value) is None for value in disabled):
         raise RuntimeError("EVA_EXTERNAL_PROVIDERS_DISABLED is invalid")
-    builtins = tuple(bundled_provider_factories(exclude=disabled))
-    requested = _items("EVA_EXTERNAL_PROVIDER_PLUGINS")
+    requested = provider_ids("EVA_EXTERNAL_PROVIDER_PLUGINS")
     if any(_PROVIDER_ID.fullmatch(provider_id) is None for provider_id in requested):
         raise RuntimeError("EVA_EXTERNAL_PROVIDER_PLUGINS is invalid")
     builtin_ids = bundled_provider_ids()
     if builtin_ids.intersection(requested):
         raise RuntimeError("a built-in provider must not be requested as a plugin")
-    if set(disabled) - (builtin_ids | set(requested)):
+    if disabled - builtin_ids - requested:
         raise RuntimeError("disabled external provider is not registered")
-    discovered = _entry_point_factories(tuple(name for name in requested if name not in disabled))
-    factories = (*builtins, *discovered)
+    builtins = bundled_provider_factories(exclude=disabled)
+    factories = (*builtins, *_entry_point_factories(requested - disabled))
     ids = [factory.provider_id for factory in factories]
-    if (
-        any(_PROVIDER_ID.fullmatch(provider_id) is None for provider_id in ids)
-        or len(ids) != len(set(ids))
-    ):
+    if len(ids) != len(set(ids)) or not all(map(_PROVIDER_ID.fullmatch, ids)):
         raise RuntimeError("external provider registry contains invalid identities")
     return factories
 
 
-def _entry_point_factories(
-    requested: tuple[str, ...],
-) -> tuple[RuntimeProviderFactory, ...]:
+def _entry_point_factories(requested: frozenset[str]) -> tuple[RuntimeProviderFactory, ...]:
     if not requested:
         return ()
-    matches = [
-        entry_point
-        for entry_point in metadata.entry_points().select(group=_ENTRY_POINT_GROUP)
-        if entry_point.name in requested
-    ]
-    if len({entry_point.name for entry_point in matches}) != len(matches):
-        raise RuntimeError("an admitted external provider plugin is duplicated")
-    selected = {entry_point.name: entry_point for entry_point in matches}
-    if set(selected) != set(requested):
+    selected = {}
+    for entry in metadata.entry_points().select(group=_ENTRY_POINT_GROUP):
+        if entry.name in requested:
+            if entry.name in selected:
+                raise RuntimeError("an admitted external provider plugin is duplicated")
+            selected[entry.name] = entry
+    if selected.keys() != requested:
         raise RuntimeError("an admitted external provider plugin is not installed")
     factories: list[RuntimeProviderFactory] = []
-    for provider_id in requested:
+    for provider_id in sorted(requested):
         loaded = selected[provider_id].load()
         factory = loaded() if isinstance(loaded, type) else loaded
         if (
@@ -218,9 +200,10 @@ def build_provider_services(settings, context):
 
 
 def load_provider_digital_settings():
-    configured = load_external_provider_settings()
-    candidates = [item.settings for item in (() if configured is None else configured.providers)
-                  if getattr(item.factory, "supports_household_digital_work", False) is True]
+    # Read current grants on each check, without opening unrelated providers' credentials.
+    candidates = [settings for factory in _provider_factories()
+                  if getattr(factory, "supports_household_digital_work", False) is True
+                  and (settings := factory.load_settings()) is not None]
     if len(candidates) > 1:
         raise RuntimeError("multiple household digital providers are not selected")
     return candidates[0] if candidates else None

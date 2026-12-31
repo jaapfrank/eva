@@ -177,13 +177,17 @@ class ModelProviderSettings:
             raise ValueError('invalid model connection')
         return InstallerSecretStore(self.directory/identifier)
 
-    def read(self):
+    def read(self, *, verify_selected=False):
         # An unchosen optional adapter must not prevent the normal runtime from
         # starting. Only configuration writes need a prepared private directory.
         if not self.directory.exists() and not self.directory.is_symlink():
             return {'contract':'EvaOptionalModelSettings/v1', 'selected_id':None, 'connections':{}}
         self._require_directory()
-        with self._lock(): return self._load()
+        with self._lock():
+            state = self._load()
+            if verify_selected and isinstance(identifier := state["selected_id"], str):
+                self._connection(state, identifier, selected=True)
+            return state
 
     def configure(self, *, kind, label, model, endpoint, api_key, workspace_id=''):
         if kind not in {'anthropic','gemini','openai_compatible'}: raise ValueError('unsupported model adapter')
@@ -224,12 +228,15 @@ class ModelProviderSettings:
             self._save(state)
         return identifier
 
+    def _connection(self, state, identifier, *, selected):
+        row = state["connections"].get(identifier)
+        if row is None or not row["enabled"] or (selected and state["selected_id"] != identifier):
+            raise RuntimeError("model connection is disabled or changed")
+        return dict(row), self._secrets(identifier).read_secret(slot_id="model_provider").decode("ascii")
+
     def connection(self, identifier, *, selected=False):
         with self._lock():
-            state=self._load();row=state['connections'].get(identifier)
-            if row is None or not row['enabled'] or (selected and state['selected_id']!=identifier):
-                raise RuntimeError('model connection is disabled or changed')
-            return dict(row),self._secrets(identifier).read_secret(slot_id='model_provider').decode('ascii')
+            return self._connection(self._load(), identifier, selected=selected)
 
     def record_check(self, identifier, *, ready, usage):
         with self._lock():
