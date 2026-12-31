@@ -91,9 +91,9 @@ def preference_for_turn(turn, memory, descriptors, available, completed, prior, 
     from eva.adapters.local_tokenizer import native_text
     from eva.application.voice_context import current_voice_context
 
-    names = native_text().model_preference(
+    names, model_choice = native_text().model_preference(
         turn, memory, descriptors, available, completed, prior, history, deferred, current_voice_context())
-    return None if names is None else frozenset(names)
+    return (None if names is None else frozenset(names)), model_choice
 
 
 def direct_candidates(text, descriptors, available, completed, prior=(), *, conversation_id="",
@@ -106,13 +106,13 @@ def direct_candidates(text, descriptors, available, completed, prior=(), *, conv
     ))
 
 
-def phase_catalog(names, discoverable, receipts, preferred, background, context, turn):
+def phase_catalog(names, discoverable, receipts, preferred, background, context, turn, *, model_choice=False):
     """Match instructions to the tools visible in this phase without changing grants."""
     from eva.adapters.local_tokenizer import native_text
     from eva.application.voice_context import current_voice_context
 
     return native_text().model_catalog(
-        names, discoverable, receipts, preferred, background, turn, current_voice_context() is not None, context)
+        names, discoverable, receipts, preferred, background, turn, current_voice_context() is not None, context, model_choice)
 
 
 def brief_tools(model, catalog, *, knowledge):

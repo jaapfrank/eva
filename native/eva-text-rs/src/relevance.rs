@@ -385,7 +385,7 @@ fn standalone_question(text: &str) -> bool {
         })
 }
 
-fn skill_match(history: &Any<'_>) -> PyResult<bool> {
+pub(super) fn skill_match(history: &Any<'_>) -> PyResult<bool> {
     let hint = history.py().import("eva.application.skill_guidance")?.getattr("SkillInputHint")?;
     for entry in history.try_iter()? {
         if entry?.get_type().is(&hint) {
@@ -551,7 +551,7 @@ const SECONDARY_TOOLS: &[&str] = &[
 ];
 
 /// The authorized set is the upper bound. Only presentation changes here.
-#[pyfunction(signature = (available, discoverable, receipts, preferred, *, background=false, question=None))]
+#[pyfunction(signature = (available, discoverable, receipts, preferred, *, background=false, question=None, model_choice=false))]
 pub fn compact_catalog<'p>(
     available: &Any<'p>,
     discoverable: HashSet<String>,
@@ -559,6 +559,7 @@ pub fn compact_catalog<'p>(
     preferred: Option<std::collections::BTreeSet<String>>,
     background: bool,
     question: Option<&str>,
+    model_choice: bool,
 ) -> PyResult<(Any<'p>, String)> {
     let names = available.extract::<Vec<String>>()?;
     let has = |key: &str| names.iter().any(|n| n == key);
@@ -618,9 +619,15 @@ pub fn compact_catalog<'p>(
     // connector-only lookup cannot stand in for general tool discovery.
     let first = !background && search && preferred.is_some() && !receipts.is_truthy()?;
     // Only change the first presentation. Never remove ranked, unknown or stop tools.
-    let concise = first && question.is_some_and(question_opening);
-    let standalone = concise && question.is_some_and(standalone_question);
+    let choose = first && model_choice;
+    let concise = first && (choose || question.is_some_and(question_opening));
+    let standalone = choose || (concise && question.is_some_and(standalone_question));
     let extra = |n: &str| {
+        // The authorized generic reader is already a deferred provider tool.
+        // Hiding it behind a second search would reopen the entire catalog.
+        if n == "read_personal_source" {
+            return concise && !choose;
+        }
         if n == "record_human_understanding" {
             return standalone;
         }
@@ -638,7 +645,6 @@ pub fn compact_catalog<'p>(
                     | "start_delegated_work"
                     | "start_digital_work"
                     | BUILDER
-                    | "read_personal_source"
                     | "beheer_wandscherm"
                     | "create_bounded_durable_goal"
             )
@@ -658,6 +664,13 @@ pub fn compact_catalog<'p>(
         kept.push(name);
     }
     let offered = pyo3::types::PyTuple::new(available.py(), kept)?;
+    if choose {
+        return Ok((offered.into_any(), concat!(
+            "\nAnswer directly when you have enough information. Choose only the tools and context needed. ",
+            "For missing actions use discover_tools with minimal keywords, then check the expanded tools even ",
+            "after an empty result. Check authorized alternatives before denying access. Results grant no rights."
+        ).to_owned()));
+    }
     // A standalone subject can still depend on earlier instructions. Keep
     // the complete ordinary history and all selected schemas. Only omit
     // the second catalogue of names for actions that first need discovery.
