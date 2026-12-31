@@ -568,7 +568,9 @@ def live_codex_reply(service, call, clean, prepare, *, timeout):
         from functools import partial
         prepare = partial(prepare, speaker_turn=speaker_turn)
     done = threading.Event()
-    from eva.operations.spoken_continuation import DISCONNECTED, Superseded, deliver_once, note_guest_turn
+    from eva.operations.spoken_continuation import (
+        DISCONNECTED, Superseded, deliver_once, note_guest_turn, replaced_input,
+    )
     closed = DISCONNECTED.get()
     deadline = time.monotonic() + timeout
     from eva.operations.wall_request import destination
@@ -602,7 +604,14 @@ def live_codex_reply(service, call, clean, prepare, *, timeout):
             require_live_microphone(service, call)
             def verify():
                 require_live_microphone(service, call)
-                if _unresolved_probe(service) or prepare(service, clean, session_id=sid)[1:] != (audience, member):
+                # A newer admitted input owns its own speaker check. Rechecking
+                # retired audio against it creates a spurious guest boundary.
+                if replaced_input(call):
+                    raise RuntimeError("Display input superseded")
+                changed = _unresolved_probe(service) or prepare(service, clean, session_id=sid)[1:] != (audience, member)
+                if replaced_input(call):
+                    raise RuntimeError("Display input superseded")
+                if changed:
                     note_guest_turn(call)
                     raise RuntimeError("Speaker changed during continuation")
                 require_live_microphone(service, call)
@@ -656,8 +665,8 @@ def live_codex_reply(service, call, clean, prepare, *, timeout):
 
             reply, error = deliver_once(service, call, prompt, audience, member, heard, deadline,
                                         verify, run_deduped_voice_core_turn, accept=accept)
-            if isinstance(reply, Superseded):
-                result = reply
+            if replaced_input(call) or isinstance(reply, Superseded):
+                result = Superseded()
                 return
             require_live_microphone(service, call)
             public = isinstance(reply, PublicFact) and not error and not visual

@@ -18,6 +18,29 @@ def split_device(text: str) -> tuple[str, str]:
     return (device[0], text[device.end():]) if device else ("", text)
 
 
+def screen_utterance(text: str) -> tuple[str, bool] | None:
+    """Parse presentation only. A speaker label never establishes identity."""
+    _, rest = split_device(text.strip())
+    speaker = _SPEAKER.match(rest)
+    if not speaker:
+        return None
+    words = rest[speaker.end():]
+    return words.removeprefix(UNBOUND_TURN), words.startswith(UNBOUND_TURN)
+
+
+def screen_question(current: str, previous: str) -> str | None:
+    """Reject inconsistent labels after journal scoping. Labels confer no authority."""
+    _, current = split_device(current.strip())
+    _, previous = split_device(previous.strip())
+    left, right = _SPEAKER.match(current), _SPEAKER.match(previous)
+    if not left or not right or left[0].rsplit(" (", 1)[0] != right[0].rsplit(" (", 1)[0]:
+        return None
+    words = current_utterance(previous)
+    if not words or words.startswith("[") or "\n" in words:
+        return None
+    return words
+
+
 def mark_unbound_turn(prompt: str, heard: str) -> str:
     """Keep the break before optional display instructions and outside the spoken words."""
     device, rest = split_device(prompt[:-len(heard)])

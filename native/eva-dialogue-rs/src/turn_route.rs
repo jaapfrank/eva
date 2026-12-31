@@ -64,7 +64,8 @@ impl<'p> Route<'p> {
             return Self::calculate(&text);
         }
         let direct = py.import("eva.application.direct_contact")?;
-        let question = direct.call_method1("current_utterance", (&text,))?;
+        let input = direct.call_method1("split_device", (&text,))?.get_item(1)?;
+        let question = direct.call_method1("current_utterance", (input,))?;
         if !(1..=240).contains(&question.len()?) {
             return Ok(Self::Ordinary);
         }
@@ -96,6 +97,34 @@ impl<'p> Route<'p> {
             Some(answer) => Ok(Self::Immediate(answer.into_pyobject(py)?.into_any())),
             None => Ok(Self::Ordinary),
         }
+    }
+
+    pub(super) fn inventory(
+        &self,
+        runtime: &Obj<'p>,
+        turn: &Obj<'p>,
+        recent: &Obj<'p>,
+    ) -> PyResult<Option<Obj<'p>>> {
+        let Self::Deferred { question, .. } = self else {
+            return Ok(None);
+        };
+        let channel = turn.getattr("conversation_id")?;
+        if !channel.str()?.to_str()?.starts_with("dashboard:")
+            || authority::guest_turn(turn)?
+            || !turn
+                .getattr("audience")?
+                .getattr("principal_id")?
+                .eq(turn.getattr("principal_id")?)?
+            || !turn.getattr("reply_context_sha256")?.is_none()
+            || !turn.getattr("media_context_sha256")?.is_none()
+        {
+            return Ok(None);
+        }
+        let answer = turn
+            .py()
+            .import("eva.bootstrap.room_facts")?
+            .call_method1("device_answer", (runtime, turn, question, recent))?;
+        Ok((!answer.is_none()).then_some(answer))
     }
 
     pub(super) fn after_history(

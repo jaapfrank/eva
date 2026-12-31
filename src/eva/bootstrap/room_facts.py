@@ -140,6 +140,46 @@ def _station(runtime: Any, turn: ConversationTurn) -> Any:
     return stations[0] if len(stations) == 1 else None
 
 
+def device_answer(runtime: Any, turn: ConversationTurn, words: str, recent) -> str | None:
+    """Answer an explicit inventory question from current data, never from a chat claim."""
+    from eva.adapters.local_tokenizer import native_text
+    from eva.application.task_runtime import engine
+
+    if require_initiative_context(turn) is not None:
+        return None
+    text = native_text()
+    query = text.device_lookup(words)
+    if query is None:
+        if not words.casefold().startswith(("heb ", "kun ", "kan ", "zie ", "vind ")):
+            return None
+        topic = engine().screen_subject(turn, recent)
+        if topic is None:
+            return None
+        query = text.device_lookup(words, topic[0])
+        if query is None:
+            return None
+    try:
+        station = _station(runtime, turn)
+        if station is None:
+            return None
+
+        def authorised():
+            return station._principal_in_allowlist(turn) and station.available_for(turn)
+
+        if not authorised():
+            return None
+        check_cancellation()
+        matches = station._device_context.device_matches(*query)
+        check_cancellation()
+        if not matches or not authorised():
+            return None
+        return text.device_report(matches)
+    except (WorkInterrupted, ConversationConflict):
+        raise
+    except (LookupError, ValueError, TypeError, OSError, AttributeError, RuntimeError):
+        return None
+
+
 def resident_town(runtime: Any, turn: ConversationTurn) -> str:
     """Use exactly the authorized, current home zone exposed to this turn."""
     try:

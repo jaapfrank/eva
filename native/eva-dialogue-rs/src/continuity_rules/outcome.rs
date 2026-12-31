@@ -2,16 +2,38 @@
 use super::*;
 
 pub(super) fn register(m:&Bound<'_,PyModule>) -> PyResult<()> {
-    expose!(m, previous_exchange, outcome_valid, outcome_predict, outcome_evolve, outcome_validate);
+    expose!(m, previous_exchange, screen_subject, outcome_valid, outcome_predict, outcome_evolve, outcome_validate);
     Ok(())
 }
 
 #[pyfunction]
 pub(super) fn previous_exchange<'p>(turn:&Obj<'p>, recent:&Obj<'p>) -> PyResult<Option<(Obj<'p>,Obj<'p>)>> {
+    local_pair(turn,recent,false)
+}
+
+// A boundary may interrupt the conversation, but cannot undo an admitted
+// speaker's earlier question. This is a topic hint only, never a proposal,
+// consent, a verified result or a positive signal for outcome learning.
+#[pyfunction]
+pub(crate) fn screen_subject(turn:&Obj<'_>, recent:&Obj<'_>) -> PyResult<Option<(String,String,String)>> {
+    let py = turn.py();
+    let channel = attr(turn,"conversation_id")?;
+    if !(channel.starts_with("dashboard:") || channel == format!("voice:room:{}",attr(turn,"principal_id")?))
+        || !py.import("eva.application.voice_context")?.call_method0("current_voice_context")?.is_none()
+        || py.import("eva.application.background_execution")?.call_method0("has_background_execution")?.is_truthy()?
+    { return Ok(None); }
+    let Some((q,answer)) = local_pair(turn,recent,true)? else {return Ok(None)};
+    let question = py.import("eva.application.direct_contact")?
+        .call_method1("screen_question",(turn.getattr("text")?,q.getattr("text")?))?;
+    if question.is_none() {return Ok(None);}
+    Ok(Some((question.extract()?,attr(&answer,"text")?,attr(&answer,"source_turn_sha256")?)))
+}
+
+fn local_pair<'p>(turn:&Obj<'p>, recent:&Obj<'p>, topic_only:bool) -> PyResult<Option<(Obj<'p>,Obj<'p>)>> {
     let py = turn.py();
     let n = recent.len()?;
-    if n < 2 || !private(turn)? || py.import("eva.application.direct_contact")?
-        .call_method1("after_unbound_turn",(turn.getattr("text")?,))?.is_truthy()? { return Ok(None); }
+    if n < 2 || !private(turn)? || (!topic_only && py.import("eva.application.direct_contact")?
+        .call_method1("after_unbound_turn",(turn.getattr("text")?,))?.is_truthy()?) { return Ok(None); }
     for key in ["observation_binding","reply_context","reply_context_sha256","media_context","media_context_sha256"] {
         if !turn.getattr(key)?.is_none() { return Ok(None); }
     }

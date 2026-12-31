@@ -1136,3 +1136,40 @@ test('a bounded preview suppresses redundant hints but never supersedes a correc
   await tick();
   assert.deepEqual(f.jobs.map(x=>x.transcript),['Waar kan ik dat vinden in mijn mail?']);
 });
+
+test('redelivered input chunks cannot cut off audio after an empty microphone start',async t=>{
+  const f=fixture('Dit is de eerste zin.',true,{direct:true,native:true,offload:true});
+  t.after(()=>f.pc.evaCloseCore());
+  const ask=id=>f.send({type:'turn.created',turn:{role:'user',id}});
+  const word=id=>f.send({type:'input_transcript.added',item:{type:'input_transcript',id,text:'Vertel'}});
+  function finish(id) {
+    f.send({type:'turn.done',turn:{role:'user',id,transcript:'Vertel.'}});
+    f.send({type:'delegation.created',item:{type:'delegation',target:'client',handoff_id:'h'+id,user_bidi_turn_id:id}});
+  }
+  ask('first'); word('chunk1'); finish('first');
+  await tick();
+  assert.equal(f.players.length,1);
+  ask('next'); word('chunk1');
+  assert.equal(f.players[0].released,undefined);
+  assert.equal(f.ui.filter(e=>e.type==='turn.created' && e.turn.role==='user').length,1);
+  word('chunk2'); finish('next');
+  await tick();
+  assert.equal(f.players[0].released,true);
+  assert.deepEqual(f.jobs.map(j=>j.turn_id),['first','next']);
+});
+
+test('a placeholder final before the handoff does not ask twice or discard the full question',async t=>{
+  const f=fixture('Eén antwoord.',false,{direct:true,native:true,offload:true});
+  t.after(()=>f.pc.evaCloseCore());
+  const turn={role:'user',id:'u'};
+  f.send({type:'turn.created',turn:{...turn,transcript:'Hoe laat'}});
+  f.send({type:'turn.done',turn:{...turn,transcript:''}});
+  assert.equal(f.pc.evaDelivery.no_final,0);
+  f.send({type:'delegation.created',item:{type:'delegation',target:'client',handoff_id:'h',user_bidi_turn_id:'u'}});
+  const final={type:'turn.done',turn:{...turn,transcript:'Hoe laat is het morgen licht?'}};
+  f.send(final); f.send(final);
+  await tick();
+  assert.deepEqual(f.jobs.map(j=>j.transcript),[final.turn.transcript]);
+  assert.equal(f.players.length,1);
+  assert.equal(f.pc.evaDelivery.no_final,0);
+});

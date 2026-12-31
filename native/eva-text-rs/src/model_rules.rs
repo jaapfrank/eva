@@ -8,6 +8,7 @@ use std::collections::{BTreeSet, HashSet};
 type Obj<'p> = Bound<'p, PyAny>;
 mod presentation;
 mod research;
+mod screen;
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(model_preference, m)?)?;
@@ -161,14 +162,38 @@ fn model_catalog<'p>(
     context: &Obj<'p>,
 ) -> PyResult<(Obj<'p>, String, Obj<'p>)> {
     let private = preferred.is_some() && !background && !voice && plain(turn)?;
-    let question = (private && !receipts.is_truthy()?)
-        .then(|| utterance(turn))
-        .transpose()?;
+    let first = private && !receipts.is_truthy()?;
+    // Android wall sessions arrive over dashboard HTTP without VoiceContext.
+    // Keep the existing private text ranking and only narrow its result.
+    let labelled = if first
+        && turn
+            .getattr("conversation_id")?
+            .extract::<&str>()?
+            .starts_with("dashboard:")
+        && turn
+            .getattr("text")?
+            .extract::<&str>()?
+            .trim_start()
+            .starts_with('[')
+    {
+        turn.py()
+            .import("eva.application.direct_contact")?
+            .call_method1("screen_utterance", (turn.getattr("text")?,))?
+            .extract::<Option<(String, bool)>>()?
+    } else {
+        None
+    };
+    let question = first.then(|| utterance(turn)).transpose()?;
     // The existing execution-phase filter retains all verified actions plus
     // directly ranked ones. Only names explicitly marked discoverable may hide.
     let execution = background || (private && selected(names, &discoverable, receipts)?);
     let filter = preferred.is_some() && !background && !receipts.is_truthy()?;
-    let (offered, guidance) = relevance::compact_catalog(
+    let ranked = if filter && (voice || labelled.is_some()) {
+        preferred.clone()
+    } else {
+        None
+    };
+    let (offered, mut guidance) = relevance::compact_catalog(
         names,
         discoverable,
         receipts,
@@ -176,6 +201,10 @@ fn model_catalog<'p>(
         execution,
         question.as_deref(),
     )?;
+    let offered = match ranked {
+        Some(ranked) => screen::project(turn, &offered, &ranked, context, &mut guidance, labelled)?,
+        None => offered,
+    };
     let context = if filter && !guidance.is_empty() {
         phase_context(names, &offered, context)?
     } else {
@@ -198,11 +227,7 @@ fn phase_context<'p>(names: &Obj<'p>, offered: &Obj<'p>, context: &Obj<'p>) -> P
         ("send_camera_photo", &cues, "CAMERA_PHOTO"),
         ("send_telegram_message", &cues, "TELEGRAM"),
         ("use_vault_service", &skills, "PUBLIC_CONNECTION_GUIDANCE"),
-        (
-            "request_owner_connection",
-            &skills,
-            "PRIVATE_LOGIN_GUIDANCE",
-        ),
+        ("request_owner_connection", &skills, "PRIVATE_LOGIN_GUIDANCE"),
         ("build_and_run_capability", &skills, "SKILL_GUIDANCE"),
         ("build_and_run_capability", &skills, "REUSE_GUIDANCE"),
         ("build_and_run_capability", &skills, "DEVELOPMENT_GUIDANCE"),
@@ -217,8 +242,7 @@ fn phase_context<'p>(names: &Obj<'p>, offered: &Obj<'p>, context: &Obj<'p>) -> P
     let mut result = Vec::new();
     for item in rules.try_iter()? {
         let line = item?;
-        if !line.is_exact_instance_of::<pyo3::types::PyString>()
-            || !skip.contains(line.extract::<&str>()?)
+        if !line.is_exact_instance_of::<pyo3::types::PyString>() || !skip.contains(line.extract::<&str>()?)
         {
             result.push(line);
         }

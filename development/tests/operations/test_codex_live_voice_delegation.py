@@ -771,3 +771,40 @@ def test_unconfirmed_monitor_never_returns_a_stale_identity(service, capsys):
     assert routing.wall_monitor_result(service, candidate, True) == {"ok": True, "match": {"status": "unknown_voice"}}
     line = capsys.readouterr().out
     assert "reason=no_confident_match" in line and "untrusted diagnostic" not in line and "owner-test" not in line
+
+
+def test_superseded_wall_answer_cannot_break_the_next_verified_turn(service):
+    from dataclasses import replace
+    from eva.application.direct_contact import after_unbound_turn
+    from eva.operations.spoken_continuation import Superseded
+    from eva.operations.voice_core_session import CoreTurns
+
+    call = start(service)
+    turns = call.extensions["core_turns"] = CoreTurns()
+    owner = {"status": "household_voice_candidate", "member_id": "owner-test", "display_name": "Test"}
+
+    def admit(key, sample):
+        turns.admit(key)
+        bound = replace(call, speaker_turn=f"{call.session_id}:{key}")
+        assert routing.record_live_speaker_match(service, sample, client_id="wall", started_at=monotonic(),
+                                                 speaker_turn=bound.speaker_turn)
+        return bound
+
+    def overtake(*args, **kwargs):
+        nonlocal newer
+        newer = admit("second", owner)
+        return "Oud antwoord.", None
+
+    newer = None
+    core = service._try_core_conversation_turn
+    core.side_effect = overtake
+    stale = delegate(service, admit("first", owner), "Wat is het volgende onderwerp?")
+    assert isinstance(stale, Superseded) and not stale
+    assert newer is not None
+    core.side_effect = None
+    assert delegate(service, newer, "Vertel daarover.") == "Bevestigd."
+    assert core.call_count == 2 and not after_unbound_turn(core.call_args.args[0])
+    assert delegate(service, admit("visitor", {"status": "unknown_voice"}), "Hoe laat begint het?") == "Bevestigd."
+    assert core.call_args.kwargs["audience_mode"] == "guest"
+    assert delegate(service, admit("last", owner), "En daarna?") == "Bevestigd."
+    assert after_unbound_turn(core.call_args.args[0])

@@ -2546,6 +2546,18 @@
     if (!nativeDialogue) prepareOutput();
     const stop = new AbortController();
     const seen = new Set();
+    // Input chunks can be redelivered after the next VAD start. Remember
+    // transport IDs only: two real utterances may contain the same words.
+    const fragments=new Set();
+    function replayedFragment(m) {
+      const id=m.type==='input_transcript.added' ? m.item?.id || m.event_id : m.event_id;
+      if (typeof id!=='string' || !id || id.length>256) return false;
+      const key=m.type+':'+id;
+      if (fragments.has(key)) return true;
+      if (fragments.size>=256) fragments.delete(fragments.values().next().value);
+      fragments.add(key);
+      return false;
+    }
     const speak=!direct ? null : nativeDialogue
       ? displayAudio(pc,sink,stop.signal,offload) : dialogueAudio(pc,ctx,output,stop.signal);
     let question, reader, playing, generation=0, inputId='', closed=false, rendering=false;
@@ -3266,7 +3278,9 @@
       }
       if (m.type==='input_transcript.added') {
         const fragmentId=m.turn_id || m.item?.turn_id;
-        if (fragmentId && (candidate || inputId) && fragmentId!==(candidate?.start.turn.id || inputId)) return;
+        if (fragmentId && (seen.has(fragmentId) ||
+            ((candidate || inputId) && fragmentId!==(candidate?.start.turn.id || inputId)))) return;
+        if (offload && replayedFragment(m)) return;
         const stamped=timedWord(m,'input_transcript') && inputEnd>outputEnd;
         const fragment=m.item?.text || m.transcript || m.delta || m.text || '';
         if (earlyWall && typeof fragment==='string' && !candidate && !inputId && meaningful(fragment)) {
@@ -3287,6 +3301,7 @@
         }
         return;
       }
+      if (offload && m.type==='turn.delta' && replayedFragment(m)) return;
       if (m.type==='turn.delta' && candidate && m.turn_id===candidate.start.turn.id && typeof m.delta==='string') {
         candidate.words+=m.delta;
         if (meaningful(candidate.words)) {
@@ -3345,7 +3360,7 @@
       if (m.turn.id!==inputId) return;
       // A placeholder final can precede the populated final on the same
       // delegated turn. Never use fragments or act after its original deadline.
-      if (offload && !words && question?.id===acknowledged && question?.timer) {
+      if (offload && !words && question?.id===m.turn.id && question.timer) {
         const q=question;
         q.empty ??= setTimeout(()=>incomplete(q),650);
         return;

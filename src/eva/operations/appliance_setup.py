@@ -4774,8 +4774,44 @@ class ApplianceSetupService:
         raw_text = str(payload.get("text") or payload.get("message") or "").strip()
         if len(raw_text) > 2400:
             raise ApplianceSetupError("bericht mag maximaal 2400 tekens bevatten")
-        from eva.operations.stage_turns import dispatch_once
-        return dispatch_once(self, payload, raw_text, base_origin)
+        from eva.operations.stage_turns import dispatch_once, stage_audience, stage_shielded
+
+        audio = str(payload.get("audio_pcm_b64") or "").strip()
+        if not audio:
+            return dispatch_once(self, payload, raw_text, base_origin)
+        self._stage_turns.interrupt()
+        if raw_text.startswith("/") or stage_shielded(self):
+            return self._guest_stage_reply(payload, raw_text)
+        # Only the paired, private setup screen may bootstrap the first
+        # voiceprint. An enrollment request on a microphone is not proof.
+        if (payload.get("channel") in (None, "", "💬 Gesprek", "💬 3D Podium")
+                and payload.get("speaker_match") is None
+                and self._resolve_living_turn_audience(None, guest_mode_active=False, shared_wall=True)[0] == "owner"):
+            if payload.get("enroll_voice") or parse_awakening_utterance(
+                raw_text, current_owner=self._load_state()["profile"].get("owner_name", "Jaap"),
+                current_eva_name=self._load_character().get("display_name", "Eva"),
+            ).get("owner_name"):
+                return dispatch_once(self, payload, raw_text, base_origin)
+
+        probe, started = begin_speaker_probe(self)
+        try:
+            observed = self._observe_speaker_pcm_if_valid(audio)
+            accepted = observed is not None and record_live_speaker_match(
+                self, observed, started_at=started, client_id=payload.get("client_id"),
+            )
+        finally:
+            finish_speaker_probe(self, probe)
+        if not accepted or not observed or observed.get("status") != "household_voice_candidate":
+            return self._guest_stage_reply(payload, raw_text)
+        # The submitted clip, never an older positive result or an untrusted
+        # name, must match the server observation for this particular device.
+        hint = payload.get("speaker_match")
+        bound = dict(payload, speaker_match=observed if hint is None else hint)
+        scope = stage_audience(self, bound)
+        if (scope.speaker is None or scope.epoch != started
+                or (payload.get("enroll_voice") and scope.mode != "owner")):
+            return self._guest_stage_reply(payload, raw_text)
+        return dispatch_once(self, bound, raw_text, base_origin, audience=scope)
 
     def _stage_shortcut(
         self, payload: Mapping[str, Any], text: str, identity: tuple[str, str],
@@ -4889,23 +4925,15 @@ class ApplianceSetupService:
         )
 
         voice_res: dict[str, Any] | None = None
-        speaker_match: dict[str, Any] | None = None
-        if audio_pcm_b64:
-            if explicit_enroll or (not enrolled and awakening.get("owner_name")):
-                voice_res = self._enroll_member_pcm_if_valid(
-                    member_id=owner_id,
-                    audio_pcm_b64=audio_pcm_b64,
-                )
-            else:
-                started = time.monotonic()
-                obs_sp = self._observe_speaker_pcm_if_valid(audio_pcm_b64)
-                if isinstance(obs_sp, dict) and obs_sp.get("status") in {"household_voice_candidate", "unknown_voice"}:
-                    accepted = record_live_speaker_match(self, obs_sp, started_at=started)
-                    speaker_match = dict(obs_sp) if accepted else {"status": "unknown_voice"}
-        if speaker_match is None:
-            speaker_match = suggested
-            if speaker_match is None and any(k in turn_channel.lower() for k in ("live", "spraak", "voice")):
-                speaker_match = self._recent_live_speaker_match(max_age_s=28.0)
+        speaker_match = passed_spk if audio_pcm_b64 else suggested
+        if audio_pcm_b64 and (explicit_enroll or (not passed_spk and not enrolled and awakening.get("owner_name"))):
+            if passed_spk and passed_spk.get("member_id") != owner_id:
+                return self._guest_stage_reply(payload, raw_text)
+            voice_res = self._enroll_member_pcm_if_valid(member_id=owner_id, audio_pcm_b64=audio_pcm_b64)
+        if not audio_pcm_b64 and speaker_match is None and any(
+            k in turn_channel.lower() for k in ("live", "spraak", "voice")
+        ):
+            speaker_match = self._recent_live_speaker_match(max_age_s=28.0)
 
         if self._resolve_living_turn_audience(speaker_match,
                 guest_mode_active=bool(pre_snap["household"].get("guest_mode_active")),
@@ -6107,23 +6135,24 @@ class ApplianceSetupService:
                     raise ApplianceSetupError("bericht mag maximaal 2400 tekens bevatten")
                 if len(raw_text.encode("utf-8")) > 4096:
                     raise ApplianceSetupError("Dit bericht is te lang. Ik heb niets verstuurd.")
-                audience = stage_audience(self, payload)
-                guest = audience.mode == "guest"
-                if guest:
-                    out = self._guest_stage_reply(payload, raw_text)
-                    q.put({"type": "speech_clause", "text": out["reply_text"]})
-                    q.put({"type": "final", **out})
-                    return
+                # A submitted clip is its own evidence. Never ask an earlier
+                # microphone observation for permission to check this one.
+                audience = None if payload.get("audio_pcm_b64") else stage_audience(self, payload)
+                guest = audience is None or audience.mode == "guest"
                 is_special = (
-                    not raw_text
-                    or bool(payload.get("preset_id") or payload.get("audio_pcm_b64"))
+                    guest or not raw_text
+                    or bool(payload.get("preset_id"))
                     or bool(payload.get("complete_awakening") or payload.get("enroll_voice"))
                     or raw_text.startswith("/")
                     or detect_living_intent(raw_text)["kind"] != "none"
                     or self._detect_module_or_hey_eva_intent(raw_text) is not None
                 )
                 if is_special or self.dry_run_apply:
-                    out = self.handle_living_turn(payload, base_origin=base_origin)
+                    if audience is not None and guest:
+                        self._stage_turns.interrupt()
+                        out = self._guest_stage_reply(payload, raw_text)
+                    else:
+                        out = self.handle_living_turn(payload, base_origin=base_origin)
                     if out.get("reply_text"):
                         q.put({"type": "speech_clause", "text": out["reply_text"]})
                     q.put({"type": "final", **out})

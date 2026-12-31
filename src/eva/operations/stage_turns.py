@@ -27,20 +27,27 @@ class StageTurns:
     def __init__(self) -> None:
         self.lock = Lock()
         self.pending: dict[_Key, _Pending] = {}
-        self.recent: dict[_Key, tuple[float, dict[str, Any]]] = {}
+        # Only the last uninterrupted command can be a transcript redelivery.
+        self.recent: tuple[_Key, float, dict[str, Any]] | None = None
+        self.latest: _Pending | None = None
+
+    def interrupt(self) -> None:
+        with self.lock:
+            self.latest = self.recent = None
 
     def execute(self, key: _Key, voice: bool, run: Callable[[], dict[str, Any]],
                 valid: Callable[[], bool], *, shared: bool) -> dict[str, Any]:
         with self.lock:
             now = monotonic()
-            self.recent = {k: v for k, v in self.recent.items() if now - v[0] < _REPLAY_SECONDS}
-            cached = self.recent.get(key) if voice else None
+            cached = self.recent
+            if cached and (not voice or cached[0] != key or now - cached[1] >= _REPLAY_SECONDS):
+                self.recent = cached = None
             slot = self.pending.get(key)
             leader = slot is None and cached is None
             if leader:
-                slot = self.pending[key] = _Pending()
+                self.latest = slot = self.pending[key] = _Pending()
         if cached is not None:
-            return dict(cached[1], coalesced_duplicate=True) if valid() else _uncertain()
+            return dict(cached[2], coalesced_duplicate=True) if valid() else _uncertain()
         assert slot is not None
         if not leader:
             if slot.done.wait(_WAIT_SECONDS) and slot.result is not None and valid():
@@ -53,10 +60,10 @@ class StageTurns:
         finally:
             with self.lock:
                 # A wait timeout or lost receipt is never permission to send again.
-                if voice:
-                    if len(self.recent) >= 16:
-                        self.recent.pop(next(iter(self.recent)))
-                    self.recent[key] = (monotonic(), slot.result or _uncertain())
+                if self.latest is slot:
+                    self.latest = None
+                    if voice:
+                        self.recent = (key, monotonic(), slot.result or _uncertain())
                 self.pending.pop(key, None)
                 slot.done.set()
 
@@ -70,15 +77,21 @@ class StageAudience:
     epoch: float = 0.0
 
 
-def stage_audience(service: Any, payload: Mapping[str, Any]) -> StageAudience:
-    """Bind the audience to a current observation. Never promote a browser hint."""
+def stage_shielded(service: Any) -> bool:
     from eva.bootstrap.calm_escalation_runtime import is_guest_mode_active
     from eva.operations.personal_calendar_routes import guest_state_blocks_private_view
+
+    return guest_state_blocks_private_view(service._load_state()) or is_guest_mode_active(
+        service._model_providers_dir(), service.runtime_root,
+    )
+
+
+def stage_audience(service: Any, payload: Mapping[str, Any]) -> StageAudience:
+    """Bind the audience to a current observation. Never promote a browser hint."""
     from eva.operations.voice_speaker_routing import _unresolved_probe
 
     guest = StageAudience("guest")
-    if guest_state_blocks_private_view(service._load_state()) or is_guest_mode_active(
-            service._model_providers_dir(), service.runtime_root):
+    if stage_shielded(service):
         return guest
     channel = str(payload.get("channel") or "").casefold()
     hint = payload.get("speaker_match")
@@ -116,6 +129,7 @@ def dispatch_once(
 ) -> dict[str, Any]:
     scope = audience or stage_audience(service, payload)
     if scope.mode == "guest":
+        service._stage_turns.interrupt()
         return service._guest_stage_reply(payload, text)
     bound = dict(payload)
     bound.pop("speaker_match", None)
@@ -130,7 +144,11 @@ def dispatch_once(
     if not text or text.startswith("/") or any(payload.get(k) for k in (
         "preset_id", "complete_awakening", "enroll_voice", "audio_pcm_b64",
     )):
-        return run()
+        service._stage_turns.interrupt()
+        result = run()
+        if scope.speaker is not None and payload.get("audio_pcm_b64") and stage_audience(service, bound) != scope:
+            return _uncertain()
+        return result
     channel = str(payload.get("channel") or "").casefold()
     voice = any(kind in channel for kind in ("live", "spraak", "voice"))
     shared = voice or "wand" in channel or scope.speaker is not None

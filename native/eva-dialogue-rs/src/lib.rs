@@ -420,6 +420,11 @@ fn run_turn<'py>(
 
     // Reuse the already authorized timeline. A standing instruction or an
     // open question still requires ordinary conversation, even for dates.
+    if let Some(answer) = route.inventory(runtime, turn, &recent)? {
+        if let Some(reply) = local_reply("core:device-registry", answer)? {
+            return Ok(reply);
+        }
+    }
     if let Some(answer) = route.after_history(runtime, turn, &recent)? {
         if let Some(reply) = public_reply(answer)? {
             return Ok(reply);
