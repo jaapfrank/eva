@@ -113,6 +113,7 @@ def engine():
             "verification_from_authority", "read_requires_grant", "read_state_target", "read_failed_target",
             "read_alternative", "read_verification", "read_recheck", "journal_prepared",
             "connector_capture_source", "connector_projection",
+            "verification_tokens", "verification_value",
             "goal_state", "causal_edges", "conversation_source", "conversation_usage", "current_cue", "current_learning_chain",
             "dashboard_cloud", "dashboard_device", "dashboard_goal", "dashboard_goal_arguments",
             "dashboard_goal_payload", "dashboard_household", "dashboard_memory_change",

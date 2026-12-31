@@ -20,7 +20,7 @@ from eva.adapters.postgres.operational_timeline import (
     operational_events,
 )
 from eva.application.background_execution import background_execution_namespace
-from eva.application.effect_verification import EffectVerificationField, EffectVerificationProjection
+from eva.application.task_runtime import engine
 from eva.application.guest_conversation import guest_turn
 from eva.application.orchestration import AsyncToolPort
 from eva.contracts.canonical_json import canonical_sha256
@@ -56,9 +56,7 @@ def _digest(evidence, pointer, arguments=None):
 
 
 def _select(result, pointer):
-    field = EffectVerificationField("value", "arguments", "", pointer)
-    selected = EffectVerificationProjection((field,)).project_observed(result)
-    return canonical_sha256(selected["value"])
+    return canonical_sha256(engine().verification_value(result, pointer))
 
 
 class WorkWatchSource:

@@ -25,7 +25,7 @@ fn schedule_selector<'p>(value: &Obj<'p>) -> PyResult<Dict<'p>> {
     if !pointer.is_instance_of::<PyString>() || pointer.len()? > 256 {
         return Err(bad());
     }
-    value.py().import("eva.application.effect_verification")?.call_method1("_pointer_tokens", (pointer,))?;
+    crate::action_results::verification::verification_tokens(&pointer)?;
     selection.copy()
 }
 

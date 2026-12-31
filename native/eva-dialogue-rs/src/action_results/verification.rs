@@ -3,6 +3,8 @@ use super::*;
 use pyo3::types::PyString;
 const APP: &str = "eva.application.effect_verification";
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(verification_tokens, m)?)?;
+    m.add_function(wrap_pyfunction!(verification_value, m)?)?;
     m.add_function(wrap_pyfunction!(verification_field, m)?)?;
     m.add_function(wrap_pyfunction!(verification_fields, m)?)?;
     m.add_function(wrap_pyfunction!(verification_project, m)?)?;
@@ -14,7 +16,8 @@ fn invalid<T>(py: Python<'_>, msg: &str) -> PyResult<T> {
             .call_method1("EffectVerificationError", (msg,))?,
     ))
 }
-fn tokens(pointer: &Obj<'_>) -> PyResult<Vec<String>> {
+#[pyfunction]
+pub(crate) fn verification_tokens(pointer: &Obj<'_>) -> PyResult<Vec<String>> {
     let py = pointer.py();
     let Ok(s) = pointer.extract::<&str>() else {
         return invalid(py, "verification pointer is not JSON Pointer");
@@ -62,14 +65,14 @@ fn verification_field(field: &Obj<'_>) -> PyResult<()> {
     if !resource && !source.eq("arguments")? {
         return invalid(py, "verification expected source is invalid");
     }
-    tokens(&field.getattr("observed_pointer")?)?;
+    verification_tokens(&field.getattr("observed_pointer")?)?;
     let expected = field.getattr("expected_pointer")?;
     if resource {
         if !expected.eq("")? {
             return invalid(py, "resource verification field cannot use a pointer");
         }
     } else {
-        tokens(&expected)?;
+        verification_tokens(&expected)?;
     }
     Ok(())
 }
@@ -93,9 +96,11 @@ fn verification_fields(fields: &Obj<'_>) -> PyResult<()> {
     }
     Ok(())
 }
-fn resolve<'p>(mut value: Obj<'p>, pointer: &Obj<'p>) -> PyResult<Obj<'p>> {
+#[pyfunction]
+fn verification_value<'p>(value: &Obj<'p>, pointer: &Obj<'p>) -> PyResult<Obj<'p>> {
+    let mut value = value.clone();
     let py = value.py();
-    for token in tokens(pointer)? {
+    for token in verification_tokens(pointer)? {
         value = if value.is_instance_of::<PyDict>() {
             if !value.contains(&token)? {
                 return invalid(py, "verification pointer selects an absent object field");
@@ -147,7 +152,7 @@ fn verification_project<'p>(
         } else {
             "observed_pointer"
         })?;
-        selected.set_item(f.getattr("name")?, resolve(source.clone(), &pointer)?)?;
+        selected.set_item(f.getattr("name")?, verification_value(source, &pointer)?)?;
     }
     check.call1((&selected,))?;
     Ok(selected)
