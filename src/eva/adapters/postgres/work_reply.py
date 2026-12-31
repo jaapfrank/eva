@@ -73,6 +73,56 @@ def replied_work(service, turn):
     original = _original_message(service, turn)
     if original is None:
         return ()
+    return _source_work(service, turn, original)
+
+
+def preceding_work(service, turn):
+    """Only the immediately preceding private question can bind an unquoted follow-up."""
+    if turn.reply_context is not None:
+        return replied_work(service, turn)
+    service.validate_authority(turn)
+    scope = service.conversation_scope
+    timeline = PostgresOperationalTimeline(service.store.engine, scope)
+    events = operational_events.c
+    data = events.payload["data"]
+    chat = turn.conversation_id.removeprefix("telegram:")
+    if not chat.isdecimal() or not turn.message_id.startswith(turn.conversation_id + ":"):
+        return ()
+    current = turn.message_id.rsplit(":", 1)[-1]
+    if not current.isdecimal():
+        return ()
+    with service.store.engine.begin() as connection:
+        timeline._scope(connection)
+        scoped = (events.tenant_id == scope.tenant_id, events.installation_id == scope.installation_id,
+                  data["principal_id"].astext == turn.principal_id,
+                  events.occurred_at <= datetime.fromisoformat(turn.occurred_at))
+        rows = connection.execute(sa.select(
+            data["message_id"].astext, events.occurred_at, data["project_id"].astext,
+            data.has_key("content_erasure"), data.has_key("content_compaction"),
+        ).where(
+            *scoped, events.event_type == "INGRESS_COMMITTED",
+            data["conversation_id"].astext == turn.conversation_id,
+            data["message_id"].astext != turn.message_id,
+        ).order_by(events.occurred_at.desc()).limit(2)).all()
+        if not rows or any(rows[0][2:]) or not rows[0][0]:
+            return ()
+        if len(rows) == 2 and rows[0][1] == rows[1][1]:
+            return ()
+        # Local Telegram replies can bypass the conversation journal. Never
+        # jump over such a message, even when it has no stored conversation.
+        intervening = connection.scalar(sa.select(sa.literal(True)).where(
+            *scoped, events.event_type == "TELEGRAM_INGRESS_ADMITTED",
+            data["chat_id"].astext == chat, data["sender_id"].astext == chat,
+            data["message_id"].astext != current,
+            events.occurred_at >= rows[0][1],
+            data["message_id"].astext != rows[0][0].rsplit(":", 1)[-1],
+        ).limit(1))
+        if intervening:
+            return ()
+    return _source_work(service, turn, rows[0][0])
+
+
+def _source_work(service, turn, original):
     origin = replace(turn, message_id=original, reply_context=None, reply_context_sha256=None)
     keys = ("tenant_id", "installation_id", "principal_id", "conversation_id", "message_id")
     legacy_id = "work:eva-chat:" + str(uuid5(NAMESPACE_URL, service.command_key(origin)))
@@ -110,7 +160,8 @@ def replied_work(service, turn):
                         getattr(destination, "origin_" + key) == getattr(origin, key) for key in keys):
                     continue
             found.append(work)
-    if original == turn.reply_context.source_ref and callable(service._private_bridge_principal_loader):
+    if (turn.reply_context is not None and original == turn.reply_context.source_ref
+            and callable(service._private_bridge_principal_loader)):
         # A completion is a separate Telegram message. Its acknowledgement
         # binds exactly one work ID even when siblings share the same ingress.
         delivery = PostgresDelegatedWorkDeliveryStore(store, destination_authority=_ReplyRoute(service, turn),

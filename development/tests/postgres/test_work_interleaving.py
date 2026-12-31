@@ -95,6 +95,16 @@ def test_private_tasks_keep_their_own_result_and_stop_target(delegated_engine):
     task = start_digital(document)
     running = store.load(research.work_id, **service._owner)
     assert running.state == "call_started" and not running.stop_requested_at
+    current = message(6, "Is het gelukt?")
+    assert commands.matches(current, principal_binding_id=binding)
+    assert "wachtrij" in command(current)
+    # A local Telegram-only exchange cannot be silently skipped to find a task.
+    local = message(6, "Controleer de camera")
+    delivered(local, message(6, "De camera is bereikbaar."), 990)
+    assert not commands.matches(message(7, "Is het gelukt?"), principal_binding_id=binding)
+    assert command(message(7, "Is het gelukt?")) == "Welke opdracht bedoel je?"
+    assert not commands.matches(replace(current, conversation_id="telegram:202", message_id="telegram:202:6"),
+                                principal_binding_id=binding)
     output = "De tuinkalender is bijgewerkt."
     finished = NOW + timedelta(seconds=6)
     result = DelegatedWorkResult.model_validate(dict(contract="DelegatedWorkResult/v1", schema_version=1,
@@ -110,6 +120,7 @@ def test_private_tasks_keep_their_own_result_and_stop_target(delegated_engine):
     other = start_digital(budget)
     foreground = message(11, "En wat gaan we eten?")
     journal.admit(foreground)
+    assert not commands.matches(message(12, "Is het gelukt?"), principal_binding_id=binding)
     stop = message(12, "Stop deze opdracht", document)
     reply = runtime.respond(stop)
     journal.ensure_running(foreground)
@@ -141,6 +152,12 @@ def test_private_tasks_keep_their_own_result_and_stop_target(delegated_engine):
     delivered(neighbour, replace(ack, conversation_id="telegram:202", message_id="telegram:202:17"), 702)
     followup = message(18, "Is het al gelukt?", ack)
     assert service.active_work_metadata(followup)["reply_work_id"] == other
+    assert commands.matches(followup, principal_binding_id=binding)
+    assert "wachtrij" in command(followup)
+    assert not commands.matches(followup, principal_binding_id=None)
+    assert output == command(message(18, "Is het gelukt?", first))
+    assert not commands.matches(message(18, "Is het gelukt? Doe het opnieuw.", first),
+                                principal_binding_id=binding)
     context = PostgresDelegatedWorkActions(delegated_engine, service).active_context(followup)
     assert other in context[0] and sibling not in context[0]
     assert "reply_work_id" not in service.active_work_metadata(message(19, "Wat is het weer?"))
