@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from eva.adapters.local_tokenizer import from_verified_bytes, idle_tokenizer, native_text, ordinary_length
-from eva.adapters.model.tool_namespaces import admission_registry, brief_tools, catalog_question, direct_tool_hints, followup_catalog, phase_catalog, preference_for_turn, presentation_rules
+from eva.adapters.model.tool_namespaces import admission_registry, brief_tools, catalog_question, direct_tool_hints, followup_catalog, phase_catalog, preference_for_turn, presentation_rules, schedule_view
 from eva.adapters.model.conditional_goals import goal_tools
 from eva.application.character_style import PRIVATE_FILE, profile_reader, dialogue_direction, has_selected_style, personal_style, resolve_character
 from eva.adapters.model.private_contact import conversation_prompt, render_memory, social_reply, conversation_scene, response_cue, tone_examples, reference_focus, shared_tone
@@ -206,13 +206,13 @@ _GOAL_TOOLS = goal_tools(_tool)
 
 
 def _descriptor_tool(descriptor: ConversationToolDescriptor) -> dict[str, Any]:
-    return {
+    return schedule_view({
         "description": descriptor.description,
         "name": descriptor.name,
         "parameters": descriptor.input_schema,
         "strict": True,
         "type": "function",
-    }
+    })
 
 
 class _CapturedEvents:
