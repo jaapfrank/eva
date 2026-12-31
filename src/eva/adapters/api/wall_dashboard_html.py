@@ -1957,7 +1957,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     try {
       pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
       dc = gemini ? window.evaGeminiChannel(pc,nativeInput?.ctx || wakeCtx || window.prepareEvaSpeechAudio()) : pc.createDataChannel('oai-events');
-      if (gemini) echoReady=nativeInput?.enableAec(pc.evaLiveStats);
+      if (nativeInput) echoReady = nativeInput.enableAec(pc.evaLiveStats ??= {});
       window.prepareEvaSpeechAudio?.();
     } catch (_err) {
       wakeTail?.abort();
