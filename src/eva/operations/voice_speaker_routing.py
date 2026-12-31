@@ -654,8 +654,24 @@ def live_codex_reply(service, call, clean, prepare, *, timeout):
                     return False
                 return time.monotonic() < deadline and (closed is None or not closed.is_set())
 
-            reply, error = deliver_once(service, call, prompt, audience, member, heard, deadline,
-                                        verify, run_deduped_voice_core_turn, accept=accept)
+            reply = None
+            if (gated and audience == "owner" and not visual and getattr(call, "speaker_turn", None)
+                    and getattr(call.extensions.get("core_turns"), "server_audio", False)):
+                # The same verified, complete request may use a read-only projection.
+                # All ambiguous or multi-step requests still go through the full turn.
+                verify()
+                try:
+                    reply = service._fastpath.verified_home_read(heard)
+                except (OSError, ValueError, RuntimeError):
+                    reply = None
+                if reply and not accept(reply):
+                    result = Superseded()
+                    return
+            if not reply:
+                reply, error = deliver_once(service, call, prompt, audience, member, heard, deadline,
+                                            verify, run_deduped_voice_core_turn, accept=accept)
+            else:
+                error = None
             if isinstance(reply, Superseded):
                 result = reply
                 return
@@ -668,6 +684,9 @@ def live_codex_reply(service, call, clean, prepare, *, timeout):
                     str(reply or "").strip() or unconfirmed_reply_message(error))
                 if visual and reply and not error:
                     result = wall_reply(result)
+                elif audience == "guest" and not public and not error and getattr(call, "speaker_turn", None):
+                    from eva.operations.display_speech import GuestReply
+                    result = GuestReply(result)
         except Exception:
             result = "Ik kan de uitkomst niet bevestigen. Controleer eerst of het gelukt is."
         finally:

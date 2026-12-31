@@ -17,6 +17,10 @@ _CAPACITY = threading.BoundedSemaphore(2)
 NOTICE = "Ik miste het einde van je vraag. Wil je die nog eens stellen?"
 
 
+class GuestReply(str):
+    """Reply obtained through the guest route for this microphone, never a public cache key."""
+
+
 class WallReply(str):
     """The caption is also the only phrase eligible for playback."""
     body: str

@@ -178,3 +178,22 @@ def test_fast_thermostat_uses_device_units_and_independent_proof(
     ]
     assert result["ingesteld_op_c"] == 20.5
     assert result["readback_target_c"] == (pytest.approx(celsius) if celsius is not None else None)
+
+
+def test_verified_home_read_only_uses_fresh_unambiguous_states(home, monkeypatch):
+    engine, calls = home
+    assert "woonkamer" in engine.verified_home_read("Welke lampen staan er aan?")
+    for text in ("Welke lampen staan aan en doe ze uit", "Hoe warm was het gisteren?",
+                 "Hoe warm is het in huis en in de schuur?", "Hoe warm is het in huis? Zet het hoger."):
+        assert engine.verified_home_read(text) is None
+    assert calls == [("GET", "/api/states", None)]
+    rows = [{"entity_id": "climate.woning", "state": "heat", "attributes": {"current_temperature": 19.5}}]
+    monkeypatch.setattr(engine, "_ha_request", lambda *_: (200, rows))
+    assert "19" in engine.verified_home_read("Hoe warm is het in huis?")
+    rows.append({"entity_id": "climate.kantoor", "state": "heat", "attributes": {"current_temperature": 17}})
+    assert "17" in engine.verified_home_read("Hoe warm is het in huis?")
+    assert engine.verified_home_read("Hoe warm is het in de woonkamer?") is None
+    rows[:] = [{"entity_id": "light.woonkamer", "state": "unavailable"}]
+    assert engine.verified_home_read("Welke lampen staan aan?") is None
+    rows.append({"entity_id": "light.keuken", "state": "on"})
+    assert "onbekend" in engine.verified_home_read("Welke lampen staan aan?")

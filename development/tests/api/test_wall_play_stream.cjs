@@ -288,6 +288,21 @@ test('silent samples cannot confirm a spoken reply',async t=>{
   assert.notEqual(w.pc.evaTiming.playback_code,5);
 });
 
+test('a guest answer survives the initial guest flag update but stops on a new audience',async t=>{
+  const w=wall('pcm',setTimeout,false,{guest_reply:true});
+  t.after(()=>w.pc.evaCloseCore());
+  await tick();
+  w.send(record({pcm24:Buffer.alloc(3840,1).toString('base64')}));
+  await tick();
+  w.window.evaWallPrivate=true;
+  await new Promise(resolve=>setTimeout(resolve,140));
+  assert.equal(w.signals[1].aborted,false);
+  w.window.evaWallPrivate=false;
+  await new Promise(resolve=>setTimeout(resolve,140));
+  assert.equal(w.signals[1].aborted,true);
+  assert.equal(w.pc.evaTiming.playback_code,7);
+});
+
 test('a verified public fact keeps playing PCM across a guest switch',async t=>{
   const w=wall('pcm',setTimeout,false,{public_fact:true});
   t.after(()=>w.pc.evaCloseCore());

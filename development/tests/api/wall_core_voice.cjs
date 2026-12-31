@@ -9,7 +9,7 @@ const src = fs.readFileSync(path.resolve(__dirname,
 function fixture(answer='Gelukt.',hold=false,opts={}) {
   const acks=[], scripts=[], gate={}, card=opts.card;
   const ui=[], jobs=[], players=[], streams=[], peers=[];
-  const captures=[], fragments=[], preview=opts.preview, hint=opts.hint;
+  const captures=[], fragments=[], warmups=[], preview=opts.preview, hint=opts.hint;
   const stream=()=>({getAudioTracks:()=>[{kind:'audio'}]});
   const node=()=>({connect(){},disconnect(){},stop(){},start(){}});
   class AudioContext {
@@ -66,8 +66,12 @@ function fixture(answer='Gelukt.',hold=false,opts={}) {
       }
       if(path.endsWith('/prepare')){
         const msg=JSON.parse(opts.body);
+        if (msg.warm_reader) {
+          warmups.push(msg);
+          return {ok:true,json:async()=>({turn_id:msg.turn_id,text:null})};
+        }
         fragments.push(msg.transcript);
-        return {ok:true,json:async()=>({turn_id:msg.turn_id,text:preview(msg.transcript,msg.handoff),preview_complete:preview.complete})};
+        return {ok:true,json:async()=>({turn_id:msg.turn_id,text:await preview(msg.transcript,msg.handoff),preview_complete:preview.complete})};
       }
       const req=JSON.parse(opts.body);
       if (req.speech_for) {
@@ -83,7 +87,7 @@ function fixture(answer='Gelukt.',hold=false,opts={}) {
   window.evaStopRealtimeSession=()=>{};
   const pc={ontrack:e=>streams.push(e.streams[0]),addEventListener(){}};
   const dc={readyState:'open',send:raw=>acks.push(JSON.parse(raw)),addEventListener(){},onmessage:m=>ui.push(JSON.parse(m.data))};
-  window.evaBindCoreVoice(pc,dc,{protocol:'codex_v3',media:'input',session_id:'mic',turn_token:'opaque',direct_dialogue:!!opts.direct,display_audio:!!opts.offload,stream_preview:!!opts.early,prepare_voice:!!preview,prepare_audio:!!hint},null,()=> ({pcm:'synthetic-pcm',quiet:opts.quiet!==false}));
+  window.evaBindCoreVoice(pc,dc,{protocol:'codex_v3',media:'input',session_id:'mic',turn_token:'opaque',direct_dialogue:!!opts.direct,display_audio:!!opts.offload,display_pcm:!!opts.pcm,stream_preview:!!opts.early,prepare_voice:!!preview,prepare_audio:!!hint},null,()=> ({pcm:'synthetic-pcm',quiet:opts.quiet!==false}));
   const send=m=>dc.onmessage({data:JSON.stringify(m)});
   const raw={}, track={kind:'audio',enabled:true};
   pc.ontrack({streams:[raw],track});
@@ -106,7 +110,7 @@ function fixture(answer='Gelukt.',hold=false,opts={}) {
       outputBuffer:{getChannelData:()=>new Float32Array(2048)}});
   }
   const note=()=>window.evaSendSpeakerContextNote(dc,'codex_v3','fixture');
-  return {pc, contexts:()=>contexts, track, streams, raw, gate, note, ui, fragments, jobs, players, send, reader, peers, acks, scripts, read:dc.evaRead};
+  return {pc, contexts:()=>contexts, track, streams, raw, gate, note, ui, fragments, warmups, jobs, players, send, reader, peers, acks, scripts, read:dc.evaRead};
 }
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
 
@@ -905,6 +909,56 @@ test('early first word precedes the user turn and mirrored fragments are counted
   assert.equal(f.jobs.length,1);
   assert.equal(f.jobs[0].transcript,'Hoe laat is het nu?');
   f.pc.evaCloseCore();
+});
+
+test('native speech warms only the muted reader before a provider turn',async t=>{
+  const f=fixture('Klaar.',false,{direct:true,native:true,offload:true,early:true,pcm:true});
+  t.after(()=>f.pc.evaCloseCore());
+  f.pc.evaPreviewReady();
+  f.pc.evaPreviewReady();
+  await tick();
+  assert.equal(f.warmups.length,1);
+  const {turn_id,...body}=f.warmups[0];
+  assert.match(turn_id,/^local_\d+$/);
+  assert.deepEqual(body,{session_id:'mic',turn_token:'opaque',stream_audio:true,warm_reader:true});
+  assert.equal(f.track.enabled,false);
+  assert.equal(f.jobs.length+f.scripts.length+f.players.length+f.peers.length,0);
+  assert.equal(f.ui.some(event=>event.type==='turn.created'),false);
+  f.send({type:'turn.created',turn:{id:'u',role:'user',transcript:'Hoe warm'}});
+  f.pc.evaPreviewReady();
+  await tick();
+  assert.equal(f.warmups.length,1);
+  assert.equal(f.jobs.length,0);
+  f.send({type:'turn.created',turn:{id:'next',role:'user',transcript:'Hoe koud'}});
+  f.pc.evaPreviewReady();
+  await tick();
+  assert.equal(f.warmups.length,2);
+  assert.notEqual(f.warmups[1].turn_id,turn_id);
+  f.pc.evaCloseCore();
+  f.pc.evaPreviewReady();
+  await tick();
+  assert.equal(f.warmups.length,2);
+});
+
+test('a handoff starts preparation while a partial transcript is still pending',async t=>{
+  let startBatch, release;
+  const waiting=new Promise(resolve=>{release=resolve;});
+  const hints=[];
+  const f=fixture('Klaar.',false,{direct:true,native:true,offload:true,early:true,
+    schedule:(fn,ms)=>{if(ms===400)startBatch=fn; return setTimeout(fn,60000);},
+    preview:(words,handoff)=>{hints.push(handoff);return handoff?null:waiting;}});
+  t.after(()=>{release(null);f.pc.evaCloseCore();});
+  f.send({type:'turn.created',turn:{id:'u',role:'user',transcript:'Hoe warm is het'}});
+  startBatch();
+  await tick();
+  assert.deepEqual(hints,[false]);
+  f.send({type:'delegation.created',item:{type:'delegation',target:'client',handoff_id:'h',user_bidi_turn_id:'u'}});
+  await tick();
+  assert.deepEqual(hints,[false,true]);
+  release(null);
+  await tick();
+  assert.equal(f.jobs.length,0);
+  assert.equal(f.track.enabled,false);
 });
 
 test('a handoff flushes the wall preview once and the final words alone reach Core',async t=>{

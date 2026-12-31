@@ -771,3 +771,34 @@ def test_unconfirmed_monitor_never_returns_a_stale_identity(service, capsys):
     assert routing.wall_monitor_result(service, candidate, True) == {"ok": True, "match": {"status": "unknown_voice"}}
     line = capsys.readouterr().out
     assert "reason=no_confident_match" in line and "untrusted diagnostic" not in line and "owner-test" not in line
+
+
+@pytest.mark.parametrize("guest", [True, False])
+def test_home_read_needs_the_current_bound_owner(service, monkeypatch, guest):
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from eva.operations.display_speech import GuestReply
+
+    call = start(service)
+    call.extensions["core_turns"] = SimpleNamespace(server_audio=True, surface="")
+    call = replace(call, speaker_turn=f"{call.session_id}:u1")
+    read = Mock(return_value="Meetwaarde")
+    monkeypatch.setattr(service._fastpath, "verified_home_read", read)
+    service.shield = guest
+    event, stamp = routing.begin_speaker_probe(service)
+    try:
+        routing.record_live_speaker_match(service, {
+            "status": "household_voice_candidate", "member_id": "owner-test",
+            "display_name": "Test", "similarity_pct": 89,
+        }, client_id="wall", started_at=stamp, speaker_turn=call.speaker_turn)
+    finally:
+        routing.finish_speaker_probe(service, event)
+    answer = delegate(service, call, "Hoe warm is het in huis?")
+    if guest:
+        assert isinstance(answer, GuestReply)
+        read.assert_not_called()
+        service._try_core_conversation_turn.assert_called_once()
+    else:
+        assert answer == "Meetwaarde"
+        read.assert_called_once_with("Hoe warm is het in huis?")
+        service._try_core_conversation_turn.assert_not_called()

@@ -9,6 +9,7 @@ from concurrent.futures import Future
 from contextlib import suppress
 from hashlib import sha256
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -874,9 +875,7 @@ class ApplianceFastPathEngine:
 
         if actie in {"lees_weer", "lees_klimaat", "lees_status"}:
             states = self._fetch_ha_states(url, token)
-            return native_text().voice_home_read(
-                actie, target, states, self._rank_entities, _fmt_nl_num, _WEATHER_STATE_NL, None,
-            )
+            return self._home_read(actie, target, states, None) or {"ok": False, "fout_nl": "Geen meting beschikbaar."}
 
         if actie in {"lampen_aan", "lampen_uit", "dim_lampen"}:
             if not allow_effects:
@@ -1318,6 +1317,94 @@ class ApplianceFastPathEngine:
     def _format_capability_output_nl(cid: str, params: Mapping[str, Any], out: Mapping[str, Any]) -> str:
         return native_text().voice_skill_reply(cid, dict(params), dict(out), _fmt_nl_num)
 
+    def _home_read(
+        self, action: str, room: str, states: list[dict[str, Any]], owner_name: str | None,
+    ) -> dict[str, Any] | None:
+        return native_text().voice_home_read(
+            action, room, states, self._rank_entities, _fmt_nl_num, _WEATHER_STATE_NL, owner_name,
+        )
+
+    def verified_home_read(self, text: str) -> str | None:
+        """Only for an independently verified owner and a complete, single read.
+
+        Use the existing whole-turn recognizers for measurements. A room name
+        requires a registry lookup and stays on the normal Core path.
+        """
+        from datetime import date
+        from eva.operations.spoken_fact_request import indoor_measurement, parse_fact
+
+        low = " ".join(text.casefold().split()).rstrip("?.!")
+        low = re.sub(r"^eva[,]? ", "", low)
+        indoor = indoor_measurement(low)
+        weather = parse_fact(low, date.today())
+        if indoor and indoor["room"] in {"huis", "thuis", "binnen"} and not indoor["humidity"]:
+            action = "lees_klimaat"
+        elif weather and weather.kind == "weather" and weather.day is None and weather.focus == "summary":
+            action = "lees_weer"
+        elif re.fullmatch(r"welke lampen staan (?:er )?aan(?: (?:in huis|thuis|binnen))?", low):
+            action = "lees_status"
+        else:
+            return None
+
+        try:
+            ha = self._ha_connection_params()
+            if not ha:
+                return None
+            url, token, _ = ha
+            with self._states_lock:
+                generation = self._states_generation
+            states = self._fetch_ha_states(url, token, force_fresh=True)
+            with self._states_lock:
+                if generation != self._states_generation:
+                    return None
+            if action == "lees_status":
+                from eva.providers.house_lights import is_individual_light
+
+                rows = [
+                    row for row in states if row["entity_id"].startswith("light.")
+                    and is_individual_light(row["entity_id"], row.get("attributes", {}))
+                ]
+                known = [row for row in rows if row.get("state") in {"on", "off"}]
+                if not known:
+                    return None
+                result = self._home_read(action, "", known, "")
+                if not result:
+                    return None
+                missing = len(rows) - len(known)
+                if missing:
+                    count = sum(row["state"] == "on" for row in known)
+                    return f"Home Assistant meldt {count} lampen aan. Van {missing} lampen is de stand onbekend."
+                return result.get("reply_text")
+
+            outside = action == "lees_weer"
+            rows = rank_ha_entities(states, "weather." if outside else "climate.", "")
+            if not rows or (outside and len(rows) != 1):
+                return None
+            values = []
+            for row in rows:
+                if row.get("state") in {None, "", "unknown", "unavailable"}:
+                    return None
+                if outside and row["state"] not in _WEATHER_STATE_NL:
+                    return None
+                attrs = row.get("attributes")
+                if not isinstance(attrs, dict) or attrs.get("temperature_unit", "°C") != "°C":
+                    return None
+                current = attrs.get("temperature" if outside else "current_temperature")
+                if not isinstance(current, (float, int)) or isinstance(current, bool) or not -50 <= current <= 60:
+                    return None
+                values.append(float(current))
+            if len(values) > 1:
+                from eva.operations.spoken_facts import _fmt
+
+                low_temp, high_temp = _fmt(min(values)), _fmt(max(values))
+                if low_temp == high_temp:
+                    return f"De thermostaten meten allemaal {low_temp} graden."
+                return f"De thermostaten meten tussen {low_temp} en {high_temp} graden."
+            result = self._home_read(action, "", rows, None if outside else "")
+            return result.get("samenvatting_nl" if outside else "reply_text") if result else None
+        except (OSError, ValueError, TypeError, OverflowError):
+            return None
+
     def _try_fast_home_assistant_turn(
         self, text: str, low: str, *, owner_name: str
     ) -> dict[str, Any] | None:
@@ -1333,9 +1420,7 @@ class ApplianceFastPathEngine:
         if plan:
             states = self._fetch_ha_states(url, token)
             for action in plan:
-                reply = native.voice_home_read(
-                    action, room, states, self._rank_entities, _fmt_nl_num, _WEATHER_STATE_NL, owner_name,
-                )
+                reply = self._home_read(action, room, states, owner_name)
                 if reply is not None:
                     reply["latency_ms"] = round((time.monotonic() - t0) * 1000)
                     return reply
