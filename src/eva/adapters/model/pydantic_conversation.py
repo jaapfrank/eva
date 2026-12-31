@@ -6,7 +6,7 @@ from eva.adapters.local_tokenizer import from_verified_bytes, idle_tokenizer, na
 from eva.adapters.model.tool_namespaces import admission_registry, brief_tools, catalog_question, direct_tool_hints, phase_catalog, preference_for_turn, presentation_rules
 from eva.adapters.model.conditional_goals import goal_tools
 from eva.application.character_style import PRIVATE_FILE, profile_reader, dialogue_direction, has_selected_style, personal_style, resolve_character
-from eva.adapters.model.private_contact import conversation_prompt, render_memory, social_reply, conversation_scene, response_cue, tone_examples, reference_focus, shared_tone
+from eva.adapters.model.private_contact import conversation_prompt, contact_context, screen_history, social_reply, conversation_scene, response_cue, tone_examples, reference_focus, shared_tone
 from eva.adapters.model.private_conversation_followup import (
     ORIENTATION_GUIDANCE, allowed_followup, prepare_followup, prepare_family_contact,
 )
@@ -839,8 +839,6 @@ class PydanticConversationModel:
         while True:
             shown = selected_recent
             if compact and voice is None and not knowledge and turn.conversation_id.startswith("dashboard:"):
-                from eva.adapters.model.private_contact import screen_history
-
                 shown = screen_history(selected_recent, prompt)
             instructions = (guest_reply(identity.maximum_reply_words) + shared_tone(_read_live_json_cached)) if guest else knowledge or self._instructions(
                 identity, memory, shown,
@@ -1614,22 +1612,13 @@ class PydanticConversationModel:
     ) -> str:
         if guest_turn(memory.recall):
             return guest_reply(identity.maximum_reply_words) + shared_tone(_read_live_json_cached)
-        from eva.application.human_understanding import person_projection
         from eva.application.voice_context import current_voice_context, SPEAK_DESCRIPTOR
 
-        person_context, projected_ids = person_projection(memory)
-        person_context.pop("contract", None)  # Internal schema identity is not the configured speaker's name.
-        evidence = memory
-        if (compact and private_dialogue and completed_action is None and not social_contact
-                and "discover_tools" in available_actions and not current_voice_context()):
-            from eva.adapters.model.private_contact import initial_contact_memory
-
-            evidence = initial_contact_memory(memory, person_context, projected_ids)
-        remembered, person = native_text().prompt_recall(evidence, projected_ids, person_context, compact, recent_messages)
-        style_mirror_section = (
-            f"Duurzame stijlspiegel (afgeleid; verse correcties gaan voor):\n{memory.style_mirror.strip()}\n\n"
-            if memory.style_mirror is not None and memory.style_mirror.strip()
-            else ""
+        voice = current_voice_context()
+        person_context, person, remembered, memories, style_mirror_section = contact_context(
+            memory, recent_messages, compact=compact, private=private_dialogue,
+            indexed=compact and private_dialogue and completed_action is None and not social_contact
+            and "discover_tools" in available_actions and voice is None,
         )
         recent = native_text().prompt_recent(recent_messages)
         if social_contact and private_dialogue:
@@ -1637,10 +1626,6 @@ class PydanticConversationModel:
                 identity, identity_rules=self._identity_instructions(identity), live_style=_live_eva_profile_instructions(memory, scene or "contact"),
                 style_mirror=style_mirror_section, recent=recent, remembered=remembered, preference_hint=memory.preference_hint,
                 person_context=person_context, self_context=self_context, greeting=greeting)
-        memories = render_memory(remembered, memory.recall.projection_version == DEFERRED_MEMORY_PROJECTION, private_dialogue)
-        if evidence is not memory:
-            memories += "\nPatronen zijn voorlopig. Controleer de oorspronkelijke bron via search_personal_memory als het antwoord ervan afhangt."
-        voice = current_voice_context()
         identity_rules = self._identity_instructions(identity)
         direction = dialogue_direction(os.getenv("EVA_MODEL_PROVIDER_DIRECTORY", ""), _read_live_json_cached)
         prefix = native_text().prompt_intro(identity, identity_rules, direction, private_dialogue,
