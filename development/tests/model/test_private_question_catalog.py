@@ -48,6 +48,25 @@ def test_wall_presentation_does_not_choose_tools_for_the_speaker():
         assert select(view.text)[0] == select(QUESTION)[0]
 
 
+def test_history_reuses_only_an_identical_screen_frame():
+    from eva.adapters.model.private_contact import screen_history
+    from eva.application.direct_contact import UNBOUND_TURN, WALL_GUIDANCE
+    from eva.operations.display_speech import screen_prompt
+    from tests.model.test_completed_spoken_knowledge import DEVICE, LABEL, USER
+    from dataclasses import replace
+
+    fresh = screen_prompt(DEVICE + LABEL + QUESTION, QUESTION)
+    previous = replace(USER, text=DEVICE + LABEL + UNBOUND_TURN + WALL_GUIDANCE + "Wat zei ik?")
+    different = replace(previous, text=previous.text.replace("webdashboard", "tabletscherm"))
+    unbound = replace(previous, source_turn_sha256=None)
+    rows = (previous, different, unbound)
+    shown = screen_history(rows, fresh)
+    assert shown[0].text == LABEL + UNBOUND_TURN + "Wat zei ik?"
+    assert shown[1:] == rows[1:]
+    assert WALL_GUIDANCE in rows[0].text
+    assert screen_history(rows, QUESTION) == rows
+
+
 def test_discovery_reopens_authorized_actions_even_after_an_empty_result():
     offered, guide, _ = select()
     assert offered == (DISCOVER, *CONTROLS)

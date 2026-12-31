@@ -46,6 +46,51 @@ def reference_focus(turn, recent, available=()) -> str:
     return native_text().contact_reference(turn, recent, available)
 
 
+def screen_history(recent, prompt):
+    """Reuse the current display instructions for earlier, identically framed turns."""
+    from dataclasses import replace
+    from eva.application.direct_contact import screen_frame
+
+    current = screen_frame(prompt)
+    if not current or not current[0]:
+        return recent
+    rows = []
+    for item in recent:
+        if item.role in ("Gebruiker", "user") and item.source_turn_sha256:
+            frame = screen_frame(item.text)
+            if frame and frame[0] == current[0]:
+                item = replace(item, text=frame[1] + frame[2])
+        rows.append(item)
+    return tuple(rows)
+
+
+def contact_context(memory, recent, *, compact: bool, private: bool, indexed: bool):
+    """Project the current person once, retaining full evidence on explicit recall."""
+    from dataclasses import replace
+    from eva.application.conversation import DEFERRED_MEMORY_PROJECTION
+    from eva.application.human_understanding import person_projection
+
+    person, projected_ids = person_projection(memory)
+    person.pop("contract", None)
+    deferred = memory.recall.projection_version == DEFERRED_MEMORY_PROJECTION
+    evidence = memory
+    if indexed and deferred:
+        # The validated entry already has the observation, date and source hashes.
+        ids = {row["fact_id"] for row in person["entries"] if row["kind"] == "native_observation"}
+        ids.intersection_update(projected_ids)
+        if ids:
+            evidence = replace(memory, confirmed_facts=tuple(
+                fact for fact in memory.confirmed_facts if fact.fact_id not in ids
+            ))
+    remembered, context = native_text().prompt_recall(evidence, projected_ids, person, compact, recent)
+    memories = render_memory(remembered, deferred, private)
+    if evidence is not memory:
+        memories += "\nPatronen zijn voorlopig. Controleer de oorspronkelijke bron via search_personal_memory als het antwoord ervan afhangt."
+    style = memory.style_mirror.strip() if memory.style_mirror else ""
+    mirror = f"Duurzame stijlspiegel (afgeleid; verse correcties gaan voor):\n{style}\n\n" if style else ""
+    return person, context, remembered, memories, mirror
+
+
 def render_memory(remembered: list[str], memory_deferred: bool, private_dialogue: bool) -> str:
     return native_text().contact_memory(remembered, memory_deferred, private_dialogue)
 
