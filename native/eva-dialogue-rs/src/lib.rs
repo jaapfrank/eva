@@ -397,8 +397,8 @@ fn run_turn<'py>(
         )?,
         _ => None,
     };
-    if immediate.is_some() {
-        return Ok(immediate);
+    if let Some(reply) = immediate {
+        return Ok(reply);
     }
     if let Some((source, answer)) = household::resident_answer(runtime, turn, voice)? {
         if let Some(reply) = local_reply(source, answer.into_pyobject(py)?.into_any())? {

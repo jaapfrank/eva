@@ -487,7 +487,7 @@ impl<'p> ResultView<'p> {
         let retrieved = if readback {
             let payload = invoke.getattr("params")?.getattr("request_payload")?;
             if !invoke.getattr("method")?.eq("effect.readback")?
-                || !payload.is_instance_of::<PyDict>()?
+                || !payload.is_instance_of::<PyDict>()
                 || !o
                     .getattr("idempotency_key")?
                     .eq(get(&payload, "idempotencyKey")?)?
