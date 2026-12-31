@@ -53,6 +53,8 @@ fn error(py: Python<'_>, message: &str) -> PyResult<PyErr> {
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(prompt_window, m)?)?;
     m.add_function(wrap_pyfunction!(knowledge::needs_context, m)?)?;
+    m.add_function(wrap_pyfunction!(knowledge::local::public_knowledge, m)?)?;
+    m.add_function(wrap_pyfunction!(knowledge::local::public_knowledge_answer, m)?)?;
     m.add_function(wrap_pyfunction!(knowledge::prompt_knowledge, m)?)?;
     m.add_function(wrap_pyfunction!(knowledge::knowledge_reference, m)?)?;
     m.add_function(wrap_pyfunction!(prompt_context, m)?)?;

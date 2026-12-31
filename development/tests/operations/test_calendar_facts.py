@@ -159,3 +159,51 @@ def test_room_query_obeys_prior_instruction_before_opening_home_assistant(case, 
     assert case.run(replace(PRIVATE, text="Hoe warm is het in het atelier?")) == ANSWER
     station.assert_not_called()
     case.model.assert_called_once()
+
+
+@pytest.mark.parametrize(("question", "expected"), [
+    ("Waarom is de hemel blauw? Antwoord met één korte zin.", "verstrooien"),
+    ("Wat is een sterrenstelsel?", "zwaartekracht"),
+    ("Hoeveel seconden zitten er in 3 uur?", "10800 seconden."),
+    ("Hoeveel centimeter is 5 meter? Alleen het getal.", "500"),
+])
+def test_local_knowledge_and_preview_share_the_committed_answer(case, question, expected):
+    from eva.operations.display_speech import screen_prompt
+
+    answer, recognized = public_computation.preview_public(question)
+    assert recognized and answer and expected in answer
+    turn = replace(PRIVATE, text=screen_prompt(question, question))
+    reply = case.run(turn)
+    assert reply.provider == "core:public-computation" and reply.text == answer
+    assert reply.model_usage.model_attempts == 0
+    case.journal.ensure_running.assert_called_once_with(turn)
+    case.journal.commit_reply.assert_called_once_with(turn, reply)
+    case.model.assert_not_called()
+
+
+@pytest.mark.parametrize("question", [
+    "Waarom is de lucht blauw? Stuur een bericht.",
+    "Wat is een zwart gat? Geef de bron.",
+    "Hoeveel seconden in mijn afspraak?",
+    "Wat is een komeet? Geef alleen de naam.",
+    "Hoeveel meter is 3 uur?",
+    "Hoeveel seconden zitten er in 1 dag? En morgen?",
+])
+def test_local_knowledge_rejects_unhandled_format_or_followup(question):
+    assert native_text().public_knowledge(question) is None
+
+
+def test_local_knowledge_defers_to_a_pending_instruction(case):
+    case.journal.recent.return_value = (
+        RecentConversationMessage("Gebruiker", "Vertaal mijn volgende vraag.", TURN.occurred_at),
+        RecentConversationMessage("Eva", "Dat doe ik.", TURN.occurred_at),
+    )
+    turn = replace(PRIVATE, text="Wat is een komeet?")
+    assert case.run(turn) == ANSWER
+    case.model.assert_called_once()
+
+
+def test_local_knowledge_preserves_embedded_speech_history(case):
+    text = "Wat is een komeet?\n[Eerder in dit lopende spraakgesprek: Vertaal mijn volgende vraag.]"
+    assert case.run(replace(PRIVATE, text=text)) == ANSWER
+    case.model.assert_called_once()

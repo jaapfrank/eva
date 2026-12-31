@@ -33,11 +33,17 @@ def calendar_answer(text: str, recent: tuple) -> str | None:
 
 
 def compute_public(text: str, *, zone: str | None = None) -> str | None:
-    return preview_public(text, zone=zone)[0]
+    return _computation(text, zone)[0]
 
 
 def preview_public(text: str, *, zone: str | None = None) -> tuple[str | None, bool]:
-    """Local answer and recognition flag. Live facts have no provisional answer."""
+    """A preview may warm speech. Only the admitted turn can authorize playback."""
+    if answer := native_text().public_knowledge(text):
+        return answer, True
+    return _computation(text, zone)
+
+
+def _computation(text: str, zone: str | None) -> tuple[str | None, bool]:
     if not text or len(text) > 240 or "\n" in text:
         return None, False
     if number := spoken_numbers(text):
