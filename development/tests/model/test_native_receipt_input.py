@@ -2,6 +2,7 @@
 from copy import deepcopy
 from dataclasses import replace
 from hashlib import sha256
+import json
 
 import pytest
 
@@ -24,9 +25,9 @@ def test_native_input_projects_each_ancestor_once_and_rechecks_later_requests(na
     calls = []
     original = connector_receipts.ancestor_action_presentation
 
-    def track(receipt, projection):
+    def track(receipt, projection, *, compact_reader=False):
         calls.append(receipt.call.call_id)
-        return original(receipt, projection)
+        return original(receipt, projection, compact_reader=compact_reader)
 
     monkeypatch.setattr(connector_receipts, "ancestor_action_presentation", track)
     rows = (earlier, second, newest)
@@ -69,7 +70,35 @@ def test_native_pairs_preserve_latest_document_and_duplicate_call_boundaries(nat
         "7a1a947c5b87b1b5c6869edb1f6cec497d184d7efbc5c3b5150fe712a97de1f6",
     )
     for rows, expected in zip(cases, digests, strict=True):
-        assert sha256(canonical_json_bytes(phase_input(Model, rows))).hexdigest() == expected
+        body = phase_input(Model, rows)
+        compact_size = len(canonical_json_bytes(body))
+        # Expand only the repeated selection schema to compare against the
+        # original wire bytes. All arguments, content and proof fields must match.
+        schema_digests = {}
+        for item in body["input"]:
+            if item["type"] != "function_call_output":
+                continue
+            output = json.loads(item["output"])
+            if "retained_action_body" not in output:
+                continue
+            schema = output["retained_action_body"]["reader"]["arguments_schema"]
+            if "model_view_reference" in schema:
+                assert schema["model_view_reference"] == "/retained_action_body/reader/arguments_schema"
+                current, expanded_hash = schema_digests[schema["model_view_call_id"]]
+                assert schema["value_sha256"] == current
+                schema["value_sha256"] = expanded_hash
+            elif "oneOf" in schema:
+                current = sha256(canonical_json_bytes(schema)).hexdigest()
+                single, batch = schema["oneOf"]
+                selections = batch["properties"]["selections"]
+                assert selections["items"] == {"$ref": "#/oneOf/0"}
+                selections["items"] = single
+                schema_digests[item["call_id"]] = (current, sha256(canonical_json_bytes(schema)).hexdigest())
+            item["output"] = canonical_json_bytes(output).decode()
+        expanded = canonical_json_bytes(body)
+        assert sha256(expanded).hexdigest() == expected
+        if rows[0] is source.write or rows[0] is source.read:
+            assert compact_size < len(expanded)
         arguments, _ = task_runtime.engine().receipt_pairs(Model, rows, canonical_json_bytes, sha256)
         assert arguments[-1] == rows[-1].call.arguments
     assert task_runtime.engine().receipt_phase_input(Model, (), "Hello", canonical_json_bytes, sha256) == [

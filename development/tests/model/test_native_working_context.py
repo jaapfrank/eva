@@ -33,10 +33,12 @@ def _restore(model, history, prior):
 def test_order_and_budget_match_across_tight_and_roomy_envelopes(engine, rows, monkeypatch):
     model = object.__new__(Model)
     original = _raw(rows)
+    # The shared selection schema now leaves space for one more original page.
+    medium = (0, 2, 3, 4, 6)
     roomy = (0, 1, 2, 3, 4, 6)
     for indices, retained in (
-        ((0, 6), ((0, 6), (0, 4, 6), (0, 3, 4, 6), roomy, roomy)),
-        ((0, 2, 6), ((0, 2, 6), (0, 2, 6), (0, 2, 4, 6), roomy, roomy)),
+        ((0, 6), ((0, 6), (0, 4, 6), medium, roomy, roomy)),
+        ((0, 2, 6), ((0, 2, 6), (0, 2, 6), medium, roomy, roomy)),
     ):
         prior = tuple(rows[i] for i in indices)
         for maximum, positions in zip((512, 2048, 3200, 5500, 32768), retained, strict=True):
