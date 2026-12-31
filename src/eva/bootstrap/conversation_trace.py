@@ -195,7 +195,7 @@ def _telegram(conn: sa.Connection, owner: PostgresOwnerInitiatives, now: datetim
         if len(history) < 2 or [r.event_type for r in history[:2]] != [
                 "TELEGRAM_INGRESS_ADMITTED", "TELEGRAM_REPLY_PREPARED"]:
             continue
-        inbound, prepared = memory_engine().retention_evidence(history[0]), memory_engine().retention_evidence(history[1])
+        inbound, prepared = memory_engine().retention_event_data(history[0]), memory_engine().retention_event_data(history[1])
         if not inbound or not prepared:
             continue
         actor, sender, number = inbound.get("principal_id"), inbound.get("sender_id"), inbound.get("message_id")
@@ -217,7 +217,7 @@ def _telegram(conn: sa.Connection, owner: PostgresOwnerInitiatives, now: datetim
                 or history[0].occurred_at != turns[key].at or history[0].sequence != 1
                 or history[1].occurred_at < datetime.fromisoformat(markers[key][-1]["at"]).replace(microsecond=0)):
             continue
-        claimed, result = memory_engine().retention_evidence(history[2]), memory_engine().retention_evidence(history[-1])
+        claimed, result = memory_engine().retention_event_data(history[2]), memory_engine().retention_event_data(history[-1])
         digest = sha256(replies[key].encode()).hexdigest()
         if (not claimed or not result or prepared.get("principal_id") != actor
                 or prepared.get("conversation_id") != key[1] or prepared.get("message_id") != key[2]
@@ -354,7 +354,7 @@ def traces(conn: sa.Connection, owner: PostgresOwnerInitiatives, principals: set
             e.tenant_id == owner._scope.tenant_id, e.installation_id == owner._scope.installation_id,
             e.event_type == "REPLY_COMMITTED", e.sequence > 1, e.occurred_at <= now,
             e.thread_id.in_(["conversation:" + k[2] for k in turns]), e.checkpoint_id == e.thread_id + ":reply")):
-        data = memory_engine().retention_evidence(row)
+        data = memory_engine().retention_event_data(row)
         if not data or data.get("kind") != "conversation_reply" or data.get("project_id") is not None:
             continue
         actor, channel, message = data.get("principal_id"), data.get("conversation_id"), data.get("message_id")

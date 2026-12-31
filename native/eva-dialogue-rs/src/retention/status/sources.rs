@@ -5,7 +5,7 @@ use pyo3::types::PySet;
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(retention_status_source, m)?)?;
-    m.add_function(wrap_pyfunction!(retention_evidence, m)?)?;
+    m.add_function(wrap_pyfunction!(retention_event_data, m)?)?;
     m.add_function(wrap_pyfunction!(retention_preference_rows, m)?)?;
     m.add_function(wrap_pyfunction!(retention_preference_replies, m)?)
 }
@@ -66,7 +66,7 @@ fn retention_status_source<'p>(
 }
 
 #[pyfunction]
-fn retention_evidence<'p>(row: &Obj<'p>) -> PyResult<Option<Obj<'p>>> {
+fn retention_event_data<'p>(row: &Obj<'p>) -> PyResult<Option<Obj<'p>>> {
     if row.is_none() {
         return Ok(None);
     }
