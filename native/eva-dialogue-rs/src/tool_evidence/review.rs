@@ -533,7 +533,7 @@ impl ToolReview {
             .into_iter()
             .filter(|n| now.contains(n))
             .collect::<Vec<_>>();
-        self.retry_options(&PyTuple::new(py, visible)?)
+        self.retry_options(PyTuple::new(py, visible)?.as_any())
     }
     fn retry_options<'p>(&self, names: &Obj<'p>) -> PyResult<Bound<'p, PyTuple>> {
         retry_candidates(
