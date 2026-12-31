@@ -1659,6 +1659,18 @@ def test_foreground_model_keeps_sixty_second_default(tmp_path):
     assert model._timeout_seconds == 60.0
 
 
+def test_live_provider_defers_the_same_tools_as_local_admission(tmp_path, monkeypatch):
+    model, _, requests, _ = _phase_transport_adapter(tmp_path, monkeypatch, [("tool", ())])
+    result = _generate(model, available_actions=(TOOL.name,))
+    assert result.action_call == CALL
+    wire, = requests
+    assert {"type": "tool_search"} in wire["tools"]
+    sent = {item["name"]: item for item in wire["tools"] if item["type"] == "function"}
+    assert sent[TOOL.name]["defer_loading"] is True
+    assert sent[TOOL.name]["parameters"] == TOOL.input_schema
+    assert sent[TOOL.name]["description"] == TOOL.description
+
+
 def test_namespaced_discovery_returns_original_deferred_action(tmp_path, monkeypatch):
     model, _, requests, _ = _phase_transport_adapter(
         tmp_path, monkeypatch, [("tool", ())], namespaced_search=True,

@@ -29,6 +29,25 @@ def select(text=QUESTION, *, history=(), names=NAMES, receipts=(), deferred=HIDD
     return phase_catalog(names, frozenset(deferred), receipts, preferred, False, (), turn)
 
 
+def test_wall_presentation_does_not_choose_tools_for_the_speaker():
+    from dataclasses import replace
+
+    from eva.adapters.model.tool_namespaces import catalog_question
+    from eva.application.direct_contact import UNBOUND_TURN, WALL_GUIDANCE
+    from eva.operations.display_speech import screen_prompt
+    from tests.model.test_completed_spoken_knowledge import DEVICE, LABEL
+    from tests.model.test_pydantic_conversation_model import _turn
+
+    for boundary in ("", UNBOUND_TURN):
+        spoken = DEVICE + LABEL + boundary + QUESTION
+        raw = screen_prompt(spoken, QUESTION)
+        turn = replace(_turn(), text=raw, conversation_id="dashboard:fixture")
+        view = catalog_question(turn, (), None, ())
+        assert view.text == QUESTION
+        assert turn.text == raw and WALL_GUIDANCE in raw
+        assert select(view.text)[0] == select(QUESTION)[0]
+
+
 def test_discovery_reopens_authorized_actions_even_after_an_empty_result():
     offered, guide, _ = select()
     assert offered == (DISCOVER, *CONTROLS)

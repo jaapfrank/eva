@@ -36,7 +36,11 @@ def select(text, *, history=(), names=NAMES, receipts=(), **context):
 ])
 def test_standalone_information_defers_only_unmatched_tools(text):
     offered, guide, _ = select(text)
-    assert offered == BASE and LEARNING.name in guide
+    assert offered == BASE and FIND in guide
+    # An independent question can omit the second list of names. Discovery
+    # still opens the entire authorized catalog, including learning.
+    receipt = NS(call=NS(name=FIND), output={"result": {"tools": []}})
+    assert select(text, receipts=(receipt,)) == (NAMES, "", ())
     assert BUILD in select(text, history=(SkillInputHint("match"),))[0]
     for name in (LEARNING.name, VAULT):
         hint = RecentToolHint("history", name)

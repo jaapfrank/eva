@@ -75,6 +75,15 @@ def catalog_question(turn, recent, completed, prior):
 
     if completed is not None or prior or current_voice_context() is not None:
         return turn
+    if turn.conversation_id.startswith("dashboard:"):
+        from eva.application.direct_contact import WALL_GUIDANCE, after_unbound_turn, current_utterance, split_device
+
+        _, spoken = split_device(turn.text)
+        words = current_utterance(spoken)
+        if words.startswith(WALL_GUIDANCE) and words != WALL_GUIDANCE:
+            turn = replace(turn, text=words.removeprefix(WALL_GUIDANCE))
+            if after_unbound_turn(spoken):
+                return turn
     question = native_text().knowledge_reference(turn, recent[-12:])
     return replace(turn, text=question) if question else turn
 

@@ -313,6 +313,12 @@ class _CodexStreamingModel(Model):
         self._delegate = delegate
 
     @property
+    def supports_deferred_loading(self) -> bool:
+        from pydantic_ai.native_tools import NATIVE_TOOL_TYPES
+
+        return NATIVE_TOOL_TYPES["tool_search"] in self.profile.get("supported_native_tools", ())
+
+    @property
     def model_name(self) -> str:
         return self._delegate.model_name
 
