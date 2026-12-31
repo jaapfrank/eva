@@ -20,12 +20,14 @@ def split_device(text: str) -> tuple[str, str]:
 
 def screen_utterance(text: str) -> tuple[str, bool] | None:
     """Parse presentation only. A speaker label never establishes identity."""
-    _, rest = split_device(text.strip())
+    from eva.application.screen_presentation import selection_words
+
+    device, rest = split_device(text.strip())
     speaker = _SPEAKER.match(rest)
     if not speaker:
         return None
     words = rest[speaker.end():]
-    return words.removeprefix(UNBOUND_TURN), words.startswith(UNBOUND_TURN)
+    return selection_words(device, words.removeprefix(UNBOUND_TURN)), words.startswith(UNBOUND_TURN)
 
 
 def screen_question(current: str, previous: str) -> str | None:
