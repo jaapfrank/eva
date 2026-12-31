@@ -4,6 +4,8 @@ import json
 from types import SimpleNamespace
 from unittest.mock import Mock, call
 
+import pytest
+
 from eva.application.conversation import GroundedReply
 from eva.application.outcome_learning import previous_exchange
 from eva.bootstrap import room_facts
@@ -86,19 +88,19 @@ def test_five_screen_turns_use_the_current_device_then_continue_with_verified_hi
     assert matches.call_count == 2
 
 
-def test_unbound_assent_cannot_confirm_a_previous_proposal(case, tmp_path, monkeypatch):
+@pytest.mark.parametrize("confirmation", ("Ja.", "Ja, graag!", "Oké", "DOE MAAR", "Akkoord."))
+def test_unbound_assent_cannot_confirm_a_previous_proposal(case, tmp_path, monkeypatch, confirmation):
     offer = spoken(0, "Kan ik een proefsignaal laten horen?", marked=False)
-    assent = spoken(1, "Ja.")
+    assent = spoken(1, confirmation)
     prompts = offline_dialogue(case, tmp_path, monkeypatch, {
         offer.message_id: "Zal ik het signaal starten?",
-        assent.message_id: "Wat wil je precies doen?",
     })
     station = Mock(side_effect=AssertionError("unexpected device read"))
     monkeypatch.setattr(room_facts, "_station", station)
     case.run(offer)
     assert previous_exchange(assent, case.journal.recent.return_value) is None
-    case.run(assent)
-    prompt = prompts[assent.message_id]
-    assert "alleen instemming" in prompt and "Neem geen opdracht of toestemming over" in prompt
-    assert "Controleer of het voorstel inhoudelijk past" not in prompt
+    answer = case.run(assent)
+    assert answer.provider == "core:turn-clarification" and answer.model_usage.model_attempts == 0
+    assert answer.text == "Wat wil je dat ik doe?"
+    assert list(prompts) == [offer.message_id]
     station.assert_not_called()

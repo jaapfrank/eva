@@ -7,6 +7,7 @@ const PUBLIC: &str = "eva.operations.public_computation";
 
 pub(super) enum Route<'p> {
     Ordinary,
+    Clarify,
     Immediate(Obj<'p>),
     Deferred {
         question: Obj<'p>,
@@ -64,6 +65,33 @@ impl<'p> Route<'p> {
             return Self::calculate(&text);
         }
         let direct = py.import("eva.application.direct_contact")?;
+        // A speaker boundary can leave the subject intact but severs assent.
+        // Never expose tools for a bare confirmation with no bound proposal.
+        let interrupted = text.contains(direct.getattr("UNBOUND_TURN")?)?;
+        if interrupted {
+            let frame = direct.call_method1("screen_utterance", (&text,))?;
+            if let Some((words, true)) = frame.extract::<Option<(String, bool)>>()? {
+                let plain = words
+                    .trim()
+                    .trim_end_matches(['.', '!', '?', ',', '…', ' ']);
+                if matches!(
+                    plain.to_lowercase().as_str(),
+                    "ja" | "ja graag"
+                        | "ja, graag"
+                        | "graag"
+                        | "ok"
+                        | "oké"
+                        | "oke"
+                        | "akkoord"
+                        | "doe maar"
+                        | "ja doe maar"
+                        | "ja, doe maar"
+                        | "doe dat maar"
+                ) {
+                    return Ok(Self::Clarify);
+                }
+            }
+        }
         let input = direct.call_method1("split_device", (&text,))?.get_item(1)?;
         let question = direct.call_method1("current_utterance", (input,))?;
         if !(1..=240).contains(&question.len()?) {
@@ -79,7 +107,7 @@ impl<'p> Route<'p> {
         if !answer.is_none() {
             return Ok(Self::Immediate(answer));
         }
-        let calendar = !text.contains(direct.getattr("UNBOUND_TURN")?)?
+        let calendar = !interrupted
             && !authority::guest_turn(turn)?
             && audience
                 .getattr("principal_id")?

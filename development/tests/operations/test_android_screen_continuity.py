@@ -27,7 +27,6 @@ def test_returning_owner_keeps_subject_but_not_approval_across_other_speakers(sc
     service._foreground_work = Mock()
     prompts = offline_dialogue(case, tmp_path, monkeypatch, {
         "turn:0": "Wil je meer over dit apparaat weten?",
-        "turn:2": "Welke informatie bedoel je?",
     })
     matches = Mock(return_value=[{"model": "Alba AVR-21", "platform": "receiver"}])
     station = SimpleNamespace(_device_context=SimpleNamespace(device_matches=matches),
@@ -69,11 +68,11 @@ def test_returning_owner_keeps_subject_but_not_approval_across_other_speakers(sc
     matches.assert_called_once_with(["alba", "receiver"], ["media_player"])
     assert say(5, "household_member", "Start de proef.", "member-b") == "Aparte beurt."
     history = case.journal.recent.return_value
-    assert say(6, "owner", "Ja.") == "Welke informatie bedoel je?"
+    assert say(6, "owner", "Ja.") == "Wat wil je dat ik doe?"
     assert other_turns[0] == ("guest", None, "Een gastenradio.")
     assert all(after_unbound_turn(row[2]) for row in other_turns[1:])
     assert [after_unbound_turn(turn.text) for turn in owner_turns] == [False, True, True]
     assert previous_exchange(owner_turns[-1], history) is None
-    assert "Alba AVR-21" in prompts["turn:2"] and "alleen instemming" in prompts["turn:2"]
-    assert all(fragment not in prompts["turn:2"] for fragment in ("gastenradio", "andere versterker", "Start de proef"))
+    assert list(prompts) == ["turn:0"]
+    assert case.journal.commit_reply.call_args.args[1].model_usage.model_attempts == 0
     assert case.journal.commit_reply.call_count == 3

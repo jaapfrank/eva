@@ -389,10 +389,16 @@ fn run_turn<'py>(
     };
     let public_reply = |answer| local_reply("core:public-computation", answer);
     let route = turn_route::Route::select(turn, voice)?;
-    if let turn_route::Route::Immediate(answer) = &route {
-        if let Some(reply) = public_reply(answer.clone())? {
-            return Ok(reply);
-        }
+    let immediate = match &route {
+        turn_route::Route::Immediate(answer) => public_reply(answer.clone())?,
+        turn_route::Route::Clarify => local_reply(
+            "core:turn-clarification",
+            "Wat wil je dat ik doe?".into_pyobject(py)?.into_any(),
+        )?,
+        _ => None,
+    };
+    if immediate.is_some() {
+        return Ok(immediate);
     }
     if let Some((source, answer)) = household::resident_answer(runtime, turn, voice)? {
         if let Some(reply) = local_reply(source, answer.into_pyobject(py)?.into_any())? {
