@@ -46,6 +46,42 @@ def reference_focus(turn, recent, available=()) -> str:
     return native_text().contact_reference(turn, recent, available)
 
 
+def screen_history(recent, prompt):
+    """Reuse the current display instructions for earlier, identically framed turns."""
+    from dataclasses import replace
+    from eva.application.direct_contact import screen_frame
+
+    current = screen_frame(prompt)
+    if not current or not current[0]:
+        return recent
+    rows = []
+    for item in recent:
+        if item.role in ("Gebruiker", "user") and item.source_turn_sha256:
+            frame = screen_frame(item.text)
+            if frame and frame[0] == current[0]:
+                item = replace(item, text=frame[1] + frame[2])
+        rows.append(item)
+    return tuple(rows)
+
+
+def initial_contact_memory(memory, person, projected_ids):
+    """Keep the current interpretation and source index. Fetch raw evidence on request."""
+    from dataclasses import replace
+    from eva.application.conversation import DEFERRED_MEMORY_PROJECTION
+
+    if memory.recall.projection_version != DEFERRED_MEMORY_PROJECTION:
+        return memory
+    indexed = {row["fact_id"] for row in person["entries"] if row["kind"] == "native_observation"}
+    indexed.intersection_update(projected_ids)
+    if not indexed:
+        return memory
+    # The validated entry already has the observation, date and source hashes.
+    # Do not include an additional copy of each original private message.
+    return replace(memory, confirmed_facts=tuple(
+        fact for fact in memory.confirmed_facts if fact.fact_id not in indexed
+    ))
+
+
 def render_memory(remembered: list[str], memory_deferred: bool, private_dialogue: bool) -> str:
     return native_text().contact_memory(remembered, memory_deferred, private_dialogue)
 

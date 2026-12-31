@@ -837,8 +837,13 @@ class PydanticConversationModel:
         if compact and voice is None:
             pydantic_catalog = brief_tools(self, pydantic_catalog, knowledge=bool(knowledge))
         while True:
+            shown = selected_recent
+            if compact and voice is None and not knowledge and turn.conversation_id.startswith("dashboard:"):
+                from eva.adapters.model.private_contact import screen_history
+
+                shown = screen_history(selected_recent, prompt)
             instructions = (guest_reply(identity.maximum_reply_words) + shared_tone(_read_live_json_cached)) if guest else knowledge or self._instructions(
-                identity, memory, selected_recent,
+                identity, memory, shown,
                 available_actions=available_actions, greeting=social and scene != "shared" and plain_greeting(turn.text),
                 private_dialogue=turn.audience.kind == "private_person", social_contact=social, scene=scene,
                 completed_action=completed_action, self_context=self_context, compact=compact, sizes=sizes, original_actions=original_actions,
@@ -1610,9 +1615,17 @@ class PydanticConversationModel:
         if guest_turn(memory.recall):
             return guest_reply(identity.maximum_reply_words) + shared_tone(_read_live_json_cached)
         from eva.application.human_understanding import person_projection
+        from eva.application.voice_context import current_voice_context, SPEAK_DESCRIPTOR
+
         person_context, projected_ids = person_projection(memory)
         person_context.pop("contract", None)  # Internal schema identity is not the configured speaker's name.
-        remembered, person = native_text().prompt_recall(memory, projected_ids, person_context, compact, recent_messages)
+        evidence = memory
+        if (compact and private_dialogue and completed_action is None and not social_contact
+                and "discover_tools" in available_actions and not current_voice_context()):
+            from eva.adapters.model.private_contact import initial_contact_memory
+
+            evidence = initial_contact_memory(memory, person_context, projected_ids)
+        remembered, person = native_text().prompt_recall(evidence, projected_ids, person_context, compact, recent_messages)
         style_mirror_section = (
             f"Duurzame stijlspiegel (afgeleid; verse correcties gaan voor):\n{memory.style_mirror.strip()}\n\n"
             if memory.style_mirror is not None and memory.style_mirror.strip()
@@ -1625,7 +1638,8 @@ class PydanticConversationModel:
                 style_mirror=style_mirror_section, recent=recent, remembered=remembered, preference_hint=memory.preference_hint,
                 person_context=person_context, self_context=self_context, greeting=greeting)
         memories = render_memory(remembered, memory.recall.projection_version == DEFERRED_MEMORY_PROJECTION, private_dialogue)
-        from eva.application.voice_context import current_voice_context, SPEAK_DESCRIPTOR
+        if evidence is not memory:
+            memories += "\nPatronen zijn voorlopig. Controleer de oorspronkelijke bron via search_personal_memory als het antwoord ervan afhangt."
         voice = current_voice_context()
         identity_rules = self._identity_instructions(identity)
         direction = dialogue_direction(os.getenv("EVA_MODEL_PROVIDER_DIRECTORY", ""), _read_live_json_cached)

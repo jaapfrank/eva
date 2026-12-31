@@ -39,6 +39,30 @@ def observations(count=3):
     return replace(_memory(), confirmed_facts=facts), originals
 
 
+def test_first_contact_indexes_observations_and_explicit_recall_restores_evidence(monkeypatch):
+    from eva.application.conversation import DEFERRED_MEMORY_PROJECTION
+
+    monkeypatch.delenv("EVA_MODEL_PROVIDER_DIRECTORY", raising=False)
+    memory, sources = observations(3)
+    current = replace(memory, recall=memory.recall.model_copy(
+        update={"projection_version": DEFERRED_MEMORY_PROJECTION}))
+    model = object.__new__(PydanticConversationModel)
+    args: dict[str, Any] = dict(private_dialogue=True, compact=True, available_actions=("discover_tools",))
+    first = model._instructions(_identity(), current, (), **args)
+    expanded = model._instructions(_identity(), memory, (), **args)
+    assert "search_personal_memory" in first and "voorlopig" in first
+    for fact in current.confirmed_facts:
+        assert isinstance(fact.value, dict)
+        assert isinstance(fact.value["text"], str)
+        assert fact.fact_id in first and fact.value["text"] in first
+    for row in sources:
+        assert row["text"] not in first and row["text"] in expanded
+        assert sha256(row["text"].encode()).hexdigest() in first
+    tokens = _input_tokenizer().encode_ordinary
+    assert len(tokens(first)) < len(tokens(expanded))
+    assert current.confirmed_facts == memory.confirmed_facts
+
+
 def test_repeated_observations_keep_sources_once_and_preserve_every_rank_and_digest():
     memory, sources = observations()
     person, ids = person_projection(memory)

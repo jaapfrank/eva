@@ -42,13 +42,28 @@ def current_utterance(text: str) -> str:
     return _SPEAKER.sub("", text.split("\n[Eerder in dit lopende spraakgesprek:", 1)[0].strip()).removeprefix(UNBOUND_TURN)
 
 
+def screen_frame(text: str) -> tuple[str, str, str] | None:
+    """Split only the complete known screen frame. Keep the speaker boundary."""
+    device, spoken = split_device(text)
+    speaker = _SPEAKER.match(spoken)
+    end = speaker.end() if speaker else 0
+    if spoken.startswith(UNBOUND_TURN, end):
+        end += len(UNBOUND_TURN)
+    if not spoken.startswith(WALL_GUIDANCE, end):
+        return None
+    words = spoken[end + len(WALL_GUIDANCE):]
+    return (device, spoken[:end], words) if words.strip() else None
+
+
 def routing_text(text: str) -> str:
     """Only for planning. Retain the original turn for authorization and evidence."""
+    frame = screen_frame(text)
+    if frame:
+        return current_utterance(frame[2]) or frame[2]
     device, spoken = split_device(text)
-    if not device and not _SPEAKER.match(spoken) and not spoken.startswith((UNBOUND_TURN, WALL_GUIDANCE)):
+    if not device and not _SPEAKER.match(spoken) and not spoken.startswith(UNBOUND_TURN):
         return text
-    words = current_utterance(spoken)
-    return words.removeprefix(WALL_GUIDANCE) or words or text
+    return current_utterance(spoken) or text
 
 
 def after_unbound_turn(text: str) -> bool:
