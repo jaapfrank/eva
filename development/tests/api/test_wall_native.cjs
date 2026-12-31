@@ -50,6 +50,70 @@ test('Android keeps the original opening for one sender and binds the same sampl
   }
 });
 
+test('both native providers preserve the opening and send AEC output using the shared speaker reference',async()=>{
+  const dashboard=fs.readFileSync(path.resolve(__dirname,'../../../src/eva/adapters/api/wall_dashboard_html.py'),'utf8');
+  const setup=dashboard.match(/let pc, dc, echoReady;([\s\S]*?)window\.prepareEvaSpeechAudio\?\.\(\);/)[0];
+  for (const gemini of [false,true]) {
+    const sent=[],heard=[],outputs=[],stats={};
+    let listen,worker,tap;
+    const window={EvaDisplayNative:{hasWallMicrophone:()=>true},addEventListener:(_,fn)=>{listen=fn;},
+      evaGeminiChannel:()=>({})};
+    window.top=window;
+    const node=()=>({connect(){},disconnect(){}});
+    class AudioContext {
+      currentTime=0;
+      sampleRate=48000;
+      destination={};
+      async resume(){} async close(){}
+      createMediaStreamDestination(){return {stream:{getTracks:()=>[]}};}
+      createMediaStreamSource(){return node();}
+      createMediaElementSource(){return node();}
+      createGain(){return {...node(),gain:{}};}
+      createDynamicsCompressor(){return {...node(),threshold:{},knee:{},ratio:{},attack:{},release:{}};}
+      createWaveShaper(){return {...node(),connect:to=>outputs.push(to)};}
+      createAnalyser(){return tap={...node(),getFloatTimeDomainData:frame=>frame.fill(.25)};}
+      createBuffer(_,len,rate){const a=new Float32Array(len);return {getChannelData:()=>a,duration:len/rate};}
+      createBufferSource(){return {...node(),playbackRate:{},start(){sent.push(...this.buffer.getChannelData().map(x=>x*32768));}};}
+    }
+    class Worker {
+      constructor(){worker=this;}
+      terminate(){this.terminated=true;}
+      postMessage({pcm,reference}){
+        assert.equal(reference.length,pcm.length);
+        assert.ok(reference.every(x=>x===.25));
+        this.onmessage({data:pcm.map(x=>x-500)});
+      }
+    }
+    const context=vm.createContext({window,location:{pathname:'/wand'},AudioContext,Worker,Int16Array,
+      atob,btoa,AbortController,setTimeout,clearTimeout,gemini,
+      RTCPeerConnection:class {evaLiveStats=stats;createDataChannel(){return {};}}});
+    vm.runInContext(src,context);
+    const port={postMessage(){}};
+    listen({source:null,ports:[port],data:'eva-wall-mic-v1'});
+    const push=pcm=>port.onmessage({data:':'+Buffer.from(pcm.buffer).toString('base64')});
+    const native=window.evaNativeMic,stop=new AbortController();
+    const mic=context.nativeInput=native.open(()=>assert.fail());
+    try {
+      const ready=vm.runInContext('(()=>{'+setup+'return echoReady;} catch(e){throw e;}})()',context);
+      assert.ok(worker,gemini?'Gemini':'Codex');
+      const opening=Int16Array.from({length:960},(_,i)=>1000-i);
+      push(opening);
+      worker.onmessage({data:'ready'});
+      assert.equal(await ready,true);
+      native.speaker({},stop.signal);
+      assert.deepEqual(outputs,[mic.ctx.destination,tap]);
+      mic.start({feed:f=>heard.push(...f)});
+      push(new Int16Array(960).fill(700));
+      assert.deepEqual(sent,[...opening,...Array(960).fill(200)]);
+      assert.deepEqual(heard,sent);
+      assert.equal(stats.aec_frames,6);
+    } finally {stop.abort();native.finish();}
+    assert.equal(worker.terminated,true);
+    worker.onmessage({data:new Int16Array(960)});
+    assert.equal(stats.aec_frames,6);
+  }
+});
+
 test('native direct audio and the reader share one output, never the microphone',async()=>{
   const speakers=[],gains=[],links=new Map(),output={};
   function node() {

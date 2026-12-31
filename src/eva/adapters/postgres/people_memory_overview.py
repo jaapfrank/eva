@@ -391,6 +391,9 @@ class PostgresOwnerMemorySources:
             e.tenant_id == self._scope.tenant_id, e.installation_id == self._scope.installation_id,
             e.event_type == "MEMORY_RETAIN_QUEUED", e.sequence == 1, e.occurred_at <= now,
             data["principal_id"].astext.in_(owners),
+            # A cheap membership test before the exact triple avoids evaluating
+            # the full JSON comparison for unrelated memory records.
+            data["source_ref"].astext.in_(sorted({source for _, source, _ in keys})),
             sa.tuple_(data["principal_id"].astext, data["source_ref"].astext,
                       data["evidence_ref"].astext).in_(keys),
         ).limit(4097))
@@ -668,8 +671,8 @@ class PostgresOwnerMemorySources:
                 if _recent_learning:
                     from eva.application.human_understanding import CONTENT_PREFIX
 
-                    cand_ids = conn.execute(
-                        sa.select(e.event_id)
+                    candidates = conn.execute(
+                        sa.select(e.event_id, data["source_ref"].astext)
                         .select_from(
                             operational_events.join(
                                 operational_checkpoints,
@@ -695,10 +698,18 @@ class PostgresOwnerMemorySources:
                         )
                         .order_by(e.occurred_at.desc(), e.event_id.desc())
                         .limit(MAX_LEARNING_RECORDS * 3 + 4)
-                    ).scalars().all()
-                    if not cand_ids:
+                    ).all()
+                    if not candidates:
                         return ()
-                    query = query.where(e.event_id.in_(cand_ids))
+                    assert ingress is not None
+                    # The exact ingress join remains authoritative. Supplying
+                    # its bounded thread keys avoids scanning every conversation.
+                    query = query.where(
+                        e.event_id.in_([event_id for event_id, _ in candidates]),
+                        ingress.c.thread_id.in_([
+                            "conversation:" + source for _, source in candidates if source is not None
+                        ]),
+                    )
                 if _day_references is not None:
                     query = self._latest_reference_rows(query, _day_references)
                 elif selected_refs is None:
