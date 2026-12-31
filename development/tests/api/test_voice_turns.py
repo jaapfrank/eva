@@ -1,12 +1,13 @@
 from types import SimpleNamespace
 from uuid import uuid4
+from unittest.mock import ANY, Mock
 import json
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from eva.adapters.api.dashboard_access import DashboardAccess
 from eva.adapters.api.voice_turns import install_voice_turns
-from eva.application.conversation import GroundedReply, ConversationActionCall
+from eva.application.conversation import GroundedReply, ConversationActionCall, ConversationModelUsage
 from eva.application.voice_context import current_voice_context, STOP_VOICE_WORK
 
 TOKEN = "v" * 40
@@ -68,6 +69,7 @@ def test_revocation_during_turn_discards_late_text_and_final(stream_deltas):
     from eva.application.conversation import publish_conversation_text
     client, config, runtime = setup()
     original = runtime.respond
+    runtime._household_observation = Mock()
     def revoke_during_response(turn):
         result = original(turn)
         config.valid = False
@@ -81,6 +83,7 @@ def test_revocation_during_turn_discards_late_text_and_final(stream_deltas):
     rows = [json.loads(line) for line in response.text.splitlines()]
     assert rows == [{"type": "error", "code": "voice_authority_changed"}]
     assert "uitlekken" not in response.text and "In orde" not in response.text
+    runtime._household_observation.record_turn.assert_not_called()
 
 
 @pytest.mark.parametrize("stream_deltas", [None, False])
@@ -207,6 +210,62 @@ def test_voice_respond_records_voice_realtime_turn_while_work_open_does_not_doub
 
 
 
+@pytest.mark.parametrize("usage, used", [
+    (ConversationModelUsage.measured(model_attempts=0, tool_calls=0, input_tokens=0, output_tokens=0), False),
+    (ConversationModelUsage.measured(model_attempts=2, tool_calls=1, input_tokens=21, output_tokens=8), True),
+    (ConversationModelUsage.partial(model_attempts=2, tool_calls=1, input_tokens=8, output_tokens=3), True),
+    (ConversationModelUsage.unmeasured(), None),
+])
+def test_voice_observes_completed_usage_once_even_on_journal_replay(usage, used, monkeypatch):
+    from dataclasses import replace
+    from eva.adapters.postgres.conversation_journal import PostgresConversationJournal
+
+    client, _, runtime = setup()
+    runtime._dashboard_owner_principal_id = "person:owner"
+    runtime._household_observation = ledger = Mock()
+    journal = object.__new__(PostgresConversationJournal)
+    committed = None
+    monkeypatch.setattr(journal, "_admission", lambda turn, *, replay: (None, committed))
+    original = runtime.respond
+
+    def respond(turn):
+        nonlocal committed
+        existing = journal.admit_or_replay(turn)
+        if existing is not None:
+            return existing
+        ledger.record_turn.assert_not_called()
+        committed = replace(original(turn), model_usage=usage)
+        return committed
+
+    runtime.respond = respond
+    data = {**payload(), "active_work": []}
+    for _ in range(2):
+        response = client.post(PATH, headers={"Authorization": "Bearer " + TOKEN}, json=data)
+        assert response.json()["type"] == "final" and "input_tokens" not in response.text
+        ledger.record_turn.assert_called_once_with(principal_id="owner-jaap", channel="voice_realtime",
+                                                   model_usage=usage, used_model=used, elapsed_ms=ANY)
+        assert ledger.record_turn.call_args.kwargs["elapsed_ms"] >= 0
+
+
+@pytest.mark.parametrize("outcome", ["failed", "crossed"])
+def test_failed_or_unbound_voice_result_never_counts_as_a_turn(outcome):
+    from dataclasses import replace
+
+    client, _, runtime = setup()
+    runtime._household_observation = ledger = Mock()
+    original = runtime.respond
+
+    def respond(turn):
+        if outcome == "failed":
+            raise RuntimeError("unavailable")
+        return replace(original(turn), message_id="other")
+
+    runtime.respond = respond
+    response = client.post(PATH, headers={"Authorization": "Bearer " + TOKEN}, json={**payload(), "active_work": []})
+    assert response.json()["type"] == "error"
+    ledger.record_turn.assert_not_called()
+
+
 @pytest.mark.parametrize("private_verified", [True, False])
 def test_private_voice_effect_scope_needs_authenticated_connector_hook(private_verified):
     from datetime import UTC, datetime
@@ -217,11 +276,15 @@ def test_private_voice_effect_scope_needs_authenticated_connector_hook(private_v
 
     checked = []
     effects = []
+    ledger = Mock()
 
     def authorize():
         checked.append(1)
 
     class Runtime:
+        _household_observation = ledger
+        _dashboard_owner_principal_id = "person:owner"
+
         def respond(self, turn):
             if private_verified:
                 require_current_private_voice_effect(turn)
@@ -244,7 +307,7 @@ def test_private_voice_effect_scope_needs_authenticated_connector_hook(private_v
             prefix, f"{prefix}:{payload.message_id}", payload.text,
             datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"))
         return stream_voice_turn(runtime=Runtime(), payload=payload, turn=turn,
-            message_id=lambda msg: f"{prefix}:{msg}", check=lambda: None,
+            message_id=lambda msg: f"{prefix}:{msg}", check=lambda: None, user_label="Lola",
             check_private_effect=authorize if private_verified else None)
 
     data = {**payload(), "active_work": []}
@@ -253,3 +316,6 @@ def test_private_voice_effect_scope_needs_authenticated_connector_hook(private_v
     assert [row["type"] for row in rows] == ["final"]
     assert bool(checked) is private_verified
     assert bool(effects) is private_verified
+    # The display label must never override the authenticated principal.
+    ledger.record_turn.assert_called_once()
+    assert ledger.record_turn.call_args.kwargs["principal_id"] == "owner-jaap"

@@ -60,6 +60,16 @@ class ConversationContentErasureReceipt:
     replayed: bool
 
 
+def _replayed_reply(reply: GroundedReply) -> GroundedReply:
+    # Preserve the committed reply verbatim, but do not meter its delivery again.
+    from eva.application.voice_context import current_voice_context
+
+    voice = current_voice_context()
+    if voice is not None and voice.on_replay is not None:
+        voice.on_replay(reply)
+    return reply
+
+
 class PostgresConversationJournal(PostgresScopedRole):
     """Commit raw chat events before semantic projection or model generation."""
 
@@ -103,7 +113,8 @@ class PostgresConversationJournal(PostgresScopedRole):
 
     def admit_or_replay(self, turn: ConversationTurn) -> GroundedReply | None:
         """Inside execution(turn), a newly inserted ingress cannot have a prior answer."""
-        return self._admission(turn, replay=True)[1]
+        reply = self._admission(turn, replay=True)[1]
+        return _replayed_reply(reply) if reply is not None else None
 
     def _admission(self, turn: ConversationTurn, *, replay: bool) -> tuple[CheckpointState, GroundedReply | None]:
         thread_id = self._thread_id(turn)
@@ -462,7 +473,7 @@ class PostgresConversationJournal(PostgresScopedRole):
         existing = _actions().conversation_committed(turn, events)
         if existing is not None:
             self._require_same_reply(existing, reply)
-            return existing
+            return _replayed_reply(existing)
         try:
             self._timeline.transition(
                 thread_id=state.thread_id,
@@ -485,7 +496,8 @@ class PostgresConversationJournal(PostgresScopedRole):
             return existing
 
     def committed_reply(self, turn: ConversationTurn) -> GroundedReply | None:
-        return _actions().conversation_committed(turn, self._timeline.events(self._thread_id(turn)))
+        reply = _actions().conversation_committed(turn, self._timeline.events(self._thread_id(turn)))
+        return _replayed_reply(reply) if reply is not None else None
 
     def load(self, turn: ConversationTurn) -> CheckpointState:
         return self._timeline.load(f"conversation:{turn.message_id}")

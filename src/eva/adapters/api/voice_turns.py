@@ -7,18 +7,19 @@ from dataclasses import replace
 from datetime import UTC, datetime
 import json
 from queue import SimpleQueue
+from time import perf_counter
 from threading import Event, Thread
 from typing import Literal
 from uuid import UUID
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from eva.adapters.api.dashboard_access import DashboardAccess
 from eva.adapters.api.dashboard_voice import DashboardVoice
-from eva.adapters.api.dashboard_conversation import grounded_reply_wire, _record_stream_failure
-from eva.application.conversation import ConversationTurn, RecentConversationMessage, stream_conversation_text, silent_completion_scope
+from eva.adapters.api.dashboard_conversation import grounded_reply_wire, _record_stream_failure, schedule_reply_observation
+from eva.application.conversation import ConversationTurn, GroundedReply, RecentConversationMessage, stream_conversation_text, silent_completion_scope
 from eva.application.voice_context import VoiceContext, voice_context
 from eva.application.voice_origin import VoiceOrigin, origin_scope
 
@@ -133,6 +134,14 @@ def stream_voice_turn(*, runtime, payload: VoiceRequest, turn: ConversationTurn,
     except ValueError:
         raise HTTPException(422, "voice context invalid") from None
     events: SimpleQueue = SimpleQueue()
+    tasks = BackgroundTasks()
+    completed: GroundedReply | None = None
+    replayed: GroundedReply | None = None
+
+    def on_replay(original: GroundedReply) -> None:
+        nonlocal replayed
+        replayed = original
+
     stream_closed = Event()
     delivery_closed = False
     def event(value):
@@ -150,7 +159,7 @@ def stream_voice_turn(*, runtime, payload: VoiceRequest, turn: ConversationTurn,
         check()
         runtime.request_turn_stop(replace(turn, message_id=target),
                                   request_message_id=turn.message_id + ":" + target[-36:])
-    context = VoiceContext(recent=recent, request_identity=request_identity,
+    context = VoiceContext(recent=recent, request_identity=request_identity, on_replay=on_replay,
         active_work=tuple((message_id(item.message_id), item.text) for item in payload.active_work),
         stop=stop, event=event,
         known_results=tuple((message_id(item.message_id), item.text) for item in payload.work_results),
@@ -161,28 +170,12 @@ def stream_voice_turn(*, runtime, payload: VoiceRequest, turn: ConversationTurn,
         check_private_effect()
 
     def run():
-        nonlocal turn
+        nonlocal turn, completed
         stage = "respond"
         try:
             check()
             if admit is not None:
                 turn = admit(turn)
-            if obs_ledger is not None:
-                try:
-                    norm_label = user_label.strip().lower()
-                    owner_pid = getattr(runtime, "_dashboard_owner_principal_id", None)
-                    if norm_label == "lola":
-                        v_member = "family-lola"
-                    elif norm_label == "jaap" or (owner_pid and turn.principal_id == owner_pid):
-                        v_member = "owner-jaap"
-                    elif str(turn.principal_id).startswith("household-device:"):
-                        v_member = "household-shared"
-                    else:
-                        v_member = turn.principal_id
-                    v_channel = "voice_realtime" if str(turn.conversation_id).startswith("voice:") else "native_speaker"
-                    obs_ledger.record_turn(principal_id=v_member, channel=v_channel, used_model=True)
-                except Exception:
-                    pass
             text_stream = (stream_conversation_text(
                 lambda text: event({"type": "delta", "text": text})
             ) if payload.stream_deltas else nullcontext())
@@ -193,6 +186,8 @@ def stream_voice_turn(*, runtime, payload: VoiceRequest, turn: ConversationTurn,
                 reply = runtime.respond(turn)
             if reply.conversation_id != turn.conversation_id or reply.message_id != turn.message_id:
                 raise ValueError("Voice reply crossed its request binding")
+            if obs_ledger is not None and reply is not replayed:
+                completed = reply
             event({"type": "final", "reply": grounded_reply_wire(reply)})
             stage = "after_response"
             check()
@@ -207,6 +202,7 @@ def stream_voice_turn(*, runtime, payload: VoiceRequest, turn: ConversationTurn,
                         pass
             _record_stream_failure(error, turn, stage)
     def stream():
+        started = perf_counter()
         Thread(target=run, daemon=True, name="eva-voice-turn").start()
         try:
             while True:
@@ -215,10 +211,19 @@ def stream_voice_turn(*, runtime, payload: VoiceRequest, turn: ConversationTurn,
                     check()
                 except (ValueError, RuntimeError, OSError):
                     item = {"type": "error", "code": "voice_authority_changed"}
+                if item["type"] == "final" and completed is not None:
+                    # Only the admitted principal identifies the speaker. Labels are for history.
+                    principal = turn.principal_id
+                    if principal == getattr(runtime, "_dashboard_owner_principal_id", None):
+                        principal = "owner-jaap"
+                    elif principal.startswith("household-device:"):
+                        principal = "household-shared"
+                    channel = "voice_realtime" if turn.conversation_id.startswith("voice:") else "native_speaker"
+                    schedule_reply_observation(tasks, runtime, completed, started, principal=principal, channel=channel)
                 yield json.dumps(item, ensure_ascii=False).encode() + b"\n"
                 if item["type"] in {"final", "error"}:
                     return
         finally:
             stream_closed.set()
-    return StreamingResponse(stream(), media_type="application/x-ndjson",
+    return StreamingResponse(stream(), background=tasks, media_type="application/x-ndjson",
                              headers={"Cache-Control": "no-store"})

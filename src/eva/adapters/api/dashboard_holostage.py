@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
-from datetime import UTC, datetime
 import json
 import os
 from pathlib import Path
@@ -31,7 +30,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Streamin
 from eva.adapters.local_tokenizer import native_text
 from eva.application.task_runtime import engine
 from eva.adapters.api.dashboard_access import DashboardAccess
-from eva.adapters.api.dashboard_conversation import grounded_reply_wire, record_conversation_failure
+from eva.adapters.api.dashboard_conversation import grounded_reply_wire, record_conversation_failure, record_reply_observation, stage_observer
 from eva.adapters.api.dashboard_voice import DashboardVoice
 from eva.adapters.api.installer_request_json import read_small_json_request
 from eva.application.biometric_presence import MAX_PCM_BYTES
@@ -41,6 +40,7 @@ from eva.application.cast_v2_protocol import (
     query_or_launch_approved_cast_device,
 )
 from eva.application.conversation import (
+    ConversationModelUsage,
     ConversationTurn,
     GroundedReply,
     silent_completion_scope,
@@ -235,6 +235,7 @@ def _private_reply(body: Any) -> JSONResponse:
 def _stage_stream(
     produce: Callable[[_StageQueue], None], *, vision: bool = False,
     shield_notice: Callable[[], dict[str, Any] | None] | None = None,
+    delivered: Callable[[], None] | None = None,
 ) -> StreamingResponse:
     queue: _StageQueue = SimpleQueue()
 
@@ -258,6 +259,8 @@ def _stage_stream(
                 if event is not None:
                     finished = event["type"] in {"final", "error"}
                     yield json.dumps(event, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n"
+                    if delivered and notice is None and event["type"] == "final":
+                        delivered()
             if item is None:
                 return
 
@@ -276,41 +279,22 @@ def _viewer_state(mgr: HoloStageManager, viewer: _StageViewer, mode: StageFormFa
     )
 
 
-def _record_stage_observation(ledger: Any, mgr: HoloStageManager, viewer: _StageViewer, mode: StageFormFactor,
-                              effects: list[str], latency_ms: float, *, shield: bool, model: bool,
-                              speaker: dict[str, Any] | None = None, principal: str | None = None) -> None:
-    if ledger is None:
-        return
-    try:
-        if effects:
-            ledger.record_reflex_hit(latency_ms=latency_ms)
-        if shield:
-            return
-        if not principal:
-            try:
-                active = mgr.biometrics.speaker._active_household_map(datetime.now(UTC).replace(microsecond=0))
-            except Exception:
-                active = {}
-            principal = engine().stage_select_member(
-                active, speaker, viewer.kind == "owner" or viewer.allow_owner_voice,
-                viewer.kind == "private_stage" and mode == "pocket",
-            )
-        if principal:
-            ledger.record_turn(principal_id=principal, channel="holostage", used_model=model)
-    except Exception:
-        # Optional diagnostics cannot interrupt the current turn.
-        pass
-
-
 def _owner_stage_stream(
     runtime: Any, mgr: HoloStageManager, viewer: _StageViewer, mode: StageFormFactor,
     *, prompt: str, speaker_text: str, effects: list[str], obs_ledger: Any,
     speaker_match: dict[str, Any] | None = None, vision_ack: dict[str, Any] | None = None,
+    member: str | None = None, observed_from: float | None = None,
 ) -> StreamingResponse:
     vision = vision_ack is not None
 
     interrupted = False
     shield_lock = Lock()
+    usage: ConversationModelUsage | None = None
+
+    def delivered() -> None:
+        if usage is not None and member and observed_from is not None:
+            record_reply_observation(obs_ledger, member, "holostage", usage,
+                                     (time.monotonic() - observed_from) * 1000, vision=vision)
 
     def blocked(state: dict[str, Any] | None = None) -> bool:
         # Both the producer and the transport can trip this latch. Never
@@ -337,6 +321,7 @@ def _owner_stage_stream(
         return {"type": "final", "text": message, "shield_interrupted": True, "stage": _viewer_state(mgr, viewer, mode, redacted=True)}
 
     def produce(queue: _StageQueue) -> None:
+        nonlocal usage
         started = time.monotonic()
         turn: ConversationTurn | None = None
         stage_name = "respond"
@@ -381,6 +366,7 @@ def _owner_stage_stream(
                 speak(chunker.flush())
                 final_stage = _viewer_state(mgr, viewer, mode)
                 if not blocked(final_stage):
+                    usage = reply.model_usage
                     queue.put({"type": "final", "text": reply.text, "reply": grounded_reply_wire(reply),
                                "stage": final_stage})
             stage_name = "after_response"
@@ -399,7 +385,7 @@ def _owner_stage_stream(
             except Exception:
                 pass
 
-    return _stage_stream(produce, vision=vision, shield_notice=shield_notice)
+    return _stage_stream(produce, vision=vision, shield_notice=shield_notice, delivered=delivered)
 
 
 def install_dashboard_holostage(
@@ -630,7 +616,7 @@ def install_dashboard_holostage(
         started = time.monotonic()
         obs_ledger = getattr(runtime, "_household_observation", None)
 
-        def _prepare_turn_sync() -> tuple[dict[str, Any] | None, bool, list[str], bool]:
+        def _prepare_turn_sync() -> tuple[dict[str, Any] | None, bool, list[str], bool, str | None]:
             sp_match: dict[str, Any] | None = None
             if pcm is not None:
                 try:
@@ -643,17 +629,15 @@ def install_dashboard_holostage(
                 (viewer.kind == "owner" or viewer.allow_owner_voice) and not shield
                 and _has_explicit_owner_authority(access, runtime) and hasattr(runtime, "dashboard_turn")
             )
-            _record_stage_observation(
-                obs_ledger, mgr, viewer, req_mode, effects, elapsed,
-                shield=shield, model=owner_runtime, speaker=sp_match,
-            )
-            return sp_match, shield, effects, owner_runtime
+            member = stage_observer(obs_ledger, mgr, viewer, req_mode, effects, elapsed,
+                                    shield=shield, speaker=sp_match)
+            return sp_match, shield, effects, owner_runtime, member
 
-        speaker_match, shield_active, side_effects, owner_runtime = await asyncio.to_thread(_prepare_turn_sync)
+        speaker_match, shield_active, side_effects, owner_runtime, member = await asyncio.to_thread(_prepare_turn_sync)
         if owner_runtime:
             return _owner_stage_stream(
                 runtime, mgr, viewer, req_mode, prompt=raw_text, speaker_text=raw_text,
-                effects=side_effects, obs_ledger=obs_ledger, speaker_match=speaker_match,
+                effects=side_effects, obs_ledger=obs_ledger, speaker_match=speaker_match, member=member, observed_from=started,
             )
 
         def _produce_shared_stage_stream(queue: _StageQueue) -> None:
@@ -663,6 +647,9 @@ def install_dashboard_holostage(
             queue.put({"type": "speech_clause", "text": spoken, "elapsed_ms": round((time.monotonic() - started) * 1000)})
             queue.put({"type": "stage_state", "effects": side_effects, "stage": st})
             queue.put({"type": "final", "text": spoken, "stage": st})
+            if member and not st["privacy_shield"]["active"]:
+                local = ConversationModelUsage.measured(model_attempts=0, tool_calls=0, input_tokens=0, output_tokens=0)
+                record_reply_observation(obs_ledger, member, "holostage", local, (time.monotonic() - started) * 1000)
 
         return _stage_stream(_produce_shared_stage_stream)
 
@@ -704,6 +691,7 @@ def install_dashboard_holostage(
         finally:
             del payload
 
+        started = time.monotonic()
         vision_bridge = getattr(runtime, "_holostage_vision", None)
         if vision_bridge is None or not getattr(vision_bridge, "available", False):
             raise HTTPException(status_code=503, detail="Visuele waarneming is niet geconfigureerd")
@@ -732,7 +720,7 @@ def install_dashboard_holostage(
 
         obs_ledger = getattr(runtime, "_household_observation", None)
 
-        def _store_and_check_sync() -> tuple[dict[str, Any] | None, list[str], dict[str, Any]]:
+        def _store_and_check_sync() -> tuple[dict[str, Any] | None, list[str], dict[str, Any], str | None]:
             try:
                 vis_ctx = mgr.record_ephemeral_visual_context(
                     summary_nl=receipt.summary_nl,
@@ -742,20 +730,17 @@ def install_dashboard_holostage(
                 )
             except PermissionError:
                 mgr.clear_ephemeral_visual_context()
-                return None, [], {}
+                return None, [], {}, None
             shield, effects, elapsed = engine().stage_effects(mgr, viewer, user_text, None, True)
             if shield:
                 mgr.clear_ephemeral_visual_context()
-                return None, [], {}
+                return None, [], {}, None
             state = _viewer_state(mgr, viewer, req_mode)
-            _record_stage_observation(
-                obs_ledger, mgr, viewer, req_mode, effects, elapsed,
-                shield=state["privacy_shield"]["active"], model=True,
-                principal=getattr(runtime, "_dashboard_owner_principal_id", None),
-            )
-            return vis_ctx, effects, state
+            member = stage_observer(obs_ledger, mgr, viewer, req_mode, effects, elapsed,
+                                    shield=state["privacy_shield"]["active"], vision=True)
+            return vis_ctx, effects, state, member
 
-        vis_ctx, side_effects, initial_stage = await asyncio.to_thread(_store_and_check_sync)
+        vis_ctx, side_effects, initial_stage, member = await asyncio.to_thread(_store_and_check_sync)
         if vis_ctx is None:
             raise HTTPException(
                 status_code=403,
@@ -768,7 +753,12 @@ def install_dashboard_holostage(
             )[0]:
                 await asyncio.to_thread(mgr.clear_ephemeral_visual_context)
                 raise HTTPException(status_code=403, detail="Privéschild geactiveerd tijdens camerawaarneming — beeldcontext direct gewist")
-            return _private_reply(ack)
+            response = _private_reply(ack)
+            if member:
+                from starlette.background import BackgroundTask
+                response.background = BackgroundTask(record_reply_observation, obs_ledger, member, "holostage",
+                    ConversationModelUsage.unmeasured(), (time.monotonic() - started) * 1000)
+            return response
 
         if not hasattr(runtime, "dashboard_turn"):
             raise HTTPException(status_code=503, detail="Eigenaarsgesprek is niet beschikbaar")
@@ -782,7 +772,7 @@ def install_dashboard_holostage(
             runtime, mgr, viewer, req_mode,
             prompt=turn_prompt, speaker_text=user_text or "[Camerabeeld getoond]",
             effects=side_effects, obs_ledger=obs_ledger,
-            vision_ack=ack,
+            vision_ack=ack, member=member, observed_from=started,
         )
 
 

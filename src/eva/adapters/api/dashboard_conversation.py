@@ -22,6 +22,7 @@ from eva.adapters.api.dashboard_work_return_client import DASHBOARD_WORK_RETURN_
 from eva.adapters.api.dashboard_conversation_work_client import DASHBOARD_CONVERSATION_WORK_JS
 
 from eva.application.conversation import (
+    ConversationModelUsage,
     ConversationTurn,
     GroundedReply,
     RecentConversationMessage,
@@ -198,9 +199,57 @@ def room_observer(turn: ConversationTurn, member: str | None, settings: Callable
     return resolve
 
 
+def stage_observer(ledger: Any, mgr: Any, viewer: Any, mode: str,
+                    effects: list[str], latency_ms: float, *, shield: bool,
+                    speaker: dict[str, Any] | None = None, vision: bool = False) -> str | None:
+    """Resolve the member at admission. Count only the resulting reply."""
+    if ledger is None:
+        return None
+    try:
+        from datetime import UTC, datetime
+        from eva.application.task_runtime import engine
+
+        if effects:
+            ledger.record_reflex_hit(latency_ms=latency_ms)
+        if shield:
+            return None
+        if vision:
+            return "owner-jaap"  # only admitted on the owner endpoint
+        try:
+            active = mgr.biometrics.speaker._active_household_map(datetime.now(UTC).replace(microsecond=0))
+        except Exception:
+            active = {}
+        return engine().stage_select_member(
+            active, speaker, viewer.kind == "owner" or viewer.allow_owner_voice,
+            viewer.kind == "private_stage" and mode == "pocket",
+        )
+    except Exception:
+        return None
+
+
+def record_reply_observation(
+    ledger: Any, principal: str | Callable[[], str | None], channel: str,
+    usage: ConversationModelUsage, elapsed_ms: float, *, vision: bool = False,
+) -> None:
+    """Only a measured zero proves a local reply. Keep known attempts on partial replies."""
+    try:
+        if vision:
+            # Frame analysis has no token receipt. Preserve conversation totals as partial.
+            from dataclasses import replace
+            usage = (replace(usage, measurement="partial") if usage.model_attempts
+                     else ConversationModelUsage.unmeasured())
+        attempts = usage.model_attempts
+        ledger.record_turn(principal_id=principal() if callable(principal) else principal,
+                           channel=channel, model_usage=usage, elapsed_ms=elapsed_ms,
+                           used_model=None if attempts is None else attempts > 0)
+    except Exception:
+        pass  # Telemetry cannot suppress other post-response work.
+
+
 def schedule_reply_observation(
     tasks: BackgroundTasks, runtime: Any, reply: GroundedReply, start: float,
-    room: Callable[[], str | None] | None = None,
+    room: Callable[[], str | None] | None = None, *,
+    principal: str = "owner-jaap", channel: str = "cockpit",
 ) -> None:
     """Measure at completion, then write daily totals after sending the reply."""
     ledger = getattr(runtime, "_household_observation", None)
@@ -208,15 +257,8 @@ def schedule_reply_observation(
         return
     elapsed_ms = (time.perf_counter() - start) * 1000
 
-    def record() -> None:
-        try:
-            principal = room() if room else "owner-jaap"
-            ledger.record_turn(principal_id=principal, channel="room" if room else "cockpit",
-                               model_usage=reply.model_usage, elapsed_ms=elapsed_ms)
-        except Exception:
-            pass  # Telemetry cannot suppress other post-response work.
-
-    tasks.add_task(record)
+    tasks.add_task(record_reply_observation, ledger, room or principal, "room" if room else channel,
+                   reply.model_usage, elapsed_ms)
 
 
 def dashboard_stream_response(runtime: Any, text: str) -> StreamingResponse:
