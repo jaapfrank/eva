@@ -60,7 +60,7 @@ def test_verified_read_can_expose_a_followup_service():
 def test_handoff_filters_current_terms_only():
     def preference(text):
         turn = replace(_turn(), conversation_id="dashboard:sample", text=text)
-        return preference_for_turn(turn, _memory(), CATALOG, tuple(CATALOG), None, (), (HINT,), DEFERRED)
+        return preference_for_turn(turn, _memory(), CATALOG, tuple(CATALOG), None, (), (HINT,), DEFERRED)[0]
     context = VoiceContext((), (), lambda _: None, lambda _: None)
     with voice_context(context):
         assert preference("Lees de vloeistofmeter") == {EXTRA.name}
@@ -73,3 +73,35 @@ def test_proven_tool_survives_an_unrelated_word_match():
     names = direct_candidates("Wat staat er in mijn agenda?", CATALOG, tuple(CATALOG), None,
                               conversation_id="dashboard:sample", history=(HINT,), deferred=DEFERRED)
     assert METER.name in names and PERSONAL.name in names
+
+
+def test_deferred_private_contact_keeps_only_authorized_hints_until_discovery():
+    from eva.adapters.model.tool_namespaces import phase_catalog
+    from eva.application.conversation import DEFERRED_MEMORY_PROJECTION
+    from tests.model.test_tool_relevance import discovery
+
+    turn = replace(_turn(), conversation_id="dashboard:sample", text="Wat staat er in mijn agenda?")
+    memory = _memory()
+    memory = replace(memory, recall=memory.recall.model_copy(
+        update={"projection_version": DEFERRED_MEMORY_PROJECTION}))
+    names = (DISCOVERY.name, PERSONAL.name, METER.name, "custom_extension")
+    history = (HINT, RecentToolHint("Eerder gebruikt", EXTRA.name))
+    preferred, choose = preference_for_turn(turn, memory, CATALOG, names, None, (), history, DEFERRED)
+    assert choose
+    assert preferred == {METER.name}
+
+    offered, _, _ = phase_catalog(names, frozenset(DEFERRED), (), preferred, False, history, turn,
+                                  model_choice=choose)
+    assert offered == names
+    other = replace(turn, text="Waarom is de lucht blauw?")
+    assert preference_for_turn(other, memory, CATALOG, names, None, (), (), DEFERRED) == (frozenset(), True)
+    assert preference_for_turn(turn, memory, CATALOG, names, None, (), (), DEFERRED) == (frozenset(), True)
+    assert phase_catalog(names, frozenset(DEFERRED), (), frozenset(), False, (), turn,
+                         model_choice=choose)[0] == (DISCOVERY.name, PERSONAL.name, "custom_extension")
+
+    with voice_context(VoiceContext((), (), lambda _: None, lambda _: None)):
+        assert preference_for_turn(turn, memory, CATALOG, names, None, (), history, DEFERRED) == (frozenset(), True)
+    changed = (DISCOVERY.name, PERSONAL.name, EXTRA.name, "custom_extension")
+    receipt = discovery("agenda", [])
+    assert phase_catalog(changed, frozenset(DEFERRED), (receipt,), preferred, False, history, turn,
+                         model_choice=choose)[0] == changed

@@ -47,13 +47,13 @@ fn model_preference(
     history: &Obj<'_>,
     deferred: &Obj<'_>,
     voice: &Obj<'_>,
-) -> PyResult<Option<Vec<String>>> {
+) -> PyResult<(Option<Vec<String>>, bool)> {
     let audience = turn.getattr("audience")?;
     if !audience.getattr("kind")?.eq("private_person")?
         || !turn.getattr("observation_binding")?.is_none()
         || (!voice.is_none() && !voice.getattr("request_identity")?.is_none())
     {
-        return Ok(None);
+        return Ok((None, false));
     }
     let guest = py
         .import("eva.application.guest_conversation")?
@@ -65,7 +65,7 @@ fn model_preference(
             .call_method1("background_execution_namespace", (turn,))?
             .is_none()
     {
-        return Ok(None);
+        return Ok((None, false));
     }
     // Only private text without attachments, project or reply can carry a prior hint.
     let conversation = turn.getattr("conversation_id")?.extract::<String>()?;
@@ -76,6 +76,53 @@ fn model_preference(
             .getattr("principal_id")?
             .eq(turn.getattr("principal_id")?)?
         && (conversation.starts_with("voice:") || conversation.starts_with("dashboard:"));
+    // A contact turn can request tools or recall on demand. Keep only explicit
+    // bindings here. A guess from the wording must never pin a tool or its policy.
+    if completed.is_none()
+        && !prior.is_truthy()?
+        && plain(turn)?
+        && (voice.is_none() || private_voice)
+        && available.contains("discover_tools")?
+        && deferred.is_truthy()?
+        && audience
+            .getattr("principal_id")?
+            .eq(turn.getattr("principal_id")?)?
+        && memory
+            .getattr("recall")?
+            .getattr("projection_version")?
+            .eq(py
+                .import("eva.application.conversation")?
+                .getattr("DEFERRED_MEMORY_PROJECTION")?)?
+        && !relevance::skill_match(history)?
+    {
+        if !voice.is_none()
+            || !(conversation.starts_with("dashboard:")
+                || (conversation.starts_with("telegram:")
+                    && !conversation.starts_with("telegram:-")))
+        {
+            return Ok((Some(Vec::new()), true));
+        }
+        let hint_type = py
+            .import("eva.application.tool_vocabulary")?
+            .getattr("RecentToolHint")?;
+        let mut hints = Vec::new();
+        for entry in history.try_iter()? {
+            let item = entry?;
+            if item.get_type().is(&hint_type) {
+                let name = item.getattr("name")?.extract::<String>()?;
+                if available.contains(&name)?
+                    && descriptors.contains(&name)?
+                    && !relevance::SEARCH.contains(&name.as_str())
+                {
+                    hints.push(name);
+                }
+            }
+        }
+        return Ok((
+            Some(if hints.len() == 1 { hints } else { Vec::new() }),
+            true,
+        ));
+    }
     let empty = PyTuple::empty(py).into_any();
     relevance::direct_tools(
         py,
@@ -93,7 +140,7 @@ fn model_preference(
         deferred,
         private_voice,
     )
-    .map(Some)
+    .map(|names| (Some(names), false))
 }
 
 // Keep native search after an empty result, connector lookup or failure.
@@ -104,14 +151,20 @@ fn selected(names: &Obj<'_>, deferred: &HashSet<String>, receipts: &Obj<'_>) -> 
         return Ok(false);
     }
     let latest = receipts.get_item(n - 1)?;
-    let name = latest.getattr("call")?.getattr("name")?.extract::<String>()?;
+    let name = latest
+        .getattr("call")?
+        .getattr("name")?
+        .extract::<String>()?;
     if !deferred.contains(&name) || !names.contains(name.as_str())? {
         return Ok(false);
     }
     let module = names.py().import("eva.application.outcome_learning")?;
     for index in (0..n - 1).rev() {
         let search = receipts.get_item(index)?;
-        let action = search.getattr("call")?.getattr("name")?.extract::<String>()?;
+        let action = search
+            .getattr("call")?
+            .getattr("name")?
+            .extract::<String>()?;
         if relevance::SEARCH.contains(&action.as_str()) {
             if action != "discover_tools"
                 || !relevance::verified(&module, &search)?
@@ -148,7 +201,7 @@ fn selected(names: &Obj<'_>, deferred: &HashSet<String>, receipts: &Obj<'_>) -> 
     Ok(false)
 }
 
-#[pyfunction]
+#[pyfunction(signature = (names, discoverable, receipts, preferred, background, turn, voice, context, model_choice=false))]
 #[allow(clippy::too_many_arguments)]
 fn model_catalog<'p>(
     names: &Obj<'p>,
@@ -159,9 +212,10 @@ fn model_catalog<'p>(
     turn: &Obj<'p>,
     voice: bool,
     context: &Obj<'p>,
+    model_choice: bool,
 ) -> PyResult<(Obj<'p>, String, Obj<'p>)> {
     let private = preferred.is_some() && !background && !voice && plain(turn)?;
-    let question = (private && !receipts.is_truthy()?)
+    let question = (private && !model_choice && !receipts.is_truthy()?)
         .then(|| utterance(turn))
         .transpose()?;
     // The existing execution-phase filter retains all verified actions plus
@@ -175,6 +229,7 @@ fn model_catalog<'p>(
         preferred,
         execution,
         question.as_deref(),
+        model_choice,
     )?;
     let context = if filter && !guidance.is_empty() {
         phase_context(names, &offered, context)?
@@ -238,7 +293,10 @@ fn model_history(recent: &Obj<'_>) -> PyResult<Vec<usize>> {
             .extract::<String>()?;
         assistant.push(matches!(role.as_str(), "assistant" | "eva"));
     }
-    let mut stop = assistant.iter().rposition(|&a| a).unwrap_or(assistant.len());
+    let mut stop = assistant
+        .iter()
+        .rposition(|&a| a)
+        .unwrap_or(assistant.len());
     while stop > 0 && stop < assistant.len() && assistant[stop] {
         stop -= 1;
     }

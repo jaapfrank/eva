@@ -759,13 +759,13 @@ class PydanticConversationModel:
         context_archive=None,
     ) -> ConversationModelResult:
         view = catalog_question(turn, recent_messages, completed_action, prior_actions)
-        preferred = preference_for_turn(view, memory, self._conversation_tool_descriptors, available_actions,
+        preferred, model_choice = preference_for_turn(view, memory, self._conversation_tool_descriptors, available_actions,
                                         completed_action, prior_actions, self_context, self._discoverable_action_names)
         token = _PROMPT_COUNT.set(native_text().PromptCount())
         try:
             with direct_tool_hints(preferred or frozenset()):
                 return self._generate_with_catalog(turn, identity, memory, recent_messages, available_actions,
-                    completed_action, prior_actions, self_context, context_archive, preferred, view)
+                    completed_action, prior_actions, self_context, context_archive, preferred, view, model_choice)
         finally:
             _PROMPT_COUNT.reset(token)
 
@@ -773,7 +773,7 @@ class PydanticConversationModel:
         self, turn: ConversationTurn, identity: IdentityProfile, memory: PresenceMemory,
         recent_messages: tuple[RecentConversationMessage, ...], available_actions: tuple[str, ...],
         completed_action: ConversationActionReceipt | None, prior_actions: tuple[ConversationActionReceipt, ...],
-        self_context: tuple[str, ...], context_archive, preferred: frozenset[str] | None, view: ConversationTurn,
+        self_context: tuple[str, ...], context_archive, preferred: frozenset[str] | None, view: ConversationTurn, model_choice: bool,
     ) -> ConversationModelResult:
         from eva.application.model_routing import for_request
         self = for_request(self, turn, completed_action, prior_actions)
@@ -815,7 +815,7 @@ class PydanticConversationModel:
             receipts, available_actions, archived_job=background and archive is not None)
         original_actions = available_actions
         available_actions, discovery_guidance, self_context = phase_catalog(
-            available_actions, self._discoverable_action_names, receipts, preferred, background, self_context, view)
+            available_actions, self._discoverable_action_names, receipts, preferred, background, self_context, view, model_choice=model_choice)
         social = not available_actions and not receipts and self.prefers_tool_free_contact(turn) and memory.recall.projection_version == DEFERRED_MEMORY_PROJECTION
         pydantic_catalog, offer_memory = native_text().model_tools(
             available_actions, action_tools, receipts, not guest and not social,
