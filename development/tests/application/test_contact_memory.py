@@ -15,6 +15,11 @@ from tests.application.test_contact_model import Actions, IDENTITY, Model, turn
 from tests.application.test_conversation import _Memory, NOW
 
 
+class RoutedActions(Actions):
+    def memory_query_hints(self, turn):
+        return ()
+
+
 def test_router_uses_one_reader_for_a_framed_question_and_a_real_work_request():
     from eva.adapters.local_tokenizer import native_text
     from eva.application.model_routing import ASTRA
@@ -29,10 +34,12 @@ def test_router_uses_one_reader_for_a_framed_question_and_a_real_work_request():
             calls.append(("history", query.query_text))
             return super().recall_for_presence(query)
 
-    contact = Model(lambda *_: "Antwoord.")
-    contact._model = ASTRA
+    class Contact(Model):
+        _model = ASTRA
+
+    contact = Contact(lambda *_: "Antwoord.")
     work = Model(lambda *_: "Onderzoek.")
-    flow = LivingConversation(Readers(), work, IDENTITY, Actions(), contact_model=contact)
+    flow = LivingConversation(Readers(), work, IDENTITY, RoutedActions(), contact_model=contact)
     native = native_text()
     surface = native.media_voice_surface(True, True, "Testkamer")
     for words, reader, model in (
@@ -68,7 +75,7 @@ def test_advised_first_turn_reads_history_once_before_calling_work():
 
     contact = Model(lambda *_: pytest.fail("contact model must not run"))
     work = Model(lambda *_: "Gecorrigeerd.")
-    flow = LivingConversation(Readers(), work, IDENTITY, Actions(), contact_model=contact, outcome_advisor=advise)
+    flow = LivingConversation(Readers(), work, IDENTITY, RoutedActions(), contact_model=contact, outcome_advisor=advise)
     flow.respond(turn(), (RecentConversationMessage("Eva", "Eerdere zin.", NOW),))
     assert calls == ["advice", "history"]
     assert work.calls[0][1]["self_context"][-1] == "Use the previous correction."
