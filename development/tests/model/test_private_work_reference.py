@@ -50,7 +50,11 @@ def test_private_research_continuation_keeps_lookup_and_verified_source_in_reque
         assert "Kies nooit alleen op recentheid" in prompt and "gericht welke bedoeld is" in prompt
         assert "Een terugblik start geen werk" in prompt and "project of sessie te koppelen" in prompt
         assert "Alleen lezen" in json.dumps(request["input"])
-        assert WORK == tuple(t["name"] for t in request["tools"] if t.get("name") in WORK)
+        # The SDK groups immediately callable functions ahead of deferred ones.
+        offered = [t["name"] for t in request["tools"] if t.get("name") in WORK]
+        assert sorted(offered) == sorted(WORK)
+    selected = next(t for t in after["tools"] if t.get("name") == "get_delegated_work")
+    assert not selected.get("defer_loading", False)
     assert "work:fixture" not in json.dumps(first)
     assert "work:fixture" in json.dumps(after["input"]) and "Drie winkels" in json.dumps(after["input"])
 

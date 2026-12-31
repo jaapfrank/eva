@@ -531,7 +531,7 @@ class PydanticConversationModel:
                         publish_conversation_text(delta, tools_disabled=not final, final_answer=final)
 
             active_tools = () if force_plain_text else tools
-            defer = injected_backend is not None and getattr(injected_backend, "supports_deferred_loading", True)
+            defer = getattr(model_backend, "supports_deferred_loading", injected_backend is not None)
             user_prompt, message_history, deferred_results, toolsets, output_type = native_text().prompt_feed(
                 self, prompt, tools, prior_actions, completed_action, force_plain_text, bool(defer), engine())
             # One request per provider scope and usage attestation. Recoverable
