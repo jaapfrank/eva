@@ -86,7 +86,6 @@ from eva.operations.appliance_pocket_voice import PocketVoiceHandoff
 from eva.data_paths import configured_data_dir, wizard_codex_auth_file
 from eva.operations.appliance_realtime_voice import (
     current_codex_voice_call,
-    REALTIME_MODEL_CATALOG,
     SUPPORTED_LANGUAGES_PUBLIC,
     RealtimeVoiceHub,
     VALID_REALTIME_MODELS,
@@ -5287,28 +5286,8 @@ class ApplianceSetupService:
     def _realtime_voice_status(
         self, state: Mapping[str, Any], codex_status: Mapping[str, Any]
     ) -> dict[str, Any]:
-        from eva.operations.voice_core_session import live_choice
-        choice = live_choice(state)
-        sel_model, sel_voice = choice["model"], choice["voice"]
-        spec = VALID_REALTIME_MODELS[sel_model]
-        has_oai = bool(self._find_realtime_api_key("openai"))
-        has_gem = bool(self._find_realtime_api_key("gemini"))
-        codex_ok = bool(
-            codex_status.get("logged_in")
-            or (self.runtime_root / "model-lease" / "auth.json").is_file()
-        )
-        ready = (has_oai or codex_ok) if spec["provider"] == "openai_realtime" else has_gem
-        return {
-            "selected_model": sel_model,
-            "selected_voice": sel_voice,
-            "transport": spec["transport"],
-            "ready": ready,
-            "has_openai_key": has_oai,
-            "has_gemini_key": has_gem,
-            "codex_webrtc_ready": codex_ok,
-            "wake_word": self._wake_daemon.status(),
-            "models": list(REALTIME_MODEL_CATALOG),
-        }
+        from eva.operations.voice_core_session import realtime_voice_status
+        return realtime_voice_status(self, state, codex_status)
 
     def save_realtime_voice_preference(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         state = self._load_state()

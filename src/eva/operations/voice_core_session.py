@@ -33,6 +33,33 @@ def live_choice(state: Mapping[str, Any]) -> dict[str, Any]:
             "transport": spec["transport"], "models": list(REALTIME_MODEL_CATALOG)}
 
 
+def realtime_voice_status(
+    service, state: Mapping[str, Any], codex_status: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Report the selected voice and readiness without exposing any credentials."""
+    from eva.operations.appliance_realtime_voice import VALID_REALTIME_MODELS
+
+    choice = live_choice(state)
+    provider = VALID_REALTIME_MODELS[choice["model"]]["provider"]
+    has_openai = bool(service._find_realtime_api_key("openai"))
+    has_gemini = bool(service._find_realtime_api_key("gemini"))
+    codex_ready = bool(
+        codex_status.get("logged_in")
+        or (service.runtime_root / "model-lease" / "auth.json").is_file()
+    )
+    return {
+        "selected_model": choice["model"],
+        "selected_voice": choice["voice"],
+        "transport": choice["transport"],
+        "ready": (has_openai or codex_ready) if provider == "openai_realtime" else has_gemini,
+        "has_openai_key": has_openai,
+        "has_gemini_key": has_gemini,
+        "codex_webrtc_ready": codex_ready,
+        "wake_word": service._wake_daemon.status(),
+        "models": choice["models"],
+    }
+
+
 def paid_audio_enabled(state: Mapping[str, Any]) -> bool:
     raw_rt = state.get("realtime_voice")
     return isinstance(raw_rt, Mapping) and raw_rt.get("allow_paid_audio_api") is True

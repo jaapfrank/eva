@@ -3,6 +3,10 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from contextvars import ContextVar
+from typing import Any, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from eva.application.conversation import ConversationToolDescriptor
 
 _DIRECT_HINTS: ContextVar[frozenset[str]] = ContextVar("direct_tool_hints", default=frozenset())
 
@@ -101,7 +105,15 @@ def _without_descriptions(value):
     return value
 
 
-def schedule_view(tool):
+def descriptor_tool(descriptor: ConversationToolDescriptor) -> dict[str, Any]:
+    """Project authorized descriptors, keeping unfamiliar tool definitions verbatim."""
+    tool: dict[str, Any] = {
+        "description": descriptor.description,
+        "name": descriptor.name,
+        "parameters": descriptor.input_schema,
+        "strict": True,
+        "type": "function",
+    }
     view = _SCHEDULE_VIEWS.get(tool["name"])
     if view is not None:
         from eva.contracts.canonical_json import canonical_sha256
