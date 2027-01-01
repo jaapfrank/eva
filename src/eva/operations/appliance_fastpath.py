@@ -1331,19 +1331,9 @@ class ApplianceFastPathEngine:
         requires a registry lookup and stays on the normal Core path.
         """
         from datetime import date
-        from eva.operations.spoken_fact_request import indoor_measurement, parse_fact
 
-        low = " ".join(text.casefold().split()).rstrip("?.!")
-        low = re.sub(r"^eva[,]? ", "", low)
-        indoor = indoor_measurement(low)
-        weather = parse_fact(low, date.today())
-        if indoor and indoor["room"] in {"huis", "thuis", "binnen"} and not indoor["humidity"]:
-            action = "lees_klimaat"
-        elif weather and weather.kind == "weather" and weather.day is None and weather.focus == "summary":
-            action = "lees_weer"
-        elif re.fullmatch(r"welke lampen staan (?:er )?aan(?: (?:in huis|thuis|binnen))?", low):
-            action = "lees_status"
-        else:
+        action = native_text().voice_read(text, date.today().weekday())[2]
+        if not action:
             return None
 
         try:

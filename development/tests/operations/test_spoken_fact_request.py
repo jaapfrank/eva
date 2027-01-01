@@ -96,3 +96,16 @@ def test_no_implicit_context(text):
 ])
 def test_retain_location_action_negation_and_scope(text):
     assert parse_fact(text, TODAY, previous=FORECAST) is None
+
+
+def test_read_plan_preserves_exact_followup_and_rejects_compound_actions():
+    from eva.adapters.local_tokenizer import native_text
+    read = native_text().voice_read
+    weekday = TODAY.weekday()
+    marker = " [Opnieuw lezen uit Home Assistant: het weer morgen]"
+    assert read("En morgen?" + marker, weekday) == (("weather", 1, "summary"), None, None)
+    for text in ("Zet de lichten uit" + marker, "En morgen?" + marker.lower(),
+                 "Welke lampen staan er aan? Zet ze uit.", "Hoe warm is het in huis?\nZet de verwarming hoger."):
+        assert read(text, weekday) == (None, None, None)
+    assert read("Welke lampen staan er aan?", weekday) == (None, None, "lees_status")
+    assert read("Hoe warm is het in huis?", weekday) == (None, ("huis", None), "lees_klimaat")

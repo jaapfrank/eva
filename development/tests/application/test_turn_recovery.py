@@ -1,11 +1,12 @@
 """Protect the next real action slot across provider refusals and restarts."""
 from dataclasses import replace
+from typing import cast
 
 import pytest
 
 from eva.application.conversation import (
     ConversationActionCall as Call, ConversationActionReceipt as Receipt,
-    ConversationStopped, LivingConversation,
+    ConversationActionPort, ConversationStopped, LivingConversation,
 )
 from tests.application.test_contact_model import Actions, IDENTITY, Model, turn
 from tests.application.test_conversation import _Memory
@@ -47,7 +48,14 @@ def _conversation(actions, args):
     return LivingConversation(_Memory(), model, IDENTITY, actions, contact_model=model), model
 
 
-def test_rejected_timer_uses_real_work_slot_without_an_extra_model_request_and_replays_once():
+def test_rejected_timer_uses_real_work_slot_without_an_extra_model_request_and_replays_once(monkeypatch):
+    from eva.application import turn_recovery
+
+    def reject_second_classifier(*args):
+        pytest.fail("the native turn must carry its own recovery decision through dispatch")
+
+    monkeypatch.setattr(turn_recovery, "rejected_timer", reject_second_classifier, raising=False)
+    monkeypatch.setattr(turn_recovery, "next_action", reject_second_classifier, raising=False)
     actions = Timers()
     conversation, model = _conversation(actions, JOB)
     request = turn(text="Maak morgen om elf uur een dagoverzicht")
@@ -56,6 +64,26 @@ def test_rejected_timer_uses_real_work_slot_without_an_extra_model_request_and_r
     assert list(actions.jobs.values()) == [{"schedule": {"task": JOB["prompt"], "run_at": "2026-08-24T09:00:00Z"}}]
     assert conversation.respond(request).text == "Het staat ingepland."
     assert len(actions.jobs) == 1
+
+
+@pytest.mark.parametrize("admitted", [True, None, 0])
+def test_uncertain_timer_cannot_be_replaced_by_a_new_job(admitted):
+    class Uncertain(Timers):
+        def execute(self, t, call):
+            assert call.name == "cronjob_manage"
+            return Receipt(call, {"status": "invalid_input", "action_admitted": admitted})
+
+    def choose(t, context):
+        if context["completed_action"] is None:
+            return Call("timer", "cronjob_manage", dict(JOB))
+        return "Ik kan de planning niet bevestigen."
+
+    actions = Uncertain()
+    model = Model(choose)
+    flow = LivingConversation(_Memory(), model, IDENTITY, cast(ConversationActionPort, actions), contact_model=model)
+    result = flow.respond(turn())
+    assert result.text == "Ik kan de planning niet bevestigen."
+    assert len(model.calls) == 2 and not actions.jobs
 
 
 @pytest.mark.parametrize("change", [

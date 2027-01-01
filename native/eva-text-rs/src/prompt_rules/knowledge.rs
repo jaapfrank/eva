@@ -174,8 +174,16 @@ fn previous_question(item: &Obj<'_>, raw: &str) -> PyResult<bool> {
                 return Ok(false);
             }
             let question = frame.get_item(2)?.extract::<String>()?;
-            return Ok(!question.contains(['[', ']', '\n', '\r'])
-                && closed_request(&question.to_lowercase()));
+            if question.contains(['[', ']', '\n', '\r']) {
+                return Ok(false);
+            }
+            if matches!(question.split_whitespace().next(), Some(word) if word.eq_ignore_ascii_case("en") || word.eq_ignore_ascii_case("and")) {
+                return Ok(false);
+            }
+            if let Some(valid) = crate::speech_turn::closed_calendar(item.py(), &question)? {
+                return Ok(valid);
+            }
+            return Ok(closed_request(&question.to_lowercase()));
         }
     }
     let parts = direct.call_method1("split_device", (raw,))?;
@@ -201,8 +209,13 @@ fn previous_question(item: &Obj<'_>, raw: &str) -> PyResult<bool> {
     if matches!(request.split_whitespace().next(), Some("en" | "and")) {
         return Ok(false);
     }
-    if spoken && closed_request(&request) {
-        return Ok(true);
+    if spoken {
+        if let Some(valid) = crate::speech_turn::closed_calendar(item.py(), &request)? {
+            return Ok(valid);
+        }
+        if closed_request(&request) {
+            return Ok(true);
+        }
     }
     if continuing_instruction(&request) || request.len() > 220 {
         return Ok(false);
@@ -240,13 +253,19 @@ pub(crate) fn needs_context(recent: &Obj<'_>) -> PyResult<bool> {
         let role = field(&item, "role")?.to_lowercase();
         match role.as_str() {
             "user" | "gebruiker" => {
-                if !closed_request(&text)
-                    && (pending
-                        || index + 1 >= recent.len()?
-                        || !completed_pair(&item, &recent.get_item(index + 1)?)?
-                        || !previous_question(&item, &raw)?)
-                {
+                // Calendar questions, including plain text, only close with
+                // the corresponding source-bound and completed answer.
+                let calendar = crate::speech_turn::closed_calendar(item.py(), &raw)?;
+                if calendar == Some(false) {
                     return Ok(true);
+                }
+                if calendar.is_some() || !closed_request(&text) {
+                    if pending || index + 1 >= recent.len()?
+                        || !completed_pair(&item, &recent.get_item(index + 1)?)?
+                        || (calendar.is_none() && !previous_question(&item, &raw)?)
+                    {
+                        return Ok(true);
+                    }
                 }
                 pending = true;
             }

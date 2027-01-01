@@ -1,5 +1,9 @@
 //! Choose one model or host-selected action without repeating a provider call.
 use super::*;
+mod recovery;
+use recovery::Recovery;
+pub(super) use recovery::RecoveryKind;
+pub(crate) use recovery::{timer_question, work_schedule};
 
 impl<'py> Cycle<'py> {
     fn filtered(&mut self) -> PyResult<()> {
@@ -86,21 +90,12 @@ impl<'py> Cycle<'py> {
             .review
             .call_method1("instructions", (&self.completed, &self.receipts))?;
         let (advice, measurement) = self.advise(&guidance)?;
-        let eligible = self
-            .py
-            .import("eva.application.model_routing")?
-            .call_method1(
-                "contact_eligible",
-                (
-                    &contact,
-                    &self.actions,
-                    &self.turn,
-                    &self.completed,
-                    &prior,
-                    &self.receipts,
-                ),
-            )?
-            .is_truthy()?;
+        let routing = self.py.import("eva.application.model_routing")?;
+        let effort = routing.call_method1("contact_effort", (&contact, &self.turn, &self.completed, &prior))?;
+        let eligible = routing.call_method1(
+            "contact_eligible",
+            (&contact, &self.actions, &self.turn, &self.completed, &prior, &self.receipts, &effort),
+        )?.is_truthy()?;
         let use_contact = !advice.is_truthy()? && eligible;
         let model = if use_contact && !contact.is_none() {
             contact.clone()
@@ -109,19 +104,16 @@ impl<'py> Cycle<'py> {
         };
         let changed = !guidance.is_truthy()? && eligible && !model.is(&contact);
         let promote_memory = !use_contact && !self.memory.is_none() && self.deferred()?;
-        Ok(Decision { model, prior, advice, measurement, contact: use_contact, promote_memory, changed, repairing })
+        Ok(Decision { model, prior, advice, measurement, effort, contact: use_contact, promote_memory, changed, repairing })
     }
 
     pub(super) fn route(&mut self, factory: Obj<'py>, decision: Decision<'py>) -> PyResult<Attempt<'py>> {
-        let Decision { model, prior, advice, measurement, promote_memory, changed, repairing, .. } = decision;
+        let Decision { model, prior, advice, measurement, effort, promote_memory, changed, repairing, .. } = decision;
         self.names = self.review.call_method1("authorized", (&self.names,))?;
-        let alternative = self.recovery.call_method1(
-            "next_action",
-            (&self.turn, &self.completed, &self.receipts, &self.names),
-        )?;
+        let recovery = self.recover()?;
         let selector = self.optional("select_explicit_command")?;
         let command_result = self.optional("explicit_command_result")?;
-        let explicit = if alternative.is_none()
+        let explicit = if matches!(recovery, Recovery::None)
             && self.receipts.is_empty()
             && self.completed.is_none()
             && self.search.is_none()
@@ -137,32 +129,18 @@ impl<'py> Cycle<'py> {
             self.none()
         };
         let direct = explicit.is_instance(&self.api.getattr("ConversationActionCall")?)?;
-        let alt = !alternative.is_none();
-        let timer_question =
-            !direct && !alt && !self.completed.is_none() && self.rejected_timer()?;
-        if !measurement.is_none() && (direct || alt || timer_question) {
+        let timer_question = matches!(recovery, Recovery::Question(_));
+        if !measurement.is_none() && (direct || !matches!(recovery, Recovery::None)) {
             measurement.call_method0("bypass")?;
         }
-        let (generated, guard) = if direct || alt {
-            let (provider, call) = if direct {
-                ("eva:direct-command", explicit)
-            } else {
-                ("eva:authorized-alternative", alternative)
-            };
-            (
-                self.api
-                    .call_method1("ConversationModelResult", (self.none(), provider, call))?,
-                self.none(),
-            )
-        } else if timer_question {
-            let text = self
-                .recovery
-                .call_method1("timer_question", (&self.completed, &self.names))?;
-            (
-                self.api
-                    .call_method1("ConversationModelResult", (text, "eva:work-planning"))?,
-                self.none(),
-            )
+        let mut alternative = RecoveryKind::None;
+        let (generated, guard) = if direct {
+            (self.api.call_method1("ConversationModelResult", (self.none(), "eva:direct-command", explicit))?, self.none())
+        } else if let Recovery::Action(kind, call) = recovery {
+            alternative = kind;
+            (self.api.call_method1("ConversationModelResult", (self.none(), "eva:authorized-alternative", call))?, self.none())
+        } else if let Recovery::Question(text) = recovery {
+            (self.api.call_method1("ConversationModelResult", (text, "eva:work-planning"))?, self.none())
         } else {
             // Only a later, substantive tool result may promote a deferred turn.
             if promote_memory {
@@ -171,7 +149,7 @@ impl<'py> Cycle<'py> {
             }
             conversation_generate(
                 &self.ports, &model, &self.memory, &self.names, &self.completed,
-                &advice, &prior, &measurement, changed, repairing,
+                &advice, &prior, &measurement, &effort, changed, repairing,
             )?
         };
         Ok(Attempt {
@@ -181,14 +159,9 @@ impl<'py> Cycle<'py> {
             measurement,
             command_result,
             explicit: direct,
-            alternative: alt,
+            alternative,
             repairing,
             timer_question,
         })
-    }
-    pub(super) fn rejected_timer(&self) -> PyResult<bool> {
-        self.recovery
-            .call_method1("rejected_timer", (&self.completed,))?
-            .is_truthy()
     }
 }

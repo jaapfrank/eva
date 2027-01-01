@@ -127,27 +127,56 @@ fn parse(text: &str) -> Option<Query> {
 
 type Obj<'p> = Bound<'p, PyAny>;
 
+fn parse_request(text: &str) -> Option<Query> {
+    if text.len() > 240 || text.chars().any(char::is_control) {
+        return None;
+    }
+    parse(&text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase())
+}
+
+fn fixed_date<'p>(date: &Obj<'p>, day: Day) -> PyResult<Option<Obj<'p>>> {
+    match day {
+        Day::Date(y, m, d) => date.call1((y, m, d)).map(Some),
+        Day::StartOfWeek(y, w) => date.call_method1("fromisocalendar", (y, w, 1)).map(Some),
+        Day::Offset(_) => Ok(None),
+    }
+}
+
+// Recognize the original question without asking for today's date or
+// reinterpreting a relative date in a later conversation.
+pub(crate) fn closed_calendar(py: Python<'_>, text: &str) -> PyResult<Option<bool>> {
+    let Some(query) = parse_request(text) else { return Ok(None) };
+    let date = py.import("datetime")?.getattr("date")?;
+    let validate = |day| match fixed_date(&date, day) {
+        Ok(_) => Ok(true),
+        Err(err) if err.is_instance_of::<PyValueError>(py) || err.is_instance_of::<PyOverflowError>(py) => Ok(false),
+        Err(err) => Err(err),
+    };
+    Ok(Some(match query {
+        Query::Day(day) | Query::Week(day) | Query::Until(day) | Query::Since(day) => validate(day)?,
+        Query::Between(a, b) => validate(a)? && validate(b)?,
+    }))
+}
+
 fn calculate(query: Query, today: &Obj<'_>) -> PyResult<Option<String>> {
     let py = today.py();
     let date = py.import("datetime")?.getattr("date")?;
     let ordinal = |d: &Obj<'_>| d.call_method0("toordinal")?.extract::<i32>();
     let mut local = None;
     let mut resolve = |value: Day| -> PyResult<Obj<'_>> {
-        match value {
-            Day::Date(y, m, d) => date.call1((y, m, d)),
-            Day::StartOfWeek(y, w) => date.call_method1("fromisocalendar", (y, w, 1)),
-            Day::Offset(delta) => {
-                let start = match local {
-                    Some(v) => v,
-                    None => {
-                        let value = ordinal(&today.call0()?)?;
-                        local = Some(value);
-                        value
-                    }
-                };
-                date.call_method1("fromordinal", (start + delta,))
-            }
+        if let Some(day) = fixed_date(&date, value)? {
+            return Ok(day);
         }
+        let Day::Offset(delta) = value else { unreachable!() };
+        let start = match local {
+            Some(v) => v,
+            None => {
+                let value = ordinal(&today.call0()?)?;
+                local = Some(value);
+                value
+            }
+        };
+        date.call_method1("fromordinal", (start + delta,))
     };
     let answer = match query {
         Query::Day(value) | Query::Week(value) => {
@@ -183,11 +212,7 @@ fn calculate(query: Query, today: &Obj<'_>) -> PyResult<Option<String>> {
 
 #[pyfunction]
 pub(super) fn voice_calendar(text: &str, recent: &Obj<'_>, today: &Obj<'_>) -> PyResult<Option<String>> {
-    if text.len() > 240 || text.chars().any(char::is_control) {
-        return Ok(None);
-    }
-    let clean = text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
-    let Some(query) = parse(&clean) else { return Ok(None) };
+    let Some(query) = parse_request(text) else { return Ok(None) };
     if crate::prompt_rules::needs_context(recent)? {
         return Ok(None);
     }

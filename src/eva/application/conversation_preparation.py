@@ -195,8 +195,10 @@ class TurnPorts:
         observer,
         style_digest,
         blocked,
+        effort=None,
     ):
-        """Unwind both request-local ContextVars even if the provider raises."""
+        """Keep the request-local scopes bounded to this provider call."""
+        from eva.application.model_routing import scoped_effort
         from eva.application.skill_guidance import skill_instructions
 
         turn, review, voice = self.turn, self.review, self.voice
@@ -204,6 +206,7 @@ class TurnPorts:
         history = {"prior_actions": tuple(prior_actions)} if prior_actions else {}
         # Never publish provisional claims before the durable guard.
         with (
+            scoped_effort(turn, completed, prior_actions, effort),
             observe_model_requests(turn, observer, style_mirror_sha256=style_digest),
             (
                 stream_conversation_text(lambda _delta: None)

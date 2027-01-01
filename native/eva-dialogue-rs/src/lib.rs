@@ -15,6 +15,7 @@ mod install_rules;
 mod presence_rules;
 mod procedure_rules;
 mod provider_rules;
+mod model_effort;
 mod speaker_rules;
 mod stage_rules;
 mod storage_rules;
@@ -116,6 +117,9 @@ fn eva_dialogue_rs(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(causal::causal_edges, module)?)?;
     procedure_rules::register(module)?;
     provider_rules::register(module)?;
+    module.add_function(wrap_pyfunction!(cycle::timer_question, module)?)?;
+    module.add_function(wrap_pyfunction!(cycle::work_schedule, module)?)?;
+    module.add_function(wrap_pyfunction!(model_effort::request_effort, module)?)?;
     speaker_rules::register(module)?;
     stage_rules::register(module)?;
     storage_rules::register(module)?;
@@ -400,15 +404,17 @@ fn run_turn<'py>(
         } else {
             let direct = py.import("eva.application.direct_contact")?;
             let utterance = direct.call_method1("current_utterance", (&text,))?;
-            let answer = py.import("eva.operations.public_computation")?
-                .call_method1("compute_public", (&utterance,))?;
+            let (answer, plan): (Obj<'py>, Obj<'py>) = py
+                .import("eva.operations.public_computation")?
+                .call_method1("classify_public", (&utterance,))?
+                .extract()?;
             if answer.is_truthy()? {
                 if let Some(reply) = public_reply(answer)? { return Ok(reply); }
             } else if utterance.len()? <= 240 || direct.call_method1("screen_frame", (&text,))?.is_truthy()? {
                 let calendar = !text.contains(direct.getattr("UNBOUND_TURN")?)?
                     && !authority::guest_turn(turn)?
                     && turn.getattr("audience")?.getattr("principal_id")?.eq(turn.getattr("principal_id")?)?;
-                room_question = Some((utterance, calendar));
+                room_question = Some((utterance, calendar, plan));
             }
         }
     }
@@ -440,9 +446,9 @@ fn run_turn<'py>(
 
     // Reuse the already authorized timeline. A standing instruction or an
     // open question still requires ordinary conversation, even for dates.
-    if let Some((question, calendar)) = room_question {
+    if let Some((question, calendar, plan)) = room_question {
         let answer = py.import("eva.bootstrap.room_facts")?
-            .call_method1("room_answer", (runtime, turn, &question, &recent))?;
+            .call_method1("room_answer", (runtime, turn, &question, &recent, plan))?;
         let answer = if answer.is_none() && calendar {
             py.import("eva.operations.public_computation")?
                 .call_method1("calendar_answer", (&question, &recent))?

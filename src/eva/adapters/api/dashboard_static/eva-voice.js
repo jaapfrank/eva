@@ -1386,8 +1386,9 @@
         // In the room a grinder, footsteps or a closing door can all pass an RMS gate.
         // Silence alone may discard stale audio, never publish a speaker change.
         if (wall) {
-          if (activeFrames >= 16 && (totalSamples===16000 || totalSamples===35200 || silenceFrames===9 ||
-              (taskCapture && nativeMic && totalSamples%5120===0))) {
+          const taskFrame = taskCapture && nativeMic &&
+            (totalSamples%5120===0 || (activeFrames===16 && gateRms>threshold));
+          if (activeFrames >= 16 && (totalSamples===16000 || totalSamples===35200 || silenceFrames===9 || taskFrame)) {
             cfg.onPreviewReady?.();
           }
           if (silenceFrames >= 35) {

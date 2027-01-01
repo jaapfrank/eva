@@ -24,7 +24,9 @@ fn permitted(actions: &Obj<'_>, turn: &Obj<'_>, receipt: &Obj<'_>) -> PyResult<b
 pub(crate) fn conversation_continuations<'py>(
     ports: &Obj<'py>,
     receipt: &Obj<'py>,
+    candidate: &mut Option<(Obj<'py>, Obj<'py>)>,
 ) -> PyResult<Obj<'py>> {
+    *candidate = None;
     let py = ports.py();
     let actions = ports.getattr("actions")?;
     let turn = ports.getattr("turn")?;
@@ -94,7 +96,9 @@ pub(crate) fn conversation_continuations<'py>(
         return if next.is_none() {
             Ok(empty)
         } else {
-            Ok(PyTuple::new(py, [next.getattr("name")?])?.into_any())
+            let allowed = PyTuple::new(py, [next.getattr("name")?])?.into_any();
+            *candidate = Some((receipt.clone(), next));
+            Ok(allowed)
         };
     }
     api.call_method1("_text_items", (choices,))
@@ -151,7 +155,7 @@ impl<'py> Preparation<'py> {
             return Ok(());
         }
         if !self.completed.is_none() {
-            self.names = conversation_continuations(&self.ports, &self.completed)?;
+            self.names = conversation_continuations(&self.ports, &self.completed, &mut self.read_candidate)?;
         } else {
             let select = optional(&self.actions, "available_action_names")?;
             self.names = if select.is_callable() {

@@ -378,7 +378,7 @@ def test_first_spoken_task_read_only_miss_and_fresh_result(call, monkeypatch):
 @pytest.mark.parametrize("role", ["owner", "guest"])
 def test_repeat_needs_local_match_and_a_fresh_owner_check(call, monkeypatch, role):
     import asyncio
-    from eva.operations import display_stream, voice_speaker_routing, wall_dashboard, wall_task_audio
+    from eva.operations import display_stream, voice_core_session, voice_speaker_routing, wall_dashboard, wall_task_audio
     from eva.operations.appliance_core_reply import spoken_result
     from eva.operations.display_speech import speak
     from eva.operations.voice_core_session import microphone, prepare_voice_audio
@@ -386,6 +386,9 @@ def test_repeat_needs_local_match_and_a_fresh_owner_check(call, monkeypatch, rol
     service, request, handler = call
     _, turns = microphone(service._realtime_hub, request)
     turns.server_audio = turns.server_pcm = turns.bind_speaker_turn = True
+    clock = SimpleNamespace(monotonic=lambda: 100.0)
+    monkeypatch.setattr(display_stream, "time", clock)
+    monkeypatch.setattr(voice_core_session, "time", clock)
     service._load_state = lambda: {}
     monkeypatch.setattr(wall_dashboard, "wall_guest", lambda *_: False)
     monkeypatch.setattr(wall_task_audio, "warm", lambda _: True)
@@ -410,25 +413,41 @@ def test_repeat_needs_local_match_and_a_fresh_owner_check(call, monkeypatch, rol
     read = dict(body, speech_for=body["turn_id"], text=approved["text"])
     assert len(asyncio.run(consume(speak(service, read)))) == 228
     assert turns.last_clip and not turns.public_fact
+    assert turns.last_clip[1] == 130.0
+    warmups = []
+    monkeypatch.setattr(display_stream, "prepare", lambda *args, **kw: warmups.append(args[3]))
     hint = dict(session_id=request["session_id"], turn_token=request["turn_token"],
                 turn_id="local_1", task_audio=True, stream_audio=True)
     with pytest.raises(InactiveTurn):
         submit_voice_turn(service, hint)
     monkeypatch.setattr(wall_task_audio, "process", lambda *_: "is de kaart klaar")
+    clock.monotonic = lambda: 105.0
     assert prepare_voice_audio(service, dict(hint, pcm="AA==", offset=0, final=True))["matched"]
     monkeypatch.setattr(voice_speaker_routing, "prepare_shared_voice_core_turn", lambda *a, **kw: ("", role, "test"))
     if role == "guest":
         with pytest.raises(InactiveTurn):
             submit_voice_turn(service, hint)
     else:
-        repeated = submit_voice_turn(service, hint)
-        assert repeated["text"] == approved["text"]
-        stream = speak(service, dict(hint, speech_for="local_1", text=repeated["text"]))
         from starlette.responses import StreamingResponse
-        assert isinstance(stream, StreamingResponse)
-        assert stream.headers["X-Eva-Buffered-Audio"] == "1"
-        assert len(asyncio.run(consume(stream))) == 228
-        assert turns.reader is output and not output.stop.is_set()
+        for tid, now in (("local_1", 105.0), ("local_2", 129.0)):
+            clock.monotonic = lambda: now
+            current = dict(hint, turn_id=tid)
+            if tid == "local_2":
+                assert prepare_voice_audio(service, dict(current, pcm="AA==", offset=0, final=True))["matched"]
+            repeated = submit_voice_turn(service, current)
+            assert repeated["text"] == approved["text"]
+            stream = speak(service, dict(current, speech_for=tid, text=repeated["text"]))
+            assert isinstance(stream, StreamingResponse)
+            assert stream.headers["X-Eva-Buffered-Audio"] == "1"
+            assert len(asyncio.run(consume(stream))) == 228
+            assert turns.last_clip and turns.last_clip[1] == 130.0
+            if tid == "local_1":
+                assert turns.reader is output and not output.stop.is_set()
+        assert not warmups
+        clock.monotonic = lambda: 130.0
+        assert prepare_voice_audio(service, dict(hint, turn_id="local_3", pcm="AA==", offset=0, final=True))["matched"]
+        assert turns.last_clip is None
+        assert warmups == ["local_3"]
     with pytest.raises(InactiveTurn):
         submit_voice_turn(service, hint)
     assert handler.call_count == 1

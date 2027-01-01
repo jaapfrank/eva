@@ -9,8 +9,8 @@ from eva.application.cron_schedule import configured_timezone
 from eva.application.cancellation import WorkInterrupted, check_cancellation
 from eva.application.conversation import ConversationConflict, ConversationTurn
 from eva.application.initiative_execution import require_initiative_context
-from eva.operations.public_computation import compute_public
-from eva.operations.spoken_fact_request import indoor_measurement, parse_fact
+from eva.operations.public_computation import classify_public
+from eva.operations.spoken_fact_request import ReadPlan, read_plan
 
 
 def _thermostat(provider: Any, room: str, humidity: bool, inventory=None) -> float | None:
@@ -72,9 +72,11 @@ def _ambient(provider: Any, turn: ConversationTurn, question: dict[str, str | No
     return f"Daar is het nu {_degrees(value)}."
 
 
-def room_answer(runtime: Any, turn: ConversationTurn, words: str, recent=None) -> str | None:
-    if recent is None and (answer := compute_public(words)):
-        return answer
+def room_answer(runtime: Any, turn: ConversationTurn, words: str, recent=None, plan: ReadPlan | None = None) -> str | None:
+    if recent is None:
+        answer, plan = classify_public(words)
+        if answer:
+            return answer
     if not words or "\n" in turn.text or require_initiative_context(turn) is not None:
         return None
     if recent is not None:
@@ -86,16 +88,9 @@ def room_answer(runtime: Any, turn: ConversationTurn, words: str, recent=None) -
         return None
     try:
         now = datetime.now(configured_timezone(fallback="UTC"))
-        from eva.operations.spoken_fact_request import wall_followup
-        # The suffix is context, never authority. Accept only a supported
-        # public weather read and validate the original request independently.
-        raw, marker, topic = words.partition(" [Opnieuw lezen uit Home Assistant: ")
-        if marker and words.endswith("]"):
-            previous = parse_fact(topic[:-1], now.date())
-            if previous and previous.kind == "weather" and wall_followup(raw, previous, now.date())[0] == words:
-                words = topic[:-1]
-        req = parse_fact(words, now.date())
-        indoor = indoor_measurement(words)
+        if plan is None or plan.text != words or plan.now.date() != now.date():
+            plan = read_plan(words, now)
+        req, indoor = plan.fact, plan.indoor
         if not indoor and (not req or req.kind != "weather"):
             return None
         if indoor and recent:

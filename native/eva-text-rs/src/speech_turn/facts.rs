@@ -1,12 +1,15 @@
 //! Dutch one-question grammar. No device or model calls, no retained text.
 //! Date offsets are relative to the caller's local day.
 use pyo3::prelude::*;
+use pyo3::types::PyString;
 use regex::Regex;
 use std::sync::LazyLock;
 
-mod calendar;
+pub(super) mod calendar;
 
 type Request = (String, Option<i32>, String);
+type Indoor = (String, Option<String>);
+type Read = (Option<Request>, Option<Indoor>, Option<String>);
 const DAYS: [&str; 7] = ["maandag", "dinsdag", "woensdag", "donderdag", "vrijdag", "zaterdag", "zondag"];
 
 fn full(pattern: &str) -> Regex {
@@ -106,7 +109,11 @@ fn question(mut text: &str) -> &str {
 }
 
 #[pyfunction]
-fn voice_room(text: &str) -> Option<(String, Option<String>)> {
+fn voice_room(text: &str) -> Option<Indoor> {
+    indoor(text, &words(text))
+}
+
+fn indoor(text: &str, normalized: &str) -> Option<Indoor> {
     static BAD: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"\b(?:in|op)\s+[^.,?!:…]+[.,?!:…]+\s*[\p{L}\p{N}_]").unwrap());
     static EXCLUDED: LazyLock<Regex> =
@@ -114,8 +121,7 @@ fn voice_room(text: &str) -> Option<(String, Option<String>)> {
     if text.contains('\n') || BAD.is_match(&TAIL.replace(text.trim_end_matches(|c| ".,?!:… ".contains(c)), "")) {
         return None;
     }
-    let words = words(text);
-    let captures = INDOOR.captures(question(&words))?;
+    let captures = INDOOR.captures(question(normalized))?;
     let room = captures.name("room")?.as_str();
     if EXCLUDED.is_match(room) {
         return None;
@@ -240,17 +246,25 @@ fn voice_followup(
     allow_followup: bool,
     previous: Option<Request>,
 ) -> (Option<Request>, Option<String>) {
+    followup(&words(text), weekday, allow_followup, previous)
+}
+
+fn followup(
+    words: &str,
+    weekday: i32,
+    allow_followup: bool,
+    previous: Option<Request>,
+) -> (Option<Request>, Option<String>) {
     static RETRY: LazyLock<Regex> = LazyLock::new(|| {
         full(
             r"(?:(?:maar|dan|nou|nee|ja|dus|even|kun je|wil je|kan je) )*(?:zoek|kijk|controleer|check) (?:dat|dit|het)(?: (?:dan|nou|even|eens|zelf|toch|nog|een keer|op|na|uit|in home assistant|via home assistant|bij home assistant|alsjeblieft))*",
         )
     });
-    let words = words(text);
-    let direct = parse(&words, weekday, None);
+    let direct = parse(words, weekday, None);
     if direct.is_some() || !allow_followup || !previous.as_ref().is_some_and(|p| p.0 == "weather") {
         return (direct, None);
     }
-    let follow = parse(&words, weekday, previous.as_ref()).or_else(|| previous.filter(|_| RETRY.is_match(&words)));
+    let follow = parse(words, weekday, previous.as_ref()).or_else(|| previous.filter(|_| RETRY.is_match(words)));
     let Some((kind, day, focus)) = &follow else { return (None, None) };
     if kind != "weather" {
         return (None, None);
@@ -279,6 +293,52 @@ fn voice_followup(
         return (None, None);
     }
     (follow, Some(topic))
+}
+
+/// Classify one utterance. This supplies neither a grant nor a device result.
+#[pyfunction(signature = (text, weekday, previous=None))]
+fn voice_read(text: &Bound<'_, PyString>, weekday: i32, previous: Option<Request>) -> PyResult<Read> {
+    const EMPTY: Read = (None, None, None);
+    const MARKER: &str = " [Opnieuw lezen uit Home Assistant: ";
+    let raw = text.to_str()?;
+    let len = raw.chars().count();
+    if len == 0 || len > 400 || raw.contains(['\r', '\n']) || !(0..7).contains(&weekday) {
+        return Ok(EMPTY);
+    }
+    let folded = text.call_method0("casefold")?.extract::<String>()?;
+    if let Some((question, suffix)) = raw.split_once(MARKER) {
+        // A topic supplied in the transcript only counts if the normal
+        // follow-up grammar reproduces the exact, canonical suffix.
+        let Some(topic) = suffix.strip_suffix(']').filter(|_| len <= 240) else { return Ok(EMPTY) };
+        let prior = parse(&words(topic), weekday, None).filter(|r| r.0 == "weather");
+        let question = PyString::new(text.py(), question).call_method0("casefold")?.extract::<String>()?;
+        let (fact, canonical) = followup(&words(&question), weekday, true, prior);
+        return Ok(if canonical.as_deref() == Some(topic) { (fact, None, None) } else { EMPTY });
+    }
+    let normalized = words(&folded);
+    let fact = parse(&normalized, weekday, previous.as_ref());
+    let room = if len <= 240 { indoor(&folded, &normalized) } else { None };
+    let action = if previous.is_some() {
+        None
+    } else if room.as_ref().is_some_and(|(name, humidity)| {
+        matches!(name.as_str(), "huis" | "thuis" | "binnen") && humidity.is_none()
+    }) {
+        Some("lees_klimaat")
+    } else if fact.as_ref().is_some_and(|(kind, day, focus)| {
+        kind == "weather" && day.is_none() && focus == "summary"
+    }) {
+        Some("lees_weer")
+    } else {
+        static LIGHTS: LazyLock<Regex> = LazyLock::new(|| {
+            full(r"welke lampen staan (?:er )?aan(?: (?:in huis|thuis|binnen))?")
+        });
+        // Keep the original strict punctuation boundary for lamp lists.
+        let low = folded.split(super::super::space).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
+        let low = low.trim_end_matches(['?', '.', '!']);
+        let low = low.strip_prefix("eva, ").or_else(|| low.strip_prefix("eva ")).unwrap_or(low);
+        LIGHTS.is_match(low).then_some("lees_status")
+    };
+    Ok((fact, room, action.map(str::to_owned)))
 }
 
 // A model may name a supported quantity. It cannot change the room, day or action.
@@ -432,5 +492,6 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(voice_fact, m)?)?;
     m.add_function(wrap_pyfunction!(voice_followup, m)?)?;
     m.add_function(wrap_pyfunction!(voice_room, m)?)?;
+    m.add_function(wrap_pyfunction!(voice_read, m)?)?;
     Ok(())
 }
