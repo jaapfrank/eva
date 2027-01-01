@@ -162,7 +162,7 @@ def render_human(board):
         "## Details en historie", "",
         "Alle oorspronkelijke eindvoorwaarden, bewijs, fouten en vervolgstappen staan in het [JSON-werkbord](../design/product/execution-workboard-v1.json).",
         "De volgorde staat in [AFRONDINGSPLAN](AFRONDINGSPLAN.md).",
-        f"Het oorspronkelijke werkbord staat in [{board['historicalWorkboard']['path']}]({os.path.relpath(board['historicalWorkboard']['path'], 'development/docs')}).", "",
+        f"Het oorspronkelijke werkbord staat in [{board['historicalWorkboard']['path']}]({Path(os.path.relpath(board['historicalWorkboard']['path'], 'development/docs')).as_posix()}).", "",
     ]
     return "\n".join(lines)
 
@@ -178,7 +178,7 @@ def main():
     text = render_human(board)
     target = root / "development/docs/WERKBORD.md"
     if args.write:
-        target.write_text(text)
+        target.write_text(text, encoding="utf-8", newline="\n")
     elif not target.is_file() or target.read_text() != text:
         raise ValueError("rendered development/docs/WERKBORD.md is stale")
     print(json.dumps(result))

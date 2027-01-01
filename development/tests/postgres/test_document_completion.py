@@ -138,6 +138,7 @@ def test_closed_document_skips_changed_source_and_keeps_next_result_deliverable(
     now = c['at'][0]
     delivery = c['delivery']
     claimed = delivery.claim_next(now=now)
+    assert claimed is not None
     assert claimed.work_id == original
     load = c['source'].load
     reads = []
@@ -157,6 +158,7 @@ def test_closed_document_skips_changed_source_and_keeps_next_result_deliverable(
     restarted = PostgresDelegatedWorkDeliveryStore(c['work'],
         destination_authority=delivery._destination_authority, document_source=c['source'])
     next_claim = restarted.claim_next(now=now)
+    assert next_claim is not None
     assert next_claim.work_id == second['plan']['goal_id']
     assert reads and set(reads) == {next_claim.work_id}
     assert restarted.rejection_counts() == {}

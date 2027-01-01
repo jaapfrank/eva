@@ -182,12 +182,12 @@ def test_authority_interruption_after_first_part_never_replays_that_part(monkeyp
     original = store.authorize_delivery
 
     def authorize(*args, **kwargs):
+        if outcome == "revoked" and interrupted:
+            return None
         if len(sent) == 1 and (not interrupted or outcome == "unavailable"):
             interrupted.append(True)
             if outcome == "expired":
                 now[0] = store.claim.deadline
-            if outcome == "revoked":
-                store.result = None
             raise ConnectionError("read interrupted")
         return original(*args, **kwargs)
 

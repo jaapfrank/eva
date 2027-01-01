@@ -65,4 +65,4 @@ De teams controleren eerst de werking. De bewoner beoordeelt later herkenbaarhei
 
 Alle oorspronkelijke eindvoorwaarden, bewijs, fouten en vervolgstappen staan in het [JSON-werkbord](../design/product/execution-workboard-v1.json).
 De volgorde staat in [AFRONDINGSPLAN](AFRONDINGSPLAN.md).
-Het oorspronkelijke werkbord staat in [development/archive/history/eva2/design/product/execution-workboard-v1.json](..\archive\history\eva2\design\product\execution-workboard-v1.json).
+Het oorspronkelijke werkbord staat in [development/archive/history/eva2/design/product/execution-workboard-v1.json](../archive/history/eva2/design/product/execution-workboard-v1.json).

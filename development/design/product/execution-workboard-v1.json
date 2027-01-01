@@ -3675,8 +3675,8 @@
         "now": {
           "taskId": "E4.16",
           "title": "E4.16 · Zelf herstellen en leren van het resultaat",
-          "summary": "Eva groeit als eigenzinnige, creatieve huis- en werkgenoot. Ze denkt vooruit, voert opdrachten tot gecontroleerd resultaat uit en heeft door ervaring steeds minder menselijke hulp nodig.",
-          "detail": "Toets één gesprek over meerdere beurten. Verbind een eerder idee aan passend initiatief, controleer beweringen over uitvoering en herstel een tijdelijke fout vóór aflevering. Meet ingrijpen, hoorbare reactie en verbruik tot het resultaat.",
+          "summary": "Toets één gesprek over meerdere beurten. Verbind een eerder idee aan passend initiatief, controleer beweringen over uitvoering en herstel een tijdelijke fout vóór aflevering. Meet ingrijpen, hoorbare reactie en verbruik tot het resultaat.",
+          "detail": "Vergelijk de hele route met onderbreking, correctie, een andere spreker en tijdelijke uitval. Controleer bron en ontvanger opnieuw bij herstel.",
           "doneWhen": "Een echte interne fout wordt zonder nieuwe eigenaaropdracht idempotent aan een blijvend hersteldoel gekoppeld, met oorspronkelijke bron, huidige release, privacy en status. Na daadwerkelijke registratie/uitvoering volgt één korte passende melding; herhaling bundelt bewijs in hetzelfde doel. Eva onderzoekt de oorzaak en maakt via de bestaande ontwikkeluitvoerder een kandidaat voor het werkelijk getroffen onderdeel, ook als dat nog geen historische componentproef was. Een gescheiden actuele beoordeling controleert oorspronkelijke fout en regressies; alleen bewezen verbetering gaat via de bestaande beheerde installatie met controle van huidig werk/configuratie, STOP, gegevensbehoud en herstelmogelijkheid. Pas controle van het oorspronkelijke gedrag op de werkelijk geïnstalleerde versie sluit het hersteldoel. Onzekere huis- of andere externe effecten worden niet herhaald; ontbrekende toegang, onzekere toepassing en mislukte reparaties blijven zichtbaar en krijgen passend begrensd vervolg. Een latere onafhankelijke fout of concrete verbeterkans gebruikt dezelfde route zonder handmatige Codex-kandidaat of nieuwe hostoverdracht per fout. Oorspronkelijke criteria en eerdere afrondingen blijven intact; volledige betrouwbaarheid of gezinsacceptatie wordt niet uit een beperkte proef afgeleid.",
           "state": "In uitvoering · drie teams werken aan dezelfde release",
           "checkedAt": "2027-01-01T20:32:38+00:00",
@@ -3687,7 +3687,8 @@
           "taskId": "E4.15",
           "title": "Van een ontbrekende vaardigheid naar zelfstandig hergebruik",
           "detail": "Toets een tweede opdracht met andere invoer. Controleer of Eva het resultaat bij de bron bevestigt en minder hulp nodig heeft. Neem de eerder vastgestelde fout bij de terugkeer van de koppeling mee in de hercontrole.",
-          "checkedAt": "2027-01-01T20:32:38+00:00"
+          "checkedAt": "2027-01-01T20:32:38+00:00",
+          "state": "Volgende praktijkproef"
         },
         "ownerAction": {
           "required": false,
@@ -21297,6 +21298,25 @@
       "noNewLegacyDispatch": true,
       "otherPrioritiesStarted": false,
       "developmentCredits": "unknown"
+    },
+    "au002Delivery": {
+      "ownerAccepted": false,
+      "live": true,
+      "technicalComplete": true,
+      "completedAt": "2026-09-12T16:52:05Z",
+      "remaining": "Jaaps Telegramproef en oordeel staan open. De timinggarantie geldt tot de laatste consistentiecontrole vóór het opslaan van het antwoord.",
+      "historicalSource": "development/archive/history/eva2/design/product/execution-workboard-v1.json#/audit/au002Delivery",
+      "evidencePath": "development/evidence/product/AU-002-readable-status-live-2026-09-12.json",
+      "reviewPath": "development/reviews/AU-002-telegram-365128c1.md",
+      "telegramBridgeProbe": {
+        "passed": true,
+        "externalTelegramMessagesSent": 0,
+        "humanAcceptance": false
+      },
+      "telegramUserTrial": {
+        "status": "failed",
+        "date": "2026-09-11"
+      }
     }
   },
   "updatedAt": "2027-01-01T20:29:20+00:00",
