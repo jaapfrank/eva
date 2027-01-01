@@ -82,6 +82,7 @@ mod rejections;
 mod related;
 mod recovery;
 mod skills;
+mod discovery;
 mod work;
 mod work_completion;
 mod work_strategy;
@@ -155,6 +156,7 @@ fn eva_dialogue_rs(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(related::stop_related_work, module)?)?;
     recovery::register(module)?;
     skills::register(module)?;
+    discovery::register(module)?;
     work::register(module)?;
     work_completion::register(module)?;
     work_strategy::register(module)?;

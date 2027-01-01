@@ -2,7 +2,8 @@
 
 from collections.abc import Iterator
 from dataclasses import dataclass
-import json
+
+from eva.adapters.local_tokenizer import native_text
 
 
 @dataclass(frozen=True)
@@ -32,12 +33,7 @@ PROVIDER_RATE_LIMITED = "provider_rate_limited"
 
 def unconfirmed_reply_message(error_code: object = None, *, confirm_no_retry: bool = False) -> str:
     """Describe only a known public error, never an arbitrary provider detail."""
-    message = "Ik heb geen bevestigd antwoord ontvangen."
-    if error_code == PROVIDER_RATE_LIMITED:
-        message = "Mijn taalmodel meldde tijdelijk een gebruikslimiet. " + message
-    if confirm_no_retry:
-        message += " Ik heb het verzoek niet opnieuw verstuurd."
-    return message
+    return native_text().api_unconfirmed_message(error_code, confirm_no_retry)
 
 
 def read_core_reply(
@@ -49,21 +45,7 @@ def read_core_reply(
         if status != 200 or (isinstance(stream, bytes) and not allow_buffered):
             return CoreReply()
         lines = stream.splitlines() if isinstance(stream, bytes) else stream
-        for line in lines:
-            try:
-                payload = line.decode("utf-8", errors="replace") if replace_invalid_utf8 else line
-                event = json.loads(payload)
-            except ValueError:
-                continue
-            if not isinstance(event, dict):
-                continue
-            if event.get("contract") == "EvaTextStreamError/v1":
-                return CoreReply(failed=True, error_code=event.get("code"))
-            if event.get("contract") == "EvaInternalGroundedReply/v1":
-                text = event.get("text")
-                return CoreReply(text=text.strip() if isinstance(text, str) else "",
-                                 provider=event.get("provider", "actief"))
-        return CoreReply()
+        return CoreReply(*native_text().api_read_reply(lines, replace_invalid_utf8))
     finally:
         close = getattr(stream, "close", None)
         if callable(close):

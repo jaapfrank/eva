@@ -1,6 +1,7 @@
 """Private orientation has phase-appropriate metadata and the same host schema."""
 from copy import deepcopy
 from datetime import UTC, datetime
+from typing import Any
 import json
 
 import pytest
@@ -279,6 +280,49 @@ def test_one_private_thought_never_grants_new_work(monkeypatch, tmp_path, permit
     assert "HiddenIdentifier" not in repr(body) and "UnrelatedHistory" not in repr(body)
     assert "Kies stilte" in body["instructions"]
     assert len(body["tools"]) == 1
+
+
+def test_private_review_input_is_bounded_and_does_not_mutate_evidence(monkeypatch):
+    from eva.adapters.model.private_conversation_followup import prepare_family_contact, prepare_followup
+
+    monkeypatch.setenv("EVA_CONVERSATION_TIMEZONE", "Europe/Amsterdam")
+    source = {"occurred_at": "2026-10-19T12:00:00Z", "text": "één", "truncated": False,
+              "reply_text": "Goed", "reply_truncated": True, "source_ref": "Hidden"}
+    context = {"as_of": "2026-10-19T13:00:00Z", "available": True,
+               "is_execution_permission": False, "sources": [source]}
+    body: dict[str, Any] = {"tools": ["existing"]}
+    prepare_followup(body, "Eva", "Huisgenoot", True, context)
+    assert body["tools"] == ["existing"]
+    assert body["input"] == [{"role": "user", "type": "message", "content": (
+        '{"as_of":"2026-10-19T13:00:00Z","local_now":"2026-10-19T15:00:00+02:00",'
+        '"review_until":"2026-10-19T18:00:00Z","private_day_context":{"reply_text":"Goed",'
+        '"reply_truncated":true,"occurred_at":"2026-10-19T12:00:00Z","text":"één","truncated":false}}'
+    )}]
+    context["family_moment"] = {"review_until": "2026-10-19T23:00:00Z"}
+    context["sources"] = [source] * 4
+    before = deepcopy(context)
+    with pytest.raises(ValueError, match="exactly one"):
+        prepare_followup(body, "Eva", "Huisgenoot", True, context)
+    prepare_family_contact(body, "Eva", "Huisgenoot", context)
+    data = json.loads(body["input"][0]["content"])
+    assert data["family"]["review_until"] == "2026-10-19T20:30:00Z"
+    assert len(data["recent"]) == 3 and "Hidden" not in repr(body)
+    assert context == before
+
+
+def test_private_review_uses_unicode_length_and_strict_time_limits(monkeypatch):
+    from eva.adapters.model.private_conversation_followup import allowed_followup
+
+    monkeypatch.setenv("EVA_CONVERSATION_TIMEZONE", "Europe/Amsterdam")
+    message = dict(DECISION, disposition="respond", urgency=1, expression="é" * 360)
+    assert allowed_followup(message, True)
+    assert not allowed_followup(dict(message, expression="é" * 361), True)
+    assert not allowed_followup(dict(message, feedback_application={}), True)
+    context = {"as_of": "2026-10-19T13:00:00Z", "sources": [{"occurred_at": "2026-10-19T12:00:00Z"}]}
+    for at, expected in (("13:00:00", False), ("13:00:01", True), ("18:00:00", False)):
+        choice = dict(DECISION, next_attention={"at": f"2026-10-19T{at}Z", "reason": "Later"})
+        assert allowed_followup(choice, True, context=context) is expected
+    assert not allowed_followup(dict(DECISION, next_attention={"at": "invalid"}), True, context=context)
 
 
 def test_private_timing_respects_local_quiet_hours_and_one_revisit(monkeypatch):

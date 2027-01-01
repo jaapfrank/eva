@@ -22,6 +22,18 @@ def _line(payload):
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode() + b"\n"
 
 
+def test_terminal_reply_uses_only_the_first_final_record_and_closes_the_stream():
+    from io import BytesIO
+
+    from eva.operations.appliance_core_reply import read_core_reply
+
+    stream = BytesIO(b'{"contract":"EvaTextDelta/v1","text":"concept"}\n'
+                     b'{"contract":"EvaInternalGroundedReply/v1","text":"  ok \\ud800  "}\n'
+                     b'{"contract":"EvaTextStreamError/v1"}\n')
+    assert read_core_reply(200, stream).text == "ok \ud800"
+    assert stream.closed
+
+
 def test_ndjson_is_byte_identical_and_excludes_internal_usage():
     native = native_text()
     text = 'Eva, "zó" 😃\t\\\n\x00\x1f\u2028e\u0301' * 40

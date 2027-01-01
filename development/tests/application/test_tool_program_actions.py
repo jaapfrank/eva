@@ -146,6 +146,9 @@ def test_failed_first_local_round_allows_fresh_evidence_and_no_program_retry(fix
     assert not completed_tool_evidence([catalog, result, catalog])
     notice = interrupted_program_notice([result, catalog])
     assert notice is not None and "vóór" in notice
+    latest = receipt("run_tool_program", program_result={
+        "state": "execution_failed", "subcalls": 1, "error": {"code": "tool_not_admitted"}})
+    assert interrupted_program_notice([result, catalog, latest]) is None
     for next_step in (receipt("read_home_assistant_inventory"), receipt("use_connector_tool"),
                       receipt("run_reusable_procedure", operation_result={
                           "contract": "ProcedureReferenceAction/v1", "status": "execution_completed"})):

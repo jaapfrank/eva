@@ -1,6 +1,8 @@
 use super::*;
 use pyo3::types::PyInt;
 
+mod followup;
+
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(review_opportunity, m)?)?;
     m.add_function(wrap_pyfunction!(review_prompt, m)?)?;
@@ -9,7 +11,8 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(review_followup, m)?)?;
     m.add_function(wrap_pyfunction!(review_family, m)?)?;
     m.add_function(wrap_pyfunction!(review_choice, m)?)?;
-    m.add_function(wrap_pyfunction!(review_draft, m)?)
+    m.add_function(wrap_pyfunction!(review_draft, m)?)?;
+    followup::register(m)
 }
 
 #[pyfunction]
@@ -194,16 +197,28 @@ fn review_choice(mode: &Obj<'_>, args: &Obj<'_>, contact: bool) -> PyResult<bool
     {
         return Ok(false);
     }
-    let expression = args.get_item("expression")?;
+    response_allowed(args, contact && mode.eq("result")?, false)
+}
+
+// Both private reviews require a silent decision or a permitted urgency-one
+// message. A result notice must be nonblank. An exchange has a length limit.
+fn response_allowed(args: &Obj<'_>, contact: bool, exchange: bool) -> PyResult<bool> {
     let urgency = args.get_item("urgency")?;
     if args.get_item("disposition")?.eq("silence")? {
-        return Ok(urgency.eq(0)? && expression.is_none());
+        return Ok(urgency.eq(0)? && args.get_item("expression")?.is_none());
     }
-    Ok(mode.eq("result")?
-        && contact
-        && urgency.eq(1)?
-        && expression.is_instance_of::<PyString>()
-        && expression.call_method0("strip")?.is_truthy()?)
+    if !contact || !urgency.eq(1)? {
+        return Ok(false);
+    }
+    let expression = args.get_item("expression")?;
+    if !expression.is_instance_of::<PyString>() {
+        return Ok(false);
+    }
+    if exchange {
+        Ok(expression.len()? <= 360)
+    } else {
+        expression.call_method0("strip")?.is_truthy()
+    }
 }
 
 fn result_matches(result: &Obj<'_>, outcomes: &Obj<'_>) -> PyResult<bool> {

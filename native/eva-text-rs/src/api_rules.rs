@@ -335,10 +335,64 @@ fn api_stream_line<'p>(kind: &str, value: &Obj<'p>) -> PyResult<Bound<'p, PyByte
     Ok(PyBytes::new(value.py(), &buf))
 }
 
+/// Parse only a terminal record. The caller owns and closes the stream.
+#[pyfunction]
+fn api_read_reply<'p>(
+    lines: &Obj<'p>, replace_invalid_utf8: bool,
+) -> PyResult<(Obj<'p>, Obj<'p>, bool, Obj<'p>)> {
+    let py = lines.py();
+    let loads = py.import("json")?.getattr("loads")?;
+    let default = PyString::new(py, "actief");
+    let empty = PyString::new(py, "").into_any();
+    for line in lines.try_iter()? {
+        let line = line?;
+        let decoded = if replace_invalid_utf8 {
+            line.call_method1("decode", ("utf-8", "replace"))?
+        } else {
+            line
+        };
+        let row = match loads.call1((decoded,)) {
+            Ok(row) => row,
+            Err(err) if err.is_instance_of::<PyValueError>(py) => continue,
+            Err(err) => return Err(err),
+        };
+        let Ok(record) = row.cast::<PyDict>() else { continue };
+        let Some(contract) = record.get_item("contract")? else { continue };
+        if contract.eq("EvaTextStreamError/v1")? {
+            return Ok((empty, default.into_any(), true,
+                       record.get_item("code")?.unwrap_or_else(|| py.None().into_bound(py))));
+        }
+        if contract.eq("EvaInternalGroundedReply/v1")? {
+            let text = match record.get_item("text")? {
+                Some(value) if value.is_instance_of::<PyString>() => value.call_method0("strip")?,
+                _ => empty,
+            };
+            return Ok((text, record.get_item("provider")?.unwrap_or_else(|| default.into_any()),
+                       false, py.None().into_bound(py)));
+        }
+    }
+    Ok((empty, default.into_any(), false, py.None().into_bound(py)))
+}
+
+#[pyfunction]
+fn api_unconfirmed_message(error_code: &Obj<'_>, confirm_no_retry: bool) -> PyResult<String> {
+    let mut message = String::new();
+    if error_code.eq("provider_rate_limited")? {
+        message.push_str("Mijn taalmodel meldde tijdelijk een gebruikslimiet. ");
+    }
+    message.push_str("Ik heb geen bevestigd antwoord ontvangen.");
+    if confirm_no_retry {
+        message.push_str(" Ik heb het verzoek niet opnieuw verstuurd.");
+    }
+    Ok(message)
+}
+
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(api_request, m)?)?;
     m.add_function(wrap_pyfunction!(api_reply, m)?)?;
     m.add_function(wrap_pyfunction!(api_stream_line, m)?)?;
+    m.add_function(wrap_pyfunction!(api_read_reply, m)?)?;
+    m.add_function(wrap_pyfunction!(api_unconfirmed_message, m)?)?;
     m.add_function(wrap_pyfunction!(api_effect_receipt, m)?)?;
     m.add_function(wrap_pyfunction!(api_identity, m)?)
 }

@@ -6,6 +6,8 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
+from eva.application.task_runtime import engine
+
 if TYPE_CHECKING:
     from eva.adapters.connectors.telegram import TelegramProactiveDelivery
     from eva.adapters.postgres.delegated_work_delivery import PostgresDelegatedWorkDeliveryStore
@@ -13,27 +15,7 @@ if TYPE_CHECKING:
 
 def result_messages(work_id: str, output: str, outcome: str = "completed") -> tuple[str, ...]:
     """Keep the complete saved result, including sources, within transport bounds."""
-    if not output.strip() or len(output.encode('utf-8')) > 65_536:
-        raise ValueError('saved result is outside its contract')
-    if not work_id.strip() or len(work_id) > 240:
-        raise ValueError('work identity is outside its contract')
-    # Telegram counts UTF-16 units. Reserving 1096 units covers the bounded
-    # identity, part label and non-BMP characters without cutting code points.
-    pieces: list[str] = []
-    part: list[str] = []
-    units = 0
-    for character in output:
-        size = 2 if ord(character) > 0xFFFF else 1
-        if units + size > 3000:
-            pieces.append(''.join(part))
-            part, units = [], 0
-        part.append(character)
-        units += size
-    if part:
-        pieces.append(''.join(part))
-    # Recipient, work identity, outcome and receipt remain bound internally.
-    # A chat message is Eva's saved answer, not an operations envelope.
-    return tuple(pieces)
+    return engine().work_delivery_parts(work_id, output)
 
 
 class DelegatedWorkDeliveryWorker:
