@@ -472,9 +472,8 @@ def test_repeat_needs_local_match_and_a_fresh_owner_check(call, monkeypatch, rol
             assert stream.headers["X-Eva-Buffered-Audio"] == "1"
             assert len(asyncio.run(consume(stream))) == 228
             assert turns.last_clip and turns.last_clip[1] == 130.0
-            if tid == "local_1":
-                assert turns.reader is output and not output.stop.is_set()
-                assert output.idle_since == now
+            assert turns.reader is output and not output.stop.is_set()
+            assert output.idle_since == pytest.approx(now + 226 * .08)
         assert not warmups
         clock.monotonic = lambda: 130.0
         assert prepare_voice_audio(service, dict(hint, turn_id="local_3", pcm="AA==", offset=0, final=True))["matched"]

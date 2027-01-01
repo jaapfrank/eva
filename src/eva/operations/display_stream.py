@@ -407,9 +407,10 @@ def response(service, call, turns, tid, text, check, permitted):
                     turns.last_clip = clip
                 if replay and keep_reader and current and turns.reader is current and turns.current == tid:
                     if completed:
-                        # Keep the same transport warm through an authorized replay.
-                        # Its absolute deadline and the clip expiry are independent.
-                        current.idle_since = time.monotonic()
+                        # The display queues a replay in one burst. Count idle
+                        # time after playout (80 ms per PCM packet, last partial).
+                        # The absolute transport and clip deadlines still apply.
+                        current.idle_since = time.monotonic() + ((len(replay) - 1) * .08 if turns.server_pcm else 0)
                     else:
                         current.stop.set()
                 if (completed and output.reusable and output.identity is not None
