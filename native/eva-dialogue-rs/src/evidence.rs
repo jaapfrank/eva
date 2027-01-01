@@ -1,16 +1,77 @@
 //! One pass over verified task receipts. A saved component only covers the
 //! latest proposal. Catalog lookups cannot repair a missing operation.
+use super::tool_evidence::{catalog_at, tool_archive};
 use super::Obj;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDict, PyInt};
-use super::tool_evidence::{catalog_at, tool_archive};
+use pyo3::types::{PyBool, PyDict, PyInt, PyList, PyTuple};
+use std::collections::HashSet;
 
 mod reads;
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(completion_capacity, m)?)?;
     m.add_function(wrap_pyfunction!(completed_tool_evidence, m)?)?;
     reads::register(m)
+}
+
+#[pyfunction(signature = (remaining, receipts, response_headroom))]
+pub(super) fn completion_capacity<'p>(
+    remaining: &Obj<'p>,
+    receipts: &Obj<'p>,
+    response_headroom: Option<i64>,
+) -> PyResult<(Bound<'p, PyDict>, String)> {
+    let py = remaining.py();
+    let data = PyDict::new(py);
+    let Some(headroom) = response_headroom else { return Ok((data, String::new())) };
+    let (mut open, mut blocked) = (0_i64, 0_i64);
+    for index in (0..receipts.len()?).rev() {
+        let row = receipts.get_item(index)?;
+        let call = row.getattr("call")?;
+        if !call.getattr("name")?.eq("save_work_progress")?
+            || !field(&row.getattr("output")?, "status")?.eq("verified")?
+        {
+            continue;
+        }
+        let steps = field(&call.getattr("arguments")?, "steps")?;
+        if steps.is_truthy()? {
+            for step in steps.try_iter()? {
+                let state = field(&step?, "state")?;
+                match state.extract::<&str>().ok() {
+                    Some("working" | "pending") => open += 1,
+                    Some("blocked") => {
+                        open += 1;
+                        blocked += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        break;
+    }
+    let models = remaining.get_item("model_runs")?.extract::<i64>()?;
+    let tools = remaining.get_item("tool_calls")?.extract::<i64>()?;
+    let usable = models.min(headroom).saturating_sub(1).min(tools).max(0);
+    let reserve = 1 + i64::from(open > 0);
+    let capacity = PyDict::new(py);
+    capacity.set_item("action_turns_before_reply", usable)?;
+    capacity.set_item("open_steps", open)?;
+    capacity.set_item("blocked_steps", blocked)?;
+    capacity.set_item("progress_update_needed", open > 0)?;
+    capacity.set_item("spare_turns_after_check_and_progress", (usable - reserve).max(0))?;
+    data.set_item("completion", capacity)?;
+    let mut guidance = String::new();
+    if usable == 0 {
+        guidance.push_str(
+            "Er is geen ruimte meer voor een actie én een antwoord. Meld nu bewijs en wat onbevestigd is. ",
+        );
+    } else if usable <= reserve + open.max(2) {
+        guidance.push_str("Rond gericht af met bewaarde resultaten. Gebruik acties voor ontbrekend bewijs of een andere bron. Herhaal geen mislukte bron of onzekere wijziging. ");
+        if open > 0 {
+            guidance.push_str("Reserveer één actie voor het bijwerken van stappen na controle, vóór je antwoord. Open of geblokkeerd is niet voltooid. ");
+        }
+    }
+    Ok((data, guidance))
 }
 
 fn field<'p>(obj: &Obj<'p>, key: &str) -> PyResult<Obj<'p>> {
@@ -19,9 +80,7 @@ fn field<'p>(obj: &Obj<'p>, key: &str) -> PyResult<Obj<'p>> {
 
 fn flag(obj: &Obj<'_>, key: &str) -> PyResult<Option<bool>> {
     let v = field(obj, key)?;
-    v.is_exact_instance_of::<PyBool>()
-        .then(|| v.is_truthy())
-        .transpose()
+    v.is_exact_instance_of::<PyBool>().then(|| v.is_truthy()).transpose()
 }
 
 fn saved(component: &Obj<'_>, args: &Obj<'_>) -> PyResult<bool> {
@@ -40,17 +99,20 @@ fn saved(component: &Obj<'_>, args: &Obj<'_>) -> PyResult<bool> {
     let py = component.py();
     match py.import("json")?.call_method1("loads", (content,)) {
         Ok(value) => value.eq(expected),
-        Err(e) if e.is_instance_of::<PyTypeError>(py) || e.is_instance_of::<PyValueError>(py) => {
-            Ok(false)
-        }
+        Err(e) if e.is_instance_of::<PyTypeError>(py) || e.is_instance_of::<PyValueError>(py) => Ok(false),
         Err(e) => Err(e),
     }
 }
 
 #[pyfunction]
 fn completed_tool_evidence(py: Python<'_>, receipts: &Obj<'_>) -> PyResult<bool> {
-    let adapter = py.import("eva.adapters.connectors.delegated_completion")?;
-    let outcomes = py.import("eva.application.outcome_learning")?;
+    // Both protocol checks below must see the same evidence as the scan.
+    if !receipts.is_exact_instance_of::<PyList>() && !receipts.is_exact_instance_of::<PyTuple>() {
+        return Ok(false);
+    }
+    let mut missing_targets = HashSet::new();
+    let mut after_failure = false;
+    let mut catalog_only = false;
     let mut unsaved = None;
     let mut selection_valid = true;
     let (mut failed, mut missing, mut done) = (false, false, false);
@@ -90,17 +152,19 @@ fn completed_tool_evidence(py: Python<'_>, receipts: &Obj<'_>) -> PyResult<bool>
             }
             _ => {}
         }
-        if adapter
-            .call_method1("recoverable_completion_context", (&row,))?
-            .is_truthy()?
-        {
-            if !adapter
-                .call_method1("undispatched_native_status_refusal", (&row,))?
-                .is_truthy()?
-            {
+        let target = reads::state_read(&row, name, &call, &out, &mut missing_targets)?;
+        if let Some(context) = reads::recovery(&row, name, &call, &out, target)? {
+            if context != reads::Recovery::StatusRefusal {
                 done = false;
             }
+            // A refused lookup preserves prior proof unless followed only by a catalog.
+            after_failure = true;
+            catalog_only = false;
             continue;
+        }
+        if after_failure && !matches!(name, "save_work_progress" | "get_delegated_work") {
+            catalog_only = verified && (tool_archive(&row)? || catalog_at(&row, receipts, index)?);
+            after_failure = catalog_only;
         }
         match name {
             "save_work_progress" | "get_delegated_work" | "list_programming_tools" => continue,
@@ -216,24 +280,17 @@ fn completed_tool_evidence(py: Python<'_>, receipts: &Obj<'_>) -> PyResult<bool>
                     .call_method1("programming_tool_name", (&call,))?;
                 done |= !matches!(
                     tool.extract::<&str>().ok(),
-                    Some(
-                        "start_process"
-                            | "interact_with_process"
-                            | "list_sessions"
-                            | "list_processes"
-                    )
+                    Some("start_process" | "interact_with_process" | "list_sessions" | "list_processes")
                 );
             }
             _ => {
-                if outcomes
-                    .call_method1("receipt_failures", (&row,))?
-                    .is_truthy()?
-                {
+                if !crate::work::receipt_failures(&row)?.is_empty() {
                     failed = true;
                     done = false;
                 } else if !tool_archive(&row)? {
                     if failed || missing {
-                        if outcomes
+                        if py
+                            .import("eva.application.outcome_learning")?
                             .call_method1("only_discovery", (&row,))?
                             .is_truthy()?
                         {
@@ -249,5 +306,21 @@ fn completed_tool_evidence(py: Python<'_>, receipts: &Obj<'_>) -> PyResult<bool>
             }
         }
     }
-    Ok(done && !failed && home && procedure && selection_valid && unsaved.is_none())
+    if !done
+        || failed
+        || !home
+        || !procedure
+        || !selection_valid
+        || unsaved.is_some()
+        || catalog_only
+        || !missing_targets.is_empty()
+    {
+        return Ok(false);
+    }
+    // Preserve each protocol's own lossless JSON and skill verification.
+    let rest = py
+        .import("eva.adapters.connectors.home_assistant_completion")?
+        .call_method1("rest_change_verified", (receipts,))?;
+    Ok(!rest.is(PyBool::new(py, false))
+        && py.import("eva.application.skill_evidence")?.call_method1("skill_gap", (receipts,))?.is_none())
 }

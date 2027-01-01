@@ -100,25 +100,64 @@ pub(super) fn journal_limit<'p>(records: &Obj<'p>, limit: &Obj<'p>) -> PyResult<
     }
     Ok(ceiling)
 }
+// A provider result and a style digest both belong to the same admitted
+// request. Only the result requires exact equality apart from the budget.
+fn model_admission<'p>(
+    events: &Obj<'p>,
+    source: &Obj<'p>,
+    request: &Obj<'p>,
+    strict: bool,
+) -> PyResult<Dict<'p>> {
+    let py = events.py();
+    let msg = if strict {
+        "model request admission differs"
+    } else {
+        "model memory context has no matching admission"
+    };
+    let Some(admission) = data(events, 0, "CONVERSATION_MODEL_ADMITTED")? else {
+        return fail(py, msg);
+    };
+    let expected = if let Ok(identity) = source.cast::<PyDict>() {
+        identity.copy()?
+    } else {
+        let identity = PyDict::new(py);
+        attrs(&identity, source, &["principal_id", "conversation_id", "message_id"])?;
+        identity
+    };
+    expected.set_item("request_id", request)?;
+    if strict {
+        let extra = admission.contains("maximum_requests")? as usize;
+        require(admission.len()? == expected.len() + extra, py, msg)?;
+    }
+    for (key, value) in expected.iter() {
+        require(admission.contains(&key)? && admission.get_item(key)?.eq(value)?, py, msg)?;
+    }
+    Ok(expected)
+}
+
+#[pyfunction]
+pub(super) fn journal_model_memory<'p>(
+    events: &Obj<'p>,
+    turn: &Obj<'p>,
+    request: &Obj<'p>,
+    digest: &Obj<'p>,
+) -> PyResult<Dict<'p>> {
+    let expected = model_admission(events, turn, request, false)?;
+    expected.set_item("style_mirror_sha256", digest)?;
+    Ok(expected)
+}
+
 #[pyfunction]
 pub(super) fn journal_result<'p>(
     events: &Obj<'p>,
-    identity: &Dict<'p>,
+    identity: &Obj<'p>,
     request: &Obj<'p>,
     usage: &Obj<'p>,
     outcome: &Obj<'p>,
     closed: &Obj<'p>,
 ) -> PyResult<Option<Dict<'p>>> {
     let py = events.py();
-    let msg = "model request admission differs";
-    let Some(admission) = data(events, 0, "CONVERSATION_MODEL_ADMITTED")? else { return fail(py, msg) };
-    let expected = identity.copy()?;
-    expected.set_item("request_id", request)?;
-    let recorded = admission.cast::<PyDict>()?.copy()?;
-    if recorded.contains("maximum_requests")? {
-        recorded.del_item("maximum_requests")?;
-    }
-    require(recorded.as_any().eq(expected.as_any())?, py, msg)?;
+    let expected = model_admission(events, identity, request, true)?;
     expected.set_item("outcome", outcome)?;
     expected.set_item("usage", usage.call_method0("to_wire")?)?;
     if yes(closed) {
@@ -129,11 +168,15 @@ pub(super) fn journal_result<'p>(
     }
     let msg = "model request result differs";
     let Some(result) = data(events, 1, "CONVERSATION_MODEL_RECORDED")? else { return fail(py, msg) };
-    let compatible = result.cast::<PyDict>()?.copy()?;
-    if !compatible.contains("outcome")? {
-        compatible.set_item("outcome", "succeeded")?;
+    require(events.len()? == 2, py, msg)?;
+    if result.contains("outcome")? {
+        require(result.eq(&expected)?, py, msg)?;
+    } else {
+        // Only historical success records omitted the outcome.
+        require(outcome.eq("succeeded")?, py, msg)?;
+        expected.del_item("outcome")?;
+        require(result.eq(&expected)?, py, msg)?;
     }
-    require(events.len()? == 2 && compatible.as_any().eq(expected.as_any())?, py, msg)?;
     Ok(None)
 }
 #[pyfunction]
@@ -198,6 +241,45 @@ pub(super) fn journal_retention<'p>(
         d.set_item("project_id", turn.getattr("project_id")?)?;
     }
     Ok(d)
+}
+
+#[pyfunction]
+pub(super) fn journal_retained(events: &Obj<'_>, expected: &Dict<'_>, event_type: &str, raced: bool) -> PyResult<bool> {
+    for index in (0..events.len()?).rev() {
+        let event = events.get_item(index)?;
+        if event.getattr("event_type")?.ne(event_type)? {
+            continue;
+        }
+        let payload = event.getattr("payload")?;
+        if payload.is_instance_of::<PyDict>() && get(&payload, "data")?.eq(expected)? {
+            return Ok(true);
+        }
+        // Only a concurrent write can require a second search for an exact receipt.
+        if !raced {
+            let msg = if event_type == "MEMORY_RETAIN_QUEUED" {
+                "memory retention replay differs"
+            } else {
+                "memory retention refusal replay differs"
+            };
+            return fail(events.py(), msg);
+        }
+    }
+    Ok(false)
+}
+
+#[pyfunction]
+pub(super) fn journal_reply_replay<'p>(
+    durable: &Obj<'p>,
+    candidate: &Obj<'p>,
+) -> PyResult<Obj<'p>> {
+    let py = durable.py();
+    require(!durable.is_none(), py, "conversation reply commit raced without a durable reply")?;
+    require(
+        durable.eq(candidate)?,
+        py,
+        "conversation replay produced a different reply than the durable result",
+    )?;
+    Ok(durable.clone())
 }
 
 #[pyfunction]

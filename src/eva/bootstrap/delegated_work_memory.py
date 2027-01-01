@@ -63,12 +63,9 @@ class DelegatedWorkMemory:
         if existing is not None:
             self._record(work, now, existing, document)
             return "recorded" if existing == "queued" else "skipped"
-        admission = self._submit(document)
-        admitted = getattr(admission, "admitted", True)
-        if not isinstance(admitted, bool):
-            raise RuntimeError("work memory admission is invalid")
-        self._record(work, now, "queued" if admitted else "budget_declined", document)
-        return "queued" if admitted else "skipped"
+        disposition, status = task_engine().delegation_memory_admission(self._submit(document))
+        self._record(work, now, disposition, document)
+        return status
 
     def _activate(self, now):
         # Persist once so a restart never imports old trials or reopens forgotten outcomes.

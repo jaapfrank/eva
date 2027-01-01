@@ -147,3 +147,18 @@ def test_crash_after_enqueue_honours_an_existing_erasure_without_new_submit():
         audience=type(doc.audience).private_person(principal_id="other:person"))
     with pytest.raises(RuntimeError, match="replay differs"):
         projection._recorded(other)
+
+
+@pytest.mark.parametrize("admitted, expected", [
+    (True, ("queued", "queued")),
+    (False, ("budget_declined", "skipped")),
+    (None, ("queued", "queued")),
+])
+def test_memory_admission_preserves_legacy_ack_and_budget_decline(admitted, expected):
+    from eva.application.task_runtime import engine
+
+    admission = None if admitted is None else SimpleNamespace(admitted=admitted)
+    assert engine().delegation_memory_admission(admission) == expected
+    for invalid in (1, 0, "queued", None):
+        with pytest.raises(RuntimeError, match="admission is invalid"):
+            engine().delegation_memory_admission(SimpleNamespace(admitted=invalid))

@@ -82,6 +82,20 @@ def test_exact_committed_private_draft_and_replay(draft_task):
         assert draft_output(replace(receipt, call=changed)) is None
 
 
+def test_readback_rejects_modified_arguments_and_unicode_title_breaks(draft_task):
+    f = draft_task
+    with initiative_execution(f.guard):
+        for separator in ("\u2028", "\x0b", "\x85"):
+            with pytest.raises(ConversationConflict):
+                f.tool.execute(f.turn, _call(title="Eerste" + separator + "Tweede"))
+        receipt = f.tool.execute(f.turn, _call())
+        assert draft_output(receipt)
+        changed = replace(receipt.call, arguments=receipt.call.arguments | {"content": "Gewijzigd"})
+        assert draft_output(replace(receipt, call=changed)) is None
+        assert draft_output(replace(receipt, binding="0" * 64)) is None
+    assert f.dispatched == [f.turn]
+
+
 def test_no_effect_without_original_authority_or_well_formed_content(draft_task):
     f = draft_task
     assert not f.tool.available_for(f.turn)
@@ -95,7 +109,7 @@ def test_no_effect_without_original_authority_or_well_formed_content(draft_task)
         for step in (True, -1, 2**40):
             with pytest.raises(ConversationConflict):
                 f.tool.execute(f.turn, _call(), step_index=step)
-        for call in (_call(title="\n"), _call(title="Title\nbody"), _call(content="\t"),
+        for call in (None, _call(title="\n"), _call(title="Title\nbody"), _call(content="\t"),
                      _call(content="x"*5000), replace(_call(), name="save_work_progress"),
                      replace(_call(), arguments={"title": "Incomplete"}),
                      replace(_call(), arguments={**_call().arguments, "send": True})):

@@ -90,6 +90,7 @@ mod delivery;
 mod owner;
 mod planning;
 mod profile;
+mod projections;
 mod replay;
 mod route;
 mod runner;
@@ -107,6 +108,7 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     actions::register(m)?;
     runner::register(m)?;
     profile::register(m)?;
+    projections::register(m)?;
     delivery::register(m)?;
     scope::register(m)
 }

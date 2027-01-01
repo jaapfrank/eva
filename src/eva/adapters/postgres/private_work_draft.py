@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from hashlib import sha256
 
 from sqlalchemy.exc import IntegrityError
 
@@ -13,17 +12,15 @@ from eva.adapters.postgres.operational_timeline import (
     CheckpointConflict, insert_initial_timeline_thread, transition_timeline_thread,
 )
 from eva.application.conversation import (
-    ConversationActionCall, ConversationActionReceipt, ConversationConflict,
+    ConversationActionCall,
+    ConversationActionReceipt, ConversationConflict,
     ConversationToolDescriptor,
 )
 from eva.application.initiative_execution import current_initiative
-from eva.application.schema_validation import validate_schema_value
 from eva.contracts.canonical_json import canonical_sha256
-from eva.contracts.delegated_digital_work import DelegatedInitiativeDigitalWorkSpec
 
 NAME = "save_private_draft"
 _EVENT = "PRIVATE_WORK_DRAFT_SAVED"
-_LABEL = "Privéconcept · "
 _SCHEMA = {
     "type": "object", "additionalProperties": False,
     "required": ["title", "content"],
@@ -48,73 +45,18 @@ def _thread(spec):
     return "private-work-draft:" + canonical_sha256(_identity(spec))
 
 
-def _render(call):
-    if not isinstance(call, ConversationActionCall) or call.name != NAME:
-        raise ConversationConflict("private draft action differs")
-    validate_schema_value(call.arguments, _SCHEMA, "private_draft")
-    title = call.arguments["title"]
-    content = call.arguments["content"]
-    if not isinstance(title, str) or not isinstance(content, str):
-        raise ConversationConflict("private draft requires text")
-    heading = title.removeprefix(_LABEL)
-    output = f"# {_LABEL}{heading}\n\n{content}"
-    if (not heading.strip() or title.splitlines() != [title] or not content.strip()
-            or "\x00" in output or len(output) > 5000):
-        raise ConversationConflict("private draft title, content or size differs")
-    return output
-
-
 @dataclass(frozen=True, slots=True)
 class _Readback(ConversationActionReceipt):
     # Host-only proof, never accepted from a model/provider status dictionary.
     binding: str = field(kw_only=True, repr=False)
 
 
-def _binding(call, output):
-    return canonical_sha256({"action": call.name, "call_id": call.call_id,
-                             "arguments": call.arguments, "receipt": output})
-
-
 def draft_output(receipt) -> str | None:
     """Recover the exact text only from this adapter's unaltered readback."""
-    if type(receipt) is not _Readback:
-        return None
     try:
-        text = _render(receipt.call)
-        if (receipt.output.get("status") == "verified"
-                and receipt.output.get("contract") == "EvaPrivateDraftSaved/v1"
-                and receipt.output.get("output_sha256") == sha256(text.encode()).hexdigest()
-                and receipt.binding == _binding(receipt.call, receipt.output)):
-            return text
+        return _native().delegation_draft_output(receipt)
     except (ConversationConflict, TypeError, ValueError):
-        pass
-    return None
-
-
-def _generations(guard, spec):
-    """Only ancestors on this admitted chain may occupy earlier physical slots."""
-    generations = {spec.work_id: spec.generation}
-    if spec.generation > 1:
-        events = guard.authority.timeline.events(spec.origin.thread_id)
-        # NativeInitiativeGuard checks the entire admission chain before access.
-        wanted = (spec.work_id, spec.sha256)
-        for event in reversed(events):
-            if event.event_type != "PERSONAL_INITIATIVE_WORK_RESUMED":
-                continue
-            data = event.payload["data"]
-            if (data["work_id"], data["spec_sha256"]) == wanted:
-                wanted = data["previous_work_id"], data["previous_spec_sha256"]
-                generations[wanted[0]] = data["generation"] - 1
-        if len(generations) != spec.generation or generations.get(spec.execution_id) != 1:
-            raise ConversationConflict("private draft admission chain differs")
-    return generations
-
-
-def _saved(spec, call, step):
-    text = _render(call)
-    return {"identity": _identity(spec), "work_id": spec.work_id,
-            "step_index": step, "call_id": call.call_id, "arguments": dict(call.arguments),
-            "output_sha256": sha256(text.encode()).hexdigest()}
+        return None
 
 
 class PrivateWorkDraft(IndexedWorkAction):
@@ -122,12 +64,9 @@ class PrivateWorkDraft(IndexedWorkAction):
 
     def available_for(self, turn):
         guard = current_initiative()
-        if (type(self.spec) is not DelegatedInitiativeDigitalWorkSpec
-                or NAME not in self.spec.grant.capability_ids
-                or set(self.spec.grant.capability_ids) - {NAME, "save_work_progress"}
-                or type(guard) is not NativeInitiativeGuard or guard.work_spec != self.spec
-                or guard.resume_work is not None or turn != self.source or turn != guard.turn
-                or guard.authority.owner._engine is not self.engine):
+        if guard is None or not _native().delegation_draft_admitted(
+            self.spec, guard, turn, self.source, self.engine
+        ):
             return False
         self.authorize(turn)
         return (guard._repair_incident_id is None and guard.maintenance_origin is None
@@ -143,31 +82,23 @@ class PrivateWorkDraft(IndexedWorkAction):
         self._guard(turn)
         return ()
 
-    def _history(self, guard, step_index, *, latest=False, call_id=None):
+    def _history(self, guard, step_index, *, latest=False, call=None):
         spec = self.spec
-        if (type(step_index) is not int
-                or not 0 <= step_index < (spec.generation + 1) * spec.grant.maximum_tool_calls):
-            raise ConversationConflict("private draft step differs")
         thread = _thread(spec)
         events = _timeline(self.engine, spec).events(thread)
-        return _native().storage_draft_history(
-            events, thread, spec, _generations(guard, spec) if events else {},
-            step_index, latest, call_id,
-        )
+        ancestors = guard.authority.timeline.events(spec.origin.thread_id) if events and spec.generation > 1 else ()
+        return _native().storage_draft_history(events, thread, spec, ancestors, step_index, latest, call)
 
     def pending(self, turn, *, step_index=0):
         return self._history(self._guard(turn), step_index)[0]
 
     def execute(self, turn, call, *, step_index=0):
         guard = self._guard(turn)
-        data = _saved(self.spec, call, step_index)
-        replay, revision, previous, duplicate = self._history(guard, step_index, call_id=call.call_id)
+        if not isinstance(call, ConversationActionCall):
+            raise ConversationConflict("private draft action differs")
+        replay, revision, data = self._history(guard, step_index, call=call)
         if replay is not None:
-            if replay.call != call:
-                raise ConversationConflict("private draft replay differs")
             return replay
-        if step_index <= previous or duplicate:
-            raise ConversationConflict("private draft cannot overwrite an existing call")
         timeline, thread = _timeline(self.engine, self.spec), _thread(self.spec)
         self.dispatch(turn)
         values = dict(thread_id=thread, checkpoint_id=thread + ":" + str(step_index),

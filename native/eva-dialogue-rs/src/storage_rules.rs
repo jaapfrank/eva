@@ -9,7 +9,6 @@ use pyo3::types::{PyDict, PyInt};
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(storage_progress, m)?)?;
-    m.add_function(wrap_pyfunction!(storage_draft_history, m)?)?;
     m.add_function(wrap_pyfunction!(storage_claim_current, m)?)?;
     m.add_function(wrap_pyfunction!(storage_step, m)?)?;
     m.add_function(wrap_pyfunction!(storage_lease_failure, m)?)?;
@@ -362,91 +361,4 @@ fn storage_progress<'p>(
         }
     }
     Ok(replay)
-}
-
-// Rebuild only the requested receipt. Other revisions must still pass every
-// provenance check, but retaining their full private drafts serves no purpose.
-#[pyfunction]
-#[allow(clippy::too_many_arguments)]
-fn storage_draft_history<'p>(
-    py: Python<'p>,
-    events: &Obj<'p>,
-    thread: &str,
-    spec: &Obj<'p>,
-    generations: &Obj<'p>,
-    requested: &Obj<'p>,
-    latest: bool,
-    call_id: &Obj<'p>,
-) -> PyResult<(Option<Obj<'p>>, usize, i64, bool)> {
-    let api = py.import("eva.adapters.postgres.private_work_draft")?;
-    let limit = spec.getattr("grant")?.getattr("maximum_tool_calls")?.extract::<i64>()?;
-    let n = events.len()?;
-    let mut seen = std::collections::HashSet::new();
-    let mut previous = -1;
-    let mut generation = 1;
-    let mut receipt = None;
-    for (i, event) in events.try_iter()?.enumerate() {
-        let event = event?;
-        let rev = i + 1;
-        let payload = event.getattr("payload")?;
-        let data = payload.call_method1("get", ("data",))?;
-        if event.getattr("event_type")?.ne("PRIVATE_WORK_DRAFT_SAVED")?
-            || event.getattr("sequence")?.ne(rev)?
-            || event.getattr("thread_id")?.ne(thread)?
-            || !data.is_instance_of::<PyDict>()
-            || event.getattr("payload_sha256")?.ne(digest(&payload)?)?
-        {
-            return conflict(py, "private draft event differs");
-        }
-        let get = |key: &str| data.call_method1("get", (key,));
-        let bad = "private draft step binding differs";
-        let step = get("step_index")?;
-        let work = get("work_id")?;
-        let identifier = get("call_id")?;
-        let args = get("arguments")?;
-        if !step.is_exact_instance_of::<PyInt>()
-            || !work.is_instance_of::<pyo3::types::PyString>()
-            || !args.is_instance_of::<PyDict>()
-        {
-            return conflict(py, bad);
-        }
-        let Ok(step) = step.extract::<i64>() else {
-            return conflict(py, bad);
-        };
-        let Ok(id) = identifier.extract::<String>() else {
-            return conflict(py, bad);
-        };
-        let current = generations.call_method1("get", (&work, 0))?.extract::<i64>()?;
-        if current < generation
-            || step <= previous
-            || step >= current.saturating_add(1).saturating_mul(limit)
-            || event.getattr("checkpoint_id")?.ne(format!("{thread}:{step}"))?
-            || !seen.insert(id)
-        {
-            return conflict(py, bad);
-        }
-        let action =
-            api.call_method1("ConversationActionCall", (identifier, api.getattr("NAME")?, args))?;
-        let expected = api.call_method1("_saved", (spec, &action, step))?;
-        expected.set_item("work_id", &work)?;
-        if data.ne(&expected)? {
-            return conflict(py, "private draft persisted content differs");
-        }
-        previous = step;
-        generation = current;
-        if if latest { rev == n } else { requested.eq(step)? } {
-            let output = PyDict::new(py);
-            output.set_item("status", "verified")?;
-            output.set_item("contract", "EvaPrivateDraftSaved/v1")?;
-            output.set_item("revision", rev)?;
-            output.set_item("step_index", step)?;
-            output.set_item("work_id", work)?;
-            output.set_item("output_sha256", expected.get_item("output_sha256")?)?;
-            output.set_item("external_state_verified", false)?;
-            let kw = PyDict::new(py);
-            kw.set_item("binding", api.call_method1("_binding", (&action, &output))?)?;
-            receipt = Some(api.call_method("_Readback", (action, output), Some(&kw))?);
-        }
-    }
-    Ok((receipt, n, previous, call_id.extract::<&str>().is_ok_and(|s| seen.contains(s))))
 }

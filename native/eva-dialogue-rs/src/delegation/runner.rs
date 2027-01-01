@@ -114,15 +114,13 @@ fn delegation_budget(grant: &Obj<'_>, actual: &Obj<'_>, args: &Obj<'_>) -> PyRes
     }
     remaining.set_item("wall_seconds", args.get_item("remaining_wall_seconds")?)?;
     let rounds = if measured {
-        Some(grant.getattr("maximum_completed_model_responses")?.sub(actual.getattr("model_attempts")?)?)
+        Some(grant.getattr("maximum_completed_model_responses")?.sub(actual.getattr("model_attempts")?)?.extract()?)
     } else {
         None
     };
-    let projection = py
-        .import("eva.adapters.connectors.delegated_completion")?
-        .call_method1("completion_capacity", (&remaining, args.get_item("receipts")?, rounds))?;
+    let (completion, guidance) = crate::evidence::completion_capacity(&remaining, &args.get_item("receipts")?, rounds)?;
     let context = dict!(py,"measurement"=>measurement,"limits"=>limits,"used"=>used,"remaining"=>remaining);
-    context.call_method1("update", (projection.get_item(0)?,))?;
+    context.call_method1("update", (completion,))?;
     let clock = args.get_item("observed_at")?;
     if !clock.is_none() {
         if !aware(&clock)? {
@@ -133,7 +131,12 @@ fn delegation_budget(grant: &Obj<'_>, actual: &Obj<'_>, args: &Obj<'_>) -> PyRes
     }
     let body =
         py.import("json")?.call_method("dumps", (context,), Some(&dict!(py,"separators"=>(",",":"))))?;
-    Ok(format!("Resterend budget van deze poging (null = onbekend, deelmeting is onvolledig): {body} {}Elke modelcall betaalt eerdere context en toolresultaten opnieuw. Haal alleen noodzakelijke gegevens op. Reserveer een call voor het eindantwoord. wall_seconds bij responsstart omvat denken, uitvoering, opslaan, teruglezen en opleveren. Rond af zodra het bewijs volstaat. Sla geen controle over. Past essentieel werk niet, bewaar de voortgang zonder voltooiing te claimen of mandaat, deadline of budget te verruimen.",projection.get_item(1)?))
+    Ok(format!(
+        "Resterend budget van deze poging (null = onbekend): {body} {guidance}Elke call herhaalt context en resultaten. \
+         Lees alleen wat nodig is. Reserveer één call voor het antwoord. wall_seconds bij responsstart omvat alles \
+         tot oplevering. Rond af zodra het bewijs volstaat. Sla geen controle over. Past essentieel werk niet, \
+         bewaar voortgang als open binnen mandaat, deadline en budget."
+    ))
 }
 #[pyfunction]
 fn delegation_memory_scope<'p>(source: &Obj<'p>) -> PyResult<Dict<'p>> {

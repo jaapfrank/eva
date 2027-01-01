@@ -117,13 +117,13 @@ class PostgresConversationJournal(PostgresScopedRole):
             )
             return state, None
         except CheckpointConflict:
-            if replay:
-                # The checkpoint, ingress and reply must all belong to one checked snapshot.
-                state, events = self._timeline.load_with_events(thread_id)
-                _actions().journal_ingress(self, events, data, at)
-                return state, _actions().conversation_committed(turn, events)
-            events = self._timeline.events(thread_id)
-            _actions().journal_ingress(self, events, data, at)
+            # A reply is only valid in the same checked snapshot as its ingress.
+            state, events = (self._timeline.load_with_events(thread_id) if replay
+                             else (None, self._timeline.events(thread_id)))
+            native = _actions()
+            native.journal_ingress(self, events, data, at)
+            if state is not None:
+                return state, native.conversation_committed(turn, events)
             return self._timeline.load(thread_id), None
 
     def admit_household_ingress(self, turn: ConversationTurn, *, validate_current) -> ConversationTurn:
@@ -265,10 +265,9 @@ class PostgresConversationJournal(PostgresScopedRole):
         if outcome not in ("succeeded", "failed"):
             raise ValueError("model request outcome is invalid")
         # Recording already admitted work must remain possible after stop.
-        identity = self._stop_identity(turn.principal_id, turn.conversation_id, turn.message_id)
         thread_id = f"conversation-model:{request_id}"
         events = self._timeline.events(thread_id)
-        data = _actions().journal_result(events, identity, request_id, usage, outcome, local_stream_closed)
+        data = _actions().journal_result(events, turn, request_id, usage, outcome, local_stream_closed)
         if data is None:
             return
         state = self._timeline.load(thread_id)
@@ -288,14 +287,8 @@ class PostgresConversationJournal(PostgresScopedRole):
         """
         if not isinstance(style_mirror_sha256, str) or not _SHA256.fullmatch(style_mirror_sha256):
             raise ValueError('model style mirror digest is invalid')
-        identity = self._stop_identity(turn.principal_id, turn.conversation_id, turn.message_id)
         admission = self._timeline.events(f'conversation-model:{request_id}')
-        admitted = admission[0].payload.get("data") if admission else None
-        if (not admission or admission[0].event_type != 'CONVERSATION_MODEL_ADMITTED'
-                or not isinstance(admitted, dict) or admitted.get("request_id") != request_id
-                or any(admitted.get(k) != v for k, v in identity.items())):
-            raise ConversationConflict('model memory context has no matching admission')
-        data = {**identity, 'request_id': request_id, 'style_mirror_sha256': style_mirror_sha256}
+        data = _actions().journal_model_memory(admission, turn, request_id, style_mirror_sha256)
         thread = f'conversation-model-memory:{request_id}'
         existing = self._timeline.events(thread)
         if existing:
@@ -447,29 +440,22 @@ class PostgresConversationJournal(PostgresScopedRole):
     ) -> GroundedReply:
         state, events = self._timeline.load_with_events(self._thread_id(turn))
         existing = _actions().conversation_committed(turn, events)
-        if existing is not None:
-            self._require_same_reply(existing, reply)
-            return existing
-        try:
-            self._timeline.transition(
-                thread_id=state.thread_id,
-                expected_revision=state.revision,
-                checkpoint_id=f"conversation:{turn.message_id}:reply",
-                phase="reply_committed",
-                status="completed",
-                event_type="REPLY_COMMITTED",
-                occurred_at=self._timestamp(reply.generated_at),
-                data={**self._reply_data(turn, reply), **action_timing.reply_metadata(turn)},
-            )
-            return reply
-        except CheckpointConflict:
-            existing = self.committed_reply(turn)
-            if existing is None:
-                raise ConversationConflict(
-                    "conversation reply commit raced without a durable reply"
-                ) from None
-            self._require_same_reply(existing, reply)
-            return existing
+        if existing is None:
+            try:
+                self._timeline.transition(
+                    thread_id=state.thread_id,
+                    expected_revision=state.revision,
+                    checkpoint_id=f"conversation:{turn.message_id}:reply",
+                    phase="reply_committed",
+                    status="completed",
+                    event_type="REPLY_COMMITTED",
+                    occurred_at=self._timestamp(reply.generated_at),
+                    data={**self._reply_data(turn, reply), **action_timing.reply_metadata(turn)},
+                )
+                return reply
+            except CheckpointConflict:
+                existing = self.committed_reply(turn)
+        return self._require_same_reply(existing, reply)
 
     def committed_reply(self, turn: ConversationTurn) -> GroundedReply | None:
         return _actions().conversation_committed(turn, self._timeline.events(self._thread_id(turn)))
@@ -497,22 +483,13 @@ class PostgresConversationJournal(PostgresScopedRole):
     def _retain(self, turn: ConversationTurn, completed: CheckpointState, document_id: str,
                 reason: str | None) -> CheckpointState:
         """One conditional transition for retention and content-free quota refusals."""
-        data = _actions().journal_retention(turn, document_id, reason)
+        native = _actions()
+        data = native.journal_retention(turn, document_id, reason)
         suffix = "queued" if reason is None else "skipped"
         event_type = data["kind"].upper()
         thread_id = completed.thread_id
 
-        def recorded(*, raced: bool = False) -> bool:
-            for event in reversed(self._timeline.events(thread_id)):
-                if event.event_type == event_type:
-                    if isinstance(event.payload, dict) and event.payload.get("data") == data:
-                        return True
-                    if not raced:
-                        raise ConversationConflict("memory retention replay differs" if reason is None
-                                                   else "memory retention refusal replay differs")
-            return False
-
-        if recorded():
+        if native.journal_retained(self._timeline.events(thread_id), data, event_type, False):
             return self._timeline.load(thread_id)
         current = self._timeline.load(thread_id)
         try:
@@ -523,7 +500,7 @@ class PostgresConversationJournal(PostgresScopedRole):
                 occurred_at=self._timestamp(turn.occurred_at), data=data,
             )
         except CheckpointConflict:
-            if recorded(raced=True):
+            if native.journal_retained(self._timeline.events(thread_id), data, event_type, True):
                 return self._timeline.load(thread_id)
             operation = "commit" if reason is None else "refusal"
             raise ConversationConflict(f"memory retention {operation} raced without a matching event") from None
@@ -541,11 +518,8 @@ class PostgresConversationJournal(PostgresScopedRole):
         return _actions().conversation_journal_data(turn, reply)
 
     @staticmethod
-    def _require_same_reply(durable: GroundedReply, candidate: GroundedReply) -> None:
-        if durable != candidate:
-            raise ConversationConflict(
-                "conversation replay produced a different reply than the durable result"
-            )
+    def _require_same_reply(durable: GroundedReply | None, candidate: GroundedReply) -> GroundedReply:
+        return _actions().journal_reply_replay(durable, candidate)
 
     def recent(
         self,

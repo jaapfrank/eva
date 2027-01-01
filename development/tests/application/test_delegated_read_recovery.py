@@ -6,7 +6,8 @@ from types import SimpleNamespace
 import pytest
 
 from eva.adapters.connectors.delegated_completion import (
-    catalog_after_failed_read, completed_tool_evidence, failed_catalog_read_notice,
+    catalog_after_failed_read, completed_tool_evidence, completion_capacity, failed_catalog_read_notice,
+    recoverable_completion_context, recoverable_read_error, undispatched_native_status_refusal,
 )
 from eva.application.conversation import (
     ConversationActionCall as Call, ConversationReadAlreadyFailed,
@@ -36,6 +37,8 @@ def test_catalog_is_still_valid_for_inventory_but_not_for_failed_reads(name, arg
     progress = Receipt(Call("plan", "save_work_progress", {}), {"status": "verified"})
     other = Receipt(Call("different", "use_connector_tool", {"tool_id": "other"}), {"status": "verified"})
     assert completed_tool_evidence([catalog])
+    assert completed_tool_evidence((catalog,))
+    assert not completed_tool_evidence(iter([catalog]))
     assert not completed_tool_evidence([error, catalog])
     assert not completed_tool_evidence([other, error, progress, catalog, progress])
     assert completed_tool_evidence([error, catalog, other])
@@ -57,6 +60,61 @@ def test_failed_alternative_distinguishes_prior_findings_from_catalog_and_progre
     assert with_result and "deelresultaten zijn bewaard" in with_result
     assert failed_catalog_read_notice([*path, found]) is None
     assert failed_catalog_read_notice([found, other]) is None
+
+
+@pytest.mark.parametrize("source,status,expected", [
+    ("mcp_gateway_read_error", "failed", True),
+    ("mcp_gateway_read_error", "timed_out", False),
+    ("home_assistant_inventory_read_error", "timed_out", False),
+    ("home_assistant_api_read_error", "timed_out", True),
+    ("public_research_source_read_error", "failed", False),
+])
+def test_read_context_requires_exact_evidence_without_counting_as_work(source, status, expected):
+    receipt = failed(Call("failed", "use_connector_tool", {"tool_id": "first"}))
+    receipt.output["status"] = status
+    proof = receipt.output["proof"]["evidence"]
+    proof["source"] = source
+    assert recoverable_read_error(receipt) is expected
+    assert recoverable_completion_context(receipt) is expected
+    assert not undispatched_native_status_refusal(receipt)
+    assert not completed_tool_evidence([receipt])
+    proof["operation_kind"] = "effect"
+    assert not recoverable_completion_context(receipt)
+    proof["operation_kind"] = "read"
+    receipt.output["recoverable_read_error"] = 1
+    assert not recoverable_completion_context(receipt)
+
+
+def test_refused_status_preserves_result_but_catalog_does_not_close_a_failed_read():
+    result = Receipt(Call("first", "use_connector_tool", {"tool_id": "source"}), {"status": "verified"})
+    refused = Receipt(Call("status", "manage_connected_services", {"action": "status"}), {
+        "status": "failed", "recoverable_pre_dispatch_refusal": True,
+        "proof": {"evidence": {"operation_kind": "read", "source": "native_connector_status_pre_dispatch_refusal",
+                               "provider_execution": "not_started", "resume_binding": {"work_id": "task"}}},
+    })
+    catalog = Receipt(Call("list", "discover_connector_tools", {}), {"status": "verified"})
+    assert undispatched_native_status_refusal(refused)
+    assert not recoverable_read_error(refused)
+    assert completed_tool_evidence([result, refused])
+    assert not completed_tool_evidence([result, refused, catalog])
+    assert not completed_tool_evidence([result, failed(result.call), refused])
+    assert completed_tool_evidence([refused, catalog, result])
+
+
+def test_completion_capacity_only_uses_latest_verified_progress_and_reserves_reply():
+    remaining = {"model_runs": 6, "tool_calls": 5}
+
+    def progress(status, state):
+        return Receipt(Call("plan", "save_work_progress", {"steps": [{"state": state, "title": "private"}]}),
+                       {"status": status})
+
+    receipts = [progress("verified", "done"), progress("verified", "blocked"), progress("failed", "working")]
+    assert completion_capacity(remaining, receipts, None) == ({}, "")
+    data, guidance = completion_capacity(remaining, receipts, 2)
+    assert data == {"completion": {"action_turns_before_reply": 1, "open_steps": 1, "blocked_steps": 1,
+                                  "progress_update_needed": True, "spare_turns_after_check_and_progress": 0}}
+    assert "Reserveer één actie" in guidance and "private" not in repr((data, guidance))
+    assert completion_capacity(remaining, receipts, 0)[0]["completion"]["action_turns_before_reply"] == 0
 
 
 @pytest.mark.parametrize("alternative", ["available", "absent", "catalog_again", "second_read_failed", "exhausted"])
