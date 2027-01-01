@@ -30,7 +30,7 @@ fn invalid_build_checks(py: Python<'_>, call: &Obj<'_>) -> PyResult<bool> {
 }
 
 #[pyfunction]
-fn skill_followup_allowed<'p>(
+pub(crate) fn skill_followup_allowed<'p>(
     py: Python<'p>,
     receipts: &Obj<'p>,
     call: &Obj<'p>,

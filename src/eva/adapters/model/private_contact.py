@@ -34,10 +34,6 @@ def shared_tone(read_cached, scene: str = "guest") -> str:
     return f" {tone} " if tone else ""
 
 
-def spoken_message(text: str) -> str:
-    return native_text().contact_spoken(text)
-
-
 def conversation_prompt(turn) -> str:
     return native_text().contact_prompt(turn)
 

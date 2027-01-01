@@ -17,7 +17,7 @@ mod cron;
 #[path = "heartbeat.rs"]
 mod heartbeat;
 #[path = "sensory.rs"]
-mod sensory;
+pub(crate) mod sensory;
 #[path = "initiatives.rs"]
 mod initiatives;
 #[path = "history.rs"]
@@ -159,8 +159,7 @@ fn revalidate_once<'py>(py: Python<'py>, w: &Obj<'py>, now: &Obj<'py>) -> PyResu
     let mut stamp = now.clone();
     let checked = (|| -> PyResult<Option<Obj<'py>>> {
         let observation = claim.getattr("event")?;
-        let bounded = env.call_method1("_bounded_routine_decision", (&observation,))?;
-        if !bounded.is_none() {
+        if let Some(bounded) = sensory::routine_decision(py, &observation)? {
             store.call_method("complete", (&claim, &bounded), Some(&time))?;
             return Ok(Some(bounded.getattr("disposition")?));
         }

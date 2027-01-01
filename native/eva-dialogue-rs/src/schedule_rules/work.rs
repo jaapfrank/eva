@@ -15,7 +15,7 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
 }
 
 #[pyfunction]
-fn schedule_selector<'p>(value: &Obj<'p>) -> PyResult<Dict<'p>> {
+pub(crate) fn schedule_selector<'p>(value: &Obj<'p>) -> PyResult<Dict<'p>> {
     let bad = || fail("watch requires an action name and a pointer");
     let selection = value.cast::<PyDict>().map_err(|_| bad())?;
     if !exact(selection, &["action_name", "pointer"])? || !valid_text(&get(value, "action_name")?, 128)? {
@@ -135,7 +135,7 @@ fn scheduled_login_current<'p>(
 #[pyfunction]
 fn scheduled_login_key(turn: &Obj<'_>, service_id: &Obj<'_>) -> PyResult<String> {
     let py = turn.py();
-    if !py.import("eva.application.channel_routes")?.call_method1("private_text", (turn,))?.is_truthy()?
+    if !crate::authority::private_text(turn)?
         || !py
             .import("eva.application.background_execution")?
             .call_method1("background_execution_namespace", (turn,))?

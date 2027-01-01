@@ -135,15 +135,15 @@ pub(super) fn conversation_hintable<'p>(
         && config.len()? == 64
         && config.eq(get(admission, "request_tool_configuration_sha256")?)?
         && name.eq(admission.get_item("action_name")?)?
-        && !policy.call_method1("only_discovery", (receipt,))?.is_truthy()?
+        && !crate::work::only_discovery(receipt, &policy.getattr("CATALOG")?)?
         && get(&out, "status")?.eq("verified")?
         && get(&out, "durable")?.is(&yes)
         && !get(&out, "recoverable_read_error")?.is_truthy()?
         && !get(&out, "verification_conflict")?.is_truthy()?
-        && !policy.call_method1("negative_fields", (&out,))?.is_truthy()?
-        && !policy.call_method1("receipt_failures", (receipt,))?.is_truthy()?
+        && !crate::work::service_fields(&out)?.is_some_and(|fields| !fields.is_empty())
+        && crate::work::receipt_failures(receipt)?.is_empty()
         && observation.is_instance_of::<PyDict>()
-        && !policy.call_method1("negative_fields", (observation,))?.is_truthy()?
+        && !crate::work::service_fields(observation)?.is_some_and(|fields| !fields.is_empty())
         && !get(observation, "truncated")?.is_truthy()?
         && (get(observation, "ok")?.is(&yes) || get(observation, "success")?.is(&yes)))
 }

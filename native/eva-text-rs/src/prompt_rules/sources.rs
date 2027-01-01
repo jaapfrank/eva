@@ -148,7 +148,7 @@ fn history_line(message: &Obj<'_>, source_label: Option<usize>, compact: bool) -
         format!("{role}{label} [berichttijd UTC: {stamp}]")
     };
     let status = message.getattr("playback_status")?;
-    let mut content = message.getattr("text")?;
+    let content = message.getattr("text")?;
     if !status.is_none() {
         let description=match text(&status)?.as_str(){
             "completed" if compact => "afspelen voltooid",
@@ -165,10 +165,8 @@ fn history_line(message: &Obj<'_>, source_label: Option<usize>, compact: bool) -
             prefix += &format!(" [gegenereerd antwoord; {description}]");
         }
     } else if matches!(role.as_str(), "Gebruiker" | "Onbekende spreker" | "user") {
-        content = message
-            .py()
-            .import("eva.adapters.model.private_contact")?
-            .call_method1("spoken_message", (content,))?;
+        let spoken = crate::contact::contact_spoken(message.py(), content.extract()?)?;
+        return Ok(format!("{prefix}: {spoken}"));
     }
     Ok(format!("{prefix}: {}", text(&content)?))
 }

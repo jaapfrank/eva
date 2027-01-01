@@ -123,12 +123,12 @@ fn undispatched_native_status_refusal(receipt: &Obj<'_>) -> PyResult<bool> {
 }
 
 #[pyfunction]
-fn recoverable_read_error(receipt: &Obj<'_>) -> PyResult<bool> {
+pub(crate) fn recoverable_read_error(receipt: &Obj<'_>) -> PyResult<bool> {
     Ok(classify(receipt)? == Some(Recovery::Read))
 }
 
 #[pyfunction]
-fn recoverable_completion_context(receipt: &Obj<'_>) -> PyResult<bool> {
+pub(crate) fn recoverable_completion_context(receipt: &Obj<'_>) -> PyResult<bool> {
     Ok(classify(receipt)?.is_some())
 }
 

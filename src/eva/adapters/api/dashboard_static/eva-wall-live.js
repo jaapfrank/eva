@@ -7,16 +7,53 @@
     voice:rt?.selected_voice || rt?.voice || '',
     gemini:(rt?.selected_model || rt?.model || '').startsWith('gemini')
   });
-  // Once per armed page, never on a background snapshot or on a timer.
-  let prepared=false;
+  // The local worker expires after 15 minutes. Only input events can renew it.
+  let pending=false, nextStandby=0;
+  window.evaWallStandby=rt=>{
+    if (typeof document==='undefined' || document.visibilityState!=='visible' || !rt || rt.ready===false ||
+        typeof RTCPeerConnection!=='function' || !(window.evaNativeMic || window.navigator?.mediaDevices?.getUserMedia) ||
+        !/^gpt-realtime-2\.1(?:-mini)?$/.test(rt.selected_model || rt.model) || pending || Date.now()<nextStandby) return;
+    pending=true;
+    fetch('/internal/v1/appliance/living/realtime/standby',{
+      method:'POST', credentials:'same-origin', signal:window.AbortSignal?.timeout?.(10000)
+    }).then(r=>{nextStandby=Date.now()+(r.ok ? 14*60000 : 10000);},
+            ()=>{nextStandby=Date.now()+10000;}).finally(()=>{pending=false;});
+  };
+  // Only the first authorized snapshot may warm a native screen on load.
+  // This never arms a disabled microphone or runs on periodic updates.
+  window.evaWallBoot=rt=>{
+    if (window.evaNativeMic && rt?.ready) window.evaWallStandby(rt);
+  };
+  window.evaBindWallTalk=({idle,toggle})=>{
+    const button=$('eva-orb-btn');
+    button.addEventListener('pointerdown',event=>{
+      if (event.isPrimary && event.button===0) window.evaWallStandby(idle());
+    });
+    document.addEventListener('visibilitychange',()=>{
+      if (button.classList.contains('listening')) window.evaWallStandby(idle());
+    });
+    button.onclick=toggle;
+  };
+  window.evaBindWallStage=(embedded,session,bridge)=>{
+    const button=$('btn-open-3d-stage'), overlay=$('stage-live-overlay');
+    if (embedded) button.style.display='none';
+    button.onclick=event=>{
+      if (!session() && !window.EvaDisplayNative && !/EvaUnifiDisplay/i.test(navigator.userAgent || '')) return;
+      event.preventDefault();
+      const frame=$('stage-live-iframe');
+      if (frame && !frame.src) {
+        frame.onload=()=>bridge()?.pushState();
+        frame.src='/?kiosk=1&stage=1&embedded=1';
+      }
+      if (overlay) overlay.style.display='flex';
+      bridge()?.pushState();
+    };
+    $('stage-live-back').onclick=()=>{ if (overlay) overlay.style.display='none'; };
+  };
   window.evaWallInputState=(rt,active)=>{
     $('eva-orb-btn').classList.toggle('listening',active);
     $('wake-toggle-btn').classList.toggle('on',active);
-    if (!active || prepared || !rt || window.evaVoiceChoice(rt).gemini) return;
-    prepared=true;
-    fetch('/internal/v1/appliance/living/realtime/standby',{
-      method:'POST', credentials:'same-origin'
-    }).then(r=>{if (!r.ok) prepared=false;},()=>{prepared=false;});
+    if (active) window.evaWallStandby(rt);
   };
   // A cold tap has no wake pre-roll. Start the existing capture immediately,
   // then move to the audio thread only during overlapping startup silence.

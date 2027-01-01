@@ -264,21 +264,24 @@ def test_personal_and_continuity_questions_trigger_eager_recall_while_neutral_tu
 
 
 def test_projection_checks_each_chain_once_per_model_request(monkeypatch):
-    from eva.application import human_understanding as policy
+    from eva.contracts import canonical_json
 
     old = source("before", "2026-10-19T10:00:00Z", text="Outdated conclusion")
     new = source("after", "2026-10-20T10:00:00Z", previous=old, text="Current revision", outcome="refuted")
     memory = engine([old, new]).read_contact_context(query())
     validated = []
-    check = policy.validate_human_understanding_context
+    digest = canonical_json.canonical_sha256
 
-    def counted(context, *, source_ref, evidence_ref):
-        validated.append(source_ref)
-        return check(context, source_ref=source_ref, evidence_ref=evidence_ref)
+    def counted(value):
+        if isinstance(value, dict) and "interpretation" in value:
+            validated.append(value["interpretation"])
+        return digest(value)
 
-    monkeypatch.setattr(policy, "validate_human_understanding_context", counted)
+    # The validator hashes every record in each chain. The older record is
+    # present in both chains, the newer record only in the corrected chain.
+    monkeypatch.setattr(canonical_json, "canonical_sha256", counted)
     instructions = object.__new__(PydanticConversationModel)._instructions(IDENTITY, memory, ())
-    assert sorted(validated) == ["after", "before"]
+    assert sorted(validated) == ["Current revision", "Outdated conclusion", "Outdated conclusion"]
     assert instructions.count("Current revision") == 1 and "Outdated conclusion" not in instructions
 
 

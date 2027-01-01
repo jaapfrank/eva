@@ -350,9 +350,7 @@ fn readback<'p>(
                     }
                 }
             } else if pointer.eq("/state")? {
-                let entity =
-                    py.import("eva.providers.home_assistant_receipts")?.getattr("state_read_target")?.call1((args,))?;
-                if entity.is_truthy()? {
+                if let Some(entity) = crate::ha_receipts::ha_receipt_state_target(args)? {
                     let row = PyDict::new(py);
                     row.set_item("entity_id", entity)?;
                     row.set_item("state", decode.call1((raw,))?)?;

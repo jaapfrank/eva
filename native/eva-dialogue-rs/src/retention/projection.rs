@@ -1,6 +1,7 @@
 //! Eva owns the audience, request identity and proof policy. Hindsight owns
 //! the extraction model, API and storage; HTTP stays on the transport adapter.
 use super::*;
+use crate::continuity_rules::learning_reference;
 use pyo3::types::{PyInt, PyList};
 use std::collections::HashSet;
 const HS: &str = "eva.adapters.projection.hindsight";
@@ -548,9 +549,6 @@ fn retention_response<'p>(
         if get(&item, "type")?.eq("observation")? {
             let ids = item.get_item("source_fact_ids")?.unwrap_or_else(|| PyList::empty(py).into_any());
             let Ok(ids) = ids.cast::<PyList>() else { continue };
-            let human = py
-                .import("eva.application.human_understanding")?
-                .getattr("is_human_understanding_reference")?;
             let mut learning = 0;
             let mut identity: Option<(Obj<'p>, Obj<'p>)> = None;
             for id in ids.iter() {
@@ -566,7 +564,7 @@ fn retention_response<'p>(
                     continue;
                 }
                 let evidence = get(&info, "evidence_ref")?;
-                if human.call1((&evidence,))?.is_truthy()? {
+                if learning_reference(&evidence) {
                     let reference = get(&info, "source_ref")?;
                     if let Some((prev, proof)) = &identity {
                         if prev.ne(&reference)? || proof.ne(&evidence)? {

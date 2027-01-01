@@ -1,6 +1,7 @@
 //! Learning revisions are validated against one open, read-only snapshot.
 //! A newer invalid or erased revision blocks fallback to the old interpretation.
 use super::*;
+use crate::continuity_rules::{learning_limit, learning_reference};
 use pyo3::types::{PyList, PyTuple};
 use std::collections::{BTreeSet, HashMap, HashSet};
 const HUMAN: &str = "eva.application.human_understanding";
@@ -23,9 +24,7 @@ fn parse<'p>(py: Python<'p>, text: &Obj<'p>, evidence: &Obj<'p>) -> PyResult<Obj
 
 #[pyfunction]
 fn retention_successors<'p>(py: Python<'p>, rows: &Obj<'p>) -> PyResult<Bound<'p, PyDict>> {
-    let api = py.import(HUMAN)?;
-    let limit = api.getattr("MAX_LEARNING_RECORDS")?.extract::<usize>()? * 2;
-    let valid_ref = api.getattr("is_human_understanding_reference")?;
+    let limit = learning_limit(py)? * 2;
     let mut edges = Edges::new();
     for row in rows.try_iter()? {
         let row = row?;
@@ -61,7 +60,7 @@ fn retention_successors<'p>(py: Python<'p>, rows: &Obj<'p>) -> PyResult<Bound<'p
         let set = edges.entry((person, src, proof)).or_insert_with(|| Some(BTreeSet::new()));
         if let Some(refs) = set {
             if let Ok(source) = get(&value, "source_ref")?.extract::<String>() {
-                if valid_ref.call1((&ev,))?.is_truthy()? {
+                if learning_reference(&ev) {
                     refs.insert((source, ev.extract()?));
                     if refs.len() <= limit {
                         continue;
@@ -224,7 +223,7 @@ fn retention_learning<'p>(
     initial: &Obj<'p>,
     cache: &Obj<'p>,
 ) -> PyResult<Option<Bound<'p, PyDict>>> {
-    let limit = py.import(HUMAN)?.getattr("MAX_LEARNING_RECORDS")?.extract::<usize>()?;
+    let limit = learning_limit(py)?;
     let snapshot = Snapshot { owner, conn: connection, query, now, auth, edges, cache, limit };
     let Some(mut chain) = snapshot.chain(&start, Some(initial))? else { return Ok(None) };
     for _ in 0..limit {

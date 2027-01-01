@@ -109,19 +109,16 @@ fn initiative_project_choices<'p>(
         names.set_item(&key, (row.get_item("name")?, &key))?;
         terms.set_item(key, PyList::empty(py))?;
     }
-    let matcher = api.getattr("_matches")?;
-    let hit = matcher.call1((text, &names))?;
-    let direct = hit.get_item(0)?;
-    if direct.is_none() {
+    use crate::household::household_project_matches as matches;
+    let (Some(direct), rest) = matches(text.extract()?, names.as_any())? else {
         return Ok(empty);
-    }
-    if direct.is_truthy()? {
-        return Ok(direct);
+    };
+    if !direct.is_empty() {
+        return Ok(PySet::new(py, direct)?.into_any());
     }
     if explicit_only {
         return Ok(empty);
     }
-    let rest = hit.get_item(1)?;
     let search = |rule: &str| {
         api.getattr(rule)?
             .call_method1("search", (&rest,))?
@@ -152,12 +149,11 @@ fn initiative_project_choices<'p>(
             }
         }
     }
-    let related = matcher.call1((&rest, terms))?.get_item(0)?;
-    if related.is_none() {
+    let Some(related) = matches(&rest, terms.as_any())?.0 else {
         return Ok(empty);
-    }
-    if related.is_truthy()? {
-        return Ok(related);
+    };
+    if !related.is_empty() {
+        return Ok(PySet::new(py, related)?.into_any());
     }
     if !search("_CONTINUE")? {
         return Ok(empty);
@@ -180,12 +176,10 @@ fn initiative_project_choices<'p>(
         if skip(&content)? {
             return Ok(empty);
         }
-        let prior = matcher.call1((content, &names))?.get_item(0)?;
-        if prior.is_none() || prior.len()? > 1 {
-            return Ok(empty);
-        }
-        if prior.is_truthy()? {
-            return Ok(prior);
+        match matches(content.extract()?, names.as_any())?.0 {
+            Some(prior) if prior.len() == 1 => return Ok(PySet::new(py, prior)?.into_any()),
+            Some(prior) if prior.is_empty() => {}
+            _ => return Ok(empty),
         }
     }
     if selected.len() == 1 {

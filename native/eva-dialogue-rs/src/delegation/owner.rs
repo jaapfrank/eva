@@ -75,9 +75,10 @@ fn list<'p>(service: &Obj<'p>, limit: u8) -> PyResult<Obj<'p>> {
     service.getattr("store")?.call_method("list_owned", (), Some(kw.cast::<PyDict>()?))
 }
 fn context<'p>(jobs: Vec<Obj<'p>>, now: &Obj<'p>) -> PyResult<Obj<'p>> {
-    now.py()
-        .import("eva.application.work_context")?
-        .call_method1("work_context_metadata", (PyTuple::new(now.py(), jobs)?, now))
+    let py = now.py();
+    let cutoff = now.sub(py.import("datetime")?.call_method1("timedelta", (1,))?)?;
+    let rows = PyTuple::new(py, jobs)?;
+    Ok(crate::jobs::work_context_metadata(py, rows.as_any(), now, &cutoff)?.into_any())
 }
 #[pyfunction]
 fn delegation_active<'p>(service: &Obj<'p>, turn: &Obj<'p>) -> PyResult<Obj<'p>> {
@@ -408,10 +409,9 @@ fn delegation_view<'p>(
         d.set_item(k, work.getattr(k)?)?
     }
     let report = default_attr(work, "failure_report")?;
-    let checked =
-        py.import("eva.application.work_failure_notice")?.call_method1("checked_explanation", (work,))?;
-    let explanation = if checked.is_truthy()? {
-        checked
+    let checked = crate::work_completion::checked_explanation(work)?;
+    let explanation = if let Some(text) = checked.filter(|s| !s.is_empty()) {
+        PyString::new(py, &text).into_any()
     } else {
         py.import("eva.application.work_result_presentation")?.call_method1(
             "work_failure_description",

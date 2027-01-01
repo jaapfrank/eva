@@ -42,6 +42,12 @@ def prepare_standby(service) -> dict[str, bool]:
         paid = isinstance(config, Mapping) and config.get("allow_paid_audio_api") is True
         if not paid and not live_choice(state)["model"].startswith("gemini"):
             service._realtime_hub.warm_standby_async(lease, service.codex_auth_file, target_count=1)
+            from eva.operations.display_speech import configured
+            if configured():
+                # Load the installed recognizer asynchronously. No capture, audio
+                # or per-turn state until an admitted microphone actually connects.
+                from eva.operations.wall_task_audio import warm
+                warm(service)
     return {"ok": True}
 
 

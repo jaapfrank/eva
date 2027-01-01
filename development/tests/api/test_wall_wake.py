@@ -36,8 +36,11 @@ def display(tmp_path):
         yield client, service
 
 
-def test_wall_standby_uses_the_selected_transport_only(display):
+def test_wall_standby_uses_the_selected_transport_only(display, monkeypatch):
     _, service = display
+    local = Mock()
+    monkeypatch.setattr("eva.operations.display_speech.configured", lambda: True)
+    monkeypatch.setattr("eva.operations.wall_task_audio.warm", local)
     config: dict[str, object] = {"model": "gemini-live-1"}
     service._load_state = Mock(return_value={"realtime_voice": config})
     service.codex_auth_file.parent.mkdir(parents=True, exist_ok=True)
@@ -49,9 +52,14 @@ def test_wall_standby_uses_the_selected_transport_only(display):
     service.dry_run_apply = True
     service.prepare_voice_standby()
     service._realtime_hub.warm_standby_async.assert_not_called()
+    local.assert_not_called()
     service.dry_run_apply = False
     service.prepare_voice_standby()
     service._realtime_hub.warm_standby_async.assert_called_once()
+    local.assert_called_once_with(service)
+    monkeypatch.setattr("eva.operations.display_speech.configured", lambda: False)
+    service.prepare_voice_standby()
+    local.assert_called_once_with(service)
 
 
 def test_standby_is_paired_and_cannot_start_a_call_or_change_speaker(display):

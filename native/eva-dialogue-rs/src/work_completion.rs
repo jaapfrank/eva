@@ -20,7 +20,7 @@ fn field(work: &Obj<'_>, name: &str) -> PyResult<String> {
 }
 
 #[pyfunction]
-fn step_limit_notice(count: i64) -> String {
+pub(crate) fn step_limit_notice(count: i64) -> String {
     let previous = match count {
         0 => String::new(),
         1 => "Ik heb één eerdere terugmelding uit die reeks bewaard. ".into(),
@@ -63,7 +63,7 @@ fn explanation(work: &Obj<'_>, state: &str, code: &str) -> PyResult<Option<Strin
 }
 
 #[pyfunction]
-fn checked_explanation(work: &Obj<'_>) -> PyResult<Option<String>> {
+pub(crate) fn checked_explanation(work: &Obj<'_>) -> PyResult<Option<String>> {
     let reason = explanation(work, &field(work, "state")?, &field(work, "error_code")?)?;
     if let Some(text) = &reason {
         let api = work.py().import(API)?;
@@ -122,7 +122,7 @@ fn excerpt(report: &str, limit: usize) -> String {
 }
 
 #[pyfunction]
-fn delivery_outcome<'py>(work: &Obj<'py>, include_execution_check: bool) -> PyResult<Obj<'py>> {
+pub(crate) fn delivery_outcome<'py>(work: &Obj<'py>, include_execution_check: bool) -> PyResult<Obj<'py>> {
     let py = work.py();
     if !work.getattr("stop_requested_at")?.is_none() {
         return Ok(py.None().into_bound(py));

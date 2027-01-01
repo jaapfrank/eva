@@ -209,7 +209,7 @@ fn ha_receipt_state_args<'p>(py: Python<'p>, target: &str) -> PyResult<Bound<'p,
 }
 
 #[pyfunction]
-fn ha_receipt_state_target(args: &V<'_>) -> PyResult<Option<String>> {
+pub(crate) fn ha_receipt_state_target(args: &V<'_>) -> PyResult<Option<String>> {
     if !rest_get(args)? {
         return Ok(None);
     }

@@ -177,7 +177,7 @@ fn positive_number(s: &str) -> bool {
 }
 
 #[pyfunction]
-fn private_text(turn: &Obj<'_>) -> PyResult<bool> {
+pub(crate) fn private_text(turn: &Obj<'_>) -> PyResult<bool> {
     let audience = turn.getattr("audience")?;
     if !audience.getattr("kind")?.eq("private_person")?
         || !audience

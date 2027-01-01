@@ -266,7 +266,7 @@ fn digest(value: &Obj<'_>) -> bool {
 }
 
 #[pyfunction]
-fn attention_source_watch<'p>(value: &Obj<'p>, decided: &Obj<'p>, observed: &Obj<'p>) -> PyResult<Obj<'p>> {
+pub(crate) fn attention_source_watch<'p>(value: &Obj<'p>, decided: &Obj<'p>, observed: &Obj<'p>) -> PyResult<Obj<'p>> {
     let py = value.py();
     if !fields(value, &["source_event_id", "source_sha256", "selected_at", "binding"])? {
         return Err(invalid("attention source watch fields differ"));
@@ -303,7 +303,7 @@ fn attention_source_watch<'p>(value: &Obj<'p>, decided: &Obj<'p>, observed: &Obj
 }
 
 #[pyfunction]
-fn attention_reference<'p>(value: &Obj<'p>, prefix: &Obj<'p>) -> PyResult<Obj<'p>> {
+pub(crate) fn attention_reference<'p>(value: &Obj<'p>, prefix: &Obj<'p>) -> PyResult<Obj<'p>> {
     let py = value.py();
     if !fields(value, &["source_thread_id", "source_event_id", "source_decision_sequence",
         "source_decision_sha256", "source_occurred_at", "origin_thread_id", "origin_occurred_at",

@@ -172,10 +172,13 @@ fn sensor_decision<'p>(store:&Obj<'p>,claim:&Obj<'p>,requested:&Obj<'p>,now:&Obj
     }
     let mut cache=py.None().into_bound(py);
     if !private && binding.is_none(){
-        let key=py.import("eva.application.free_will")?.call_method1("passive_sensory_state_key",(&event,))?;
-        if !key.is_none(){
-            data.set_item("state_digest",key.get_item(1)?)?;
-            if decision.getattr("disposition")?.eq("silence")? && !decision.getattr("provider")?.eq("eva:proactive-cooldown")?{cache=key;}
+        if let Some((entity, digest)) = crate::runtime_tasks::sensory::state_key(py, &event)? {
+            data.set_item("state_digest", &digest)?;
+            if decision.getattr("disposition")?.eq("silence")?
+                && !decision.getattr("provider")?.eq("eva:proactive-cooldown")?
+            {
+                cache = (entity, digest).into_pyobject(py)?.into_any();
+            }
         }
     }
     let (single,ids)=evidence::sensor_entities(&event)?;

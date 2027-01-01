@@ -185,9 +185,7 @@ fn delegation_document_binding(doc: &Obj<'_>) -> PyResult<String> {
     )?;
     data.set_item(
         "audience",
-        doc.py()
-            .import("eva.application.memory_audience")?
-            .call_method1("memory_audience_to_wire", (doc.getattr("audience")?,))?,
+        crate::retention::retention_audience_wire(&doc.getattr("audience")?)?,
     )?;
     canonical(&data)
 }

@@ -171,7 +171,7 @@ fn possible_reuse(texts:&Obj<'_>, query_text:Option<&str>) -> PyResult<bool> {
 }
 
 #[pyfunction]
-fn preference_hint(q:&Obj<'_>, rows:Vec<Obj<'_>>, principals:&Obj<'_>) -> PyResult<Option<String>> {
+pub(crate) fn preference_hint(q:&Obj<'_>, rows:Vec<Obj<'_>>, principals:&Obj<'_>) -> PyResult<Option<String>> {
     if !eligible_query(q)? { return Ok(None); }
     let py = q.py();
     let raw = attr(q,"query_text")?;
@@ -242,7 +242,7 @@ pub(super) fn unavailable_preference(text:&Obj<'_>, record:&Obj<'_>) -> PyResult
 }
 
 #[pyfunction]
-fn without_local_adjustments<'p>(sources:&Obj<'p>) -> PyResult<Obj<'p>> {
+pub(crate) fn without_local_adjustments<'p>(sources:&Obj<'p>) -> PyResult<Obj<'p>> {
     let py = sources.py();
     let blocked = PySet::empty(py)?;
     let mut entries = Vec::new();

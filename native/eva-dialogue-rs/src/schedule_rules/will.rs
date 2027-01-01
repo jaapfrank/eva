@@ -1,5 +1,6 @@
 //! Host evidence, typed decisions and private initiative adoption.
 use super::*;
+use crate::continuity_rules::learning_feedback;
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     expose!(m, will_proposal, will_adoption, will_lineage, will_decision, will_recorded_context)
 }
@@ -120,8 +121,7 @@ fn will_decision(decision: &Obj<'_>) -> PyResult<()> {
     }
     let feedback = decision.getattr("feedback_application")?;
     if !feedback.is_none() {
-        py.import("eva.application.human_understanding")?
-            .call_method1("validate_feedback_application", (feedback,))?;
+        learning_feedback(&feedback, &py.None().into_bound(py))?;
     }
     let memory = decision.getattr("memory_search_context")?;
     if !memory.is_none() && (!memory.is_instance_of::<PyDict>() || canonical(&memory)?.len()? > 8192) {

@@ -87,7 +87,7 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
 /// Exactly one open step may change. Existing blockers must survive intact.
 #[pyfunction(signature = (before, steps, blocked_only=false))]
-fn progress_advances(before: &Dict<'_>, steps: &Obj<'_>, blocked_only: bool) -> PyResult<bool> {
+pub(crate) fn progress_advances(before: &Dict<'_>, steps: &Obj<'_>, blocked_only: bool) -> PyResult<bool> {
     if before.len() != steps.len()? {
         return Ok(false);
     }
@@ -127,7 +127,7 @@ fn progress_advances(before: &Dict<'_>, steps: &Obj<'_>, blocked_only: bool) -> 
 
 /// None means no assertion, an empty tuple means success. Explicit failure wins.
 #[pyfunction]
-fn service_fields<'p>(data: &Obj<'p>) -> PyResult<Option<Bound<'p, PyTuple>>> {
+pub(crate) fn service_fields<'p>(data: &Obj<'p>) -> PyResult<Option<Bound<'p, PyTuple>>> {
     let Ok(data) = data.cast::<PyDict>() else {
         return Ok(None);
     };
@@ -212,7 +212,7 @@ pub(super) fn receipt_failures<'p>(receipt: &Obj<'p>) -> PyResult<Bound<'p, PyTu
 }
 
 #[pyfunction]
-fn only_discovery(receipt: &Obj<'_>, catalog: &Obj<'_>) -> PyResult<bool> {
+pub(crate) fn only_discovery(receipt: &Obj<'_>, catalog: &Obj<'_>) -> PyResult<bool> {
     let call = receipt.getattr("call")?;
     let name = call.getattr("name")?;
     let args = call.getattr("arguments")?;
@@ -762,15 +762,9 @@ fn work_effect<'p>(work: &Obj<'p>) -> PyResult<Option<Dict<'p>>> {
 }
 
 fn explanation(work: &Obj<'_>, fallback: &str) -> PyResult<String> {
-    let value = work
-        .py()
-        .import("eva.application.work_failure_notice")?
-        .call_method1("checked_explanation", (work,))?;
-    if value.is_truthy()? {
-        value.extract()
-    } else {
-        Ok(fallback.to_owned())
-    }
+    Ok(crate::work_completion::checked_explanation(work)?
+        .filter(|text| !text.is_empty())
+        .unwrap_or_else(|| fallback.to_owned()))
 }
 
 fn card_state(

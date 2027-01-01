@@ -18,7 +18,8 @@ def test_original_task_times_survive_metadata_and_conversation_projection():
     for value in ['2026-10-15T12:00:00Z','2026-10-16T10:00:00Z','2026-10-16T13:00:00+00:00']:
         assert value in text
     assert 'list_delegated_work' in text and 'get_delegated_work' in text
-    assert 'not proof of completion' in text
+    assert 'Aanmaak, wijziging, afronding en bezorging zijn verschillend' in text
+    assert 'met het echte work_id vóór je de inhoud bespreekt' in text
 
 
 def test_failed_task_update_is_not_completion_and_old_work_not_recent():
@@ -40,7 +41,7 @@ def test_household_listing_retains_dates_without_result_content(monkeypatch):
     import eva.bootstrap.household_work as module
     monkeypatch.setattr(module,"PostgresConversationJournal",lambda *args:SimpleNamespace(
         admit_household_ingress=lambda turn,**kwargs:turn))
-    service.server=SimpleNamespace(conversation_scope=None)
+    service.server=SimpleNamespace(conversation_scope=None, authority=SimpleNamespace(policy=SimpleNamespace(devices=())))
     service._delivery_only=False
     service.current=lambda *args:None
     service.validate_authority=lambda turn:None

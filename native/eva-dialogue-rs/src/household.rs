@@ -29,6 +29,7 @@ mod context;
 mod continuity;
 mod facts;
 mod family;
+pub(crate) use family::household_project_matches;
 pub(super) use facts::resident_answer;
 mod home;
 mod members;

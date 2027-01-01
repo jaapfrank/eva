@@ -158,6 +158,7 @@ mod learning;
 mod recall;
 pub(crate) use recall::append_recalled;
 mod audience;
+pub(crate) use audience::retention_audience_wire;
 mod documents;
 mod audit;
 mod worker;

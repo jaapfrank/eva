@@ -109,11 +109,8 @@ fn shared_attention<'p>(
     stamps.call_method1("require_utc_second", (now, "attention review"))?;
     window(api, now)?;
     let key = prefix(binding)?;
-    py.import("eva.application.resident_attention")?.call_method(
-        "validate_attention_reference",
-        (reference,),
-        Some(&record!(py,"prefix"=>format!("sensory:{key}"))),
-    )?;
+    let source_prefix = PyString::new(py, &format!("sensory:{key}"));
+    crate::attention::attention_reference(reference, source_prefix.as_any())?;
     if stamps.call_method1("parse_utc_timestamp", (reference.get_item("effective_at")?,))?.gt(now)? {
         return Err(bad("household attention is not due"));
     }

@@ -1,10 +1,12 @@
 //! On every cache hit, re-authorize all contributors to derived observations.
 //! Keep original host evidence separate from provisional model interpretations.
 use super::*;
+use crate::continuity_rules::{
+    current_learning_chain, learning_id, learning_limit, preference_hint, without_local_adjustments,
+};
 use pyo3::types::{PyList, PyTuple};
 use std::collections::{BTreeSet, HashMap, HashSet};
 const HS: &str = "eva.adapters.projection.hindsight";
-const HUMAN: &str = "eva.application.human_understanding";
 type Ref = (String, String, String);
 type Sources<'p> = HashMap<Ref, Obj<'p>>;
 fn reference(row: &Obj<'_>) -> PyResult<Ref> {
@@ -41,19 +43,15 @@ fn contributions(items: &Obj<'_>, primary: &Ref) -> PyResult<Vec<Ref>> {
     Ok(refs)
 }
 
-struct Learning<'p> {
-    api: Bound<'p, PyModule>,
+struct Learning {
     limit: usize,
     used: HashSet<Ref>,
     records: HashSet<Ref>,
 }
-impl<'p> Learning<'p> {
-    fn is(&self, key: &Ref) -> PyResult<bool> {
-        self.api.call_method1("is_human_understanding_reference", (&key.2,))?.is_truthy()
-    }
-    fn value(&mut self, key: &Ref, source: &Obj<'p>) -> PyResult<Option<Bound<'p, PyDict>>> {
+impl Learning {
+    fn value<'p>(&mut self, key: &Ref, source: &Obj<'p>) -> PyResult<Option<Bound<'p, PyDict>>> {
         let py = source.py();
-        let context = match self.api.call_method1("current_learning_chain", (triple(py, key)?, source)) {
+        let context = match current_learning_chain(triple(py, key)?.as_any(), source, self.limit) {
             Ok(context) => context,
             Err(e)
                 if e.is_instance_of::<pyo3::exceptions::PyValueError>(py)
@@ -101,11 +99,10 @@ fn resolve<'p>(
     owner: &Obj<'p>,
     query: &Obj<'p>,
     refs: &[Ref],
-    learning: &Learning<'p>,
+    learning: &Learning,
 ) -> PyResult<(Sources<'p>, Obj<'p>, Obj<'p>)> {
     let py = query.py();
     let api = py.import(HS)?;
-    let feedback = py.import("eva.application.preference_feedback")?;
     let request = PyTuple::new(py, refs.iter().map(|r| (&r.0, &r.1, &r.2)))?;
     let resolved = owner.call_method1("_private_source_resolver", (query, request))?;
     let bundled = resolved.is_instance(&api.getattr("PrivateSources")?)?;
@@ -114,10 +111,10 @@ fn resolve<'p>(
     let principals = owner.call_method1("_private_recall_principals", (query,))?;
     let mut count = 0;
     let mut available = HashMap::new();
-    for row in feedback.call_method1("without_local_adjustments", (items,))?.try_iter()? {
+    for row in without_local_adjustments(&items)?.try_iter()? {
         let row = row?;
         let key = reference(&row)?;
-        if !learning.is(&key)? {
+        if !learning_id(&key.2) {
             count += 1;
             valid(count <= 3 && refs.contains(&key), "original source scope differs")?;
         }
@@ -150,7 +147,8 @@ fn resolve<'p>(
         available.insert(key, row);
     }
     let hint = if bundled {
-        feedback.call_method1("preference_hint", (query, resolved.getattr("exchanges")?, &principals))?
+        let rows = resolved.getattr("exchanges")?.extract()?;
+        preference_hint(query, rows, &principals)?.into_pyobject(py)?.into_any()
     } else {
         py.None().into_bound(py)
     };
@@ -169,10 +167,8 @@ pub(super) fn current_sources<'p>(
     checked: &mut Option<Obj<'p>>,
 ) -> PyResult<(Obj<'p>, Bound<'p, PyTuple>, Obj<'p>)> {
     let api = py.import(HS)?;
-    let human = py.import(HUMAN)?;
     let mut learning = Learning {
-        limit: human.getattr("MAX_LEARNING_RECORDS")?.extract()?,
-        api: human,
+        limit: learning_limit(py)?,
         used: HashSet::new(),
         records: HashSet::new(),
     };
@@ -207,7 +203,7 @@ pub(super) fn current_sources<'p>(
             original("source_ref")?,
             original("evidence_ref")?,
         );
-        let learned = learning.is(&key)?;
+        let learned = learning_id(&key.2);
         let observation = if fact.getattr("predicate")?.eq("memory.observation")? && !learned {
             Some(contributions(&get(&data, "observation_source_refs")?, &key)?)
         } else {
@@ -298,7 +294,7 @@ pub(super) fn current_sources<'p>(
     }
     let mut remaining = vec![];
     for (key, source) in &sources {
-        if !consumed.contains(key) && learning.is(key)? {
+        if !consumed.contains(key) && learning_id(&key.2) {
             remaining.push((source.get_item("occurred_at")?.extract::<String>()?, key));
         }
     }

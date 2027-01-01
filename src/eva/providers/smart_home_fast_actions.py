@@ -92,10 +92,6 @@ def _sanitize_source_label(raw_name: str, entity_id: str) -> str:
     return engine().ha_source_label(raw_name, entity_id)
 
 
-def _safe_summary(row: dict[str, Any]) -> dict[str, Any]:
-    return engine().ha_summary(row)
-
-
 class SmartHomeFastActions:
     """Single-step foreground smart-home read & control backed by existing HA authority."""
 

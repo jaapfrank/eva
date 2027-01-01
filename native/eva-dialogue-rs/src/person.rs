@@ -1,6 +1,7 @@
 //! Request-local, source-bound projection. Resolve all corrections before applying the
 //! byte limit, retaining neither memory objects nor private source text after the turn.
 use super::Obj;
+use crate::continuity_rules::{learning_context, learning_entry, learning_limit, learning_timestamp};
 use pyo3::exceptions::{PyKeyError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PySet, PyString};
@@ -18,11 +19,10 @@ fn get<'p>(d: &Obj<'p>, key: &str) -> PyResult<Obj<'p>> {
     d.call_method1("get", (key,))
 }
 
-fn learning_heads<'p>(facts: &Obj<'p>) -> PyResult<(Dict<'p>, Bound<'p, PySet>)> {
+fn learning_heads<'p>(facts: &Obj<'p>, limit: usize) -> PyResult<(Dict<'p>, Bound<'p, PySet>)> {
     let py = facts.py();
     let heads = PyDict::new(py);
     let replaced = PySet::empty(py)?;
-    let validate = py.import(API)?.getattr("validate_human_understanding_context")?;
     for (i, fact) in facts.try_iter()?.enumerate() {
         let fact = fact?;
         let value = fact.getattr("value")?;
@@ -31,11 +31,10 @@ fn learning_heads<'p>(facts: &Obj<'p>) -> PyResult<(Dict<'p>, Bound<'p, PySet>)>
         if chain.is_none() { continue; }
         let origin = value.call_method1("get", ("reference_provenance", PyDict::new(py)))?;
         if !origin.is_instance_of::<PyDict>() { continue; }
-        let kw = PyDict::new(py);
-        for k in ["source_ref", "evidence_ref"] {
-            kw.set_item(k, origin.call_method1("get", (k, fact.getattr(k)?))?)?;
-        }
-        let checked = match validate.call((chain,), Some(&kw)) {
+        let reference = |key: &str| origin.call_method1("get", (key, fact.getattr(key)?));
+        let source = reference("source_ref")?;
+        let evidence = reference("evidence_ref")?;
+        let checked = match learning_context(&chain, &source, &evidence, limit) {
             Ok(valid) => valid,
             Err(e) if e.is_instance_of::<PyValueError>(py) || e.is_instance_of::<PyTypeError>(py)
                 || e.is_instance_of::<PyKeyError>(py) => continue,
@@ -67,7 +66,8 @@ fn excluded<'p>(facts: &Obj<'p>, entries: &Obj<'p>, heads: &Dict<'p>,
 #[pyfunction]
 fn person_context_fact_ids<'p>(memory: &Obj<'p>, context: &Obj<'p>) -> PyResult<Bound<'p, PySet>> {
     let facts = memory.getattr("confirmed_facts")?;
-    let (heads, replaced) = learning_heads(&facts)?;
+    let limit = learning_limit(memory.py())?;
+    let (heads, replaced) = learning_heads(&facts, limit)?;
     excluded(&facts, &context.get_item("entries")?, &heads, &replaced)
 }
 
@@ -90,8 +90,8 @@ fn observed_sources<'p>(value: &Obj<'p>, now: &Obj<'p>) -> PyResult<Option<Bound
             if !field.is_instance_of::<PyString>() || !field.eq(get(&r, k)?)? { return Ok(None); }
             row.set_item(k, field)?;
         }
-        let time = match api.call_method1("_timestamp", (get(&s, "occurred_at")?,)) {
-            Ok(time) if time.le(now)? => time,
+        let time = match learning_timestamp(&get(&s, "occurred_at")?) {
+            Ok(time) if now.ge(&time)? => time,
             Ok(_) => return Ok(None),
             Err(e) if e.is_instance_of::<PyValueError>(py) => return Ok(None),
             Err(e) => return Err(e),
@@ -122,7 +122,8 @@ fn person_projection<'p>(memory: &Obj<'p>, maximum_bytes: &Obj<'p>) -> PyResult<
     let facts = memory.getattr("confirmed_facts")?;
     let recall = memory.getattr("recall")?;
     let now = recall.getattr("requested_valid_at")?;
-    let (heads, replaced) = learning_heads(&facts)?;
+    let limit = learning_limit(memory.py())?;
+    let (heads, replaced) = learning_heads(&facts, limit)?;
     let seen = PySet::empty(py)?;
     let entries = PyList::empty(py);
     let context = PyDict::new(py);
@@ -133,7 +134,6 @@ fn person_projection<'p>(memory: &Obj<'p>, maximum_bytes: &Obj<'p>) -> PyResult<
     context.set_item("is_execution_permission", false)?;
     context.set_item("entries", &entries)?;
     context.set_item("omitted_by_limit", 0)?;
-    let limit: usize = api.getattr("MAX_LEARNING_RECORDS")?.extract()?;
     let encode = api.getattr("canonical_json_bytes")?;
     let mut omitted = 0usize;
     let mut size = None;
@@ -144,7 +144,7 @@ fn person_projection<'p>(memory: &Obj<'p>, maximum_bytes: &Obj<'p>) -> PyResult<
         let (key, entry) = if let Some(key) = heads.get_item(i)? {
             if replaced.contains(&key)? { continue; }
             let head = value.get_item("learning_context")?.get_item("records")?.get_item(0)?;
-            (key, api.call_method1("_learning_entry", (&fact, head, &now))?)
+            (key, learning_entry(&fact, &head, &now)?)
         } else if get(&value, "learning_context")?.is_none() && fact.getattr("predicate")?.eq("memory.observation")? {
             let Some(sources) = observed_sources(&value, &now)? else { continue; };
             let id = fact.getattr("fact_id")?;

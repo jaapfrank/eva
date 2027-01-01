@@ -92,24 +92,26 @@ def test_contact_reuses_only_the_current_post_source_check(monkeypatch, extra):
         assert calls.index("source") < calls.index("binding", 1)
 
 
-def test_revocation_during_source_read_discards_contact(monkeypatch):
-    from eva.application import preference_feedback
+def test_revocation_during_source_read_discards_contact():
+    from eva.application.preference_feedback import PrivateSources, preference_hint
+    from tests.application.test_preference_feedback import history, query
 
-    query = _query()
+    request = query()
+    rows = history()
+    assert preference_hint(request, rows, (request.principal_id,))
     linked = True
 
     def sources(*_):
         nonlocal linked
         linked = False
-        return preference_feedback.PrivateSources((), ())
+        return PrivateSources((), rows)
 
-    monkeypatch.setattr(preference_feedback, "preference_hint", lambda *_: "private hint")
     memory = HindsightMemoryEngine(
         HindsightProjectionConfig("http://memory.local"),
         private_alias_resolver=lambda _: ("alias",) if linked else (),
         private_source_resolver=sources,
     )
-    assert memory.read_contact_context(query) == memory._empty_presence(query)
+    assert memory.read_contact_context(request) == memory._empty_presence(request)
     assert not linked
 
 

@@ -3,7 +3,6 @@
 use super::*;
 const EXTERNAL: &str = "eva.adapters.postgres.external_conversation_tools";
 const LEARNING: &str = "eva.application.outcome_learning";
-const NOTICE: &str = "eva.application.work_failure_notice";
 const JOURNAL: &str = "eva.adapters.postgres.connector_results";
 fn identify(py: Python<'_>) -> PyResult<Obj<'_>> {
     py.import(EXTERNAL)?.getattr("PostgresExternalConversationTools")?.getattr("_historical_operation_id")
@@ -476,7 +475,8 @@ fn delegation_refusal<'p>(
     {
         return Ok(None);
     }
-    Ok(Some(py.import(NOTICE)?.call_method1("step_limit_notice", (index,))?))
+    let message = crate::work_completion::step_limit_notice(index.extract()?);
+    Ok(Some(PyString::new(py, &message).into_any()))
 }
 #[pyfunction]
 fn delegation_services<'p>(spec: &Obj<'p>) -> PyResult<(Obj<'p>, Dict<'p>, Vec<String>)> {

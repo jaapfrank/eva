@@ -1898,6 +1898,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       showEvaReply('De spraakinstelling wordt nog geladen.'); return;
     }
     const choice=window.evaVoiceChoice?.(snapshot.realtime_voice) || {};
+    if (!wokenByVoice) window.evaWallStandby?.(snapshot.realtime_voice);
     const gemini=choice.gemini;
     if (typeof RTCPeerConnection !== 'function') {
       showEvaReply('WebRTC wordt niet ondersteund op deze browser.'); return;
@@ -2507,6 +2508,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
   async function startWakeWordSentinel() {
     if (wallSuspended || wakeCtx || wakeStarting || wallLiveOpening || wallLiveSession || !wakeEnabled) return;
     if (window.evaNativeMic) return window.evaNativeMic.arm(() => handleWallWakeTrigger(''), ok => {
+      if (wallSuspended || !wakeEnabled || wallLiveOpening || wallLiveSession) return;
       window.evaWallInputState?.(snapshot?.realtime_voice, ok);
       $('eva-voice-status').textContent = ok ? '👂 “Hé Eva” luistert via Android' : 'Microfoon niet beschikbaar. Ik probeer opnieuw.';
     });
@@ -2666,36 +2668,17 @@ WALL_DASHBOARD_HTML = """<!doctype html>
   };
   window.addEventListener('pagehide', window.pauseEvaWallAudio);
   window.addEventListener('pageshow', event => { if (event.persisted) window.resumeEvaWallAudio(); });
-  $('btn-open-3d-stage').onclick = (ev) => {
-    if (wallLiveSession || window.EvaDisplayNative || /EvaUnifiDisplay/i.test(navigator.userAgent || '')) {
-      ev.preventDefault();
-      const ov = $('stage-live-overlay');
-      const ifr = $('stage-live-iframe');
-      if (ifr && !ifr.src) {
-        ifr.onload = () => { if (voiceBridge) voiceBridge.pushState(); };
-        ifr.src = '/?kiosk=1&stage=1&embedded=1';
-      }
-      if (ov) ov.style.display = 'flex';
-      if (voiceBridge) voiceBridge.pushState();
-    }
-  };
-  $('stage-live-back').onclick = () => {
-    const ov = $('stage-live-overlay');
-    if (ov) ov.style.display = 'none';
-  };
-  if (isEmbeddedWall) {
-    $('btn-open-3d-stage').style.display = 'none';
-  }
+  window.evaBindWallStage?.(isEmbeddedWall, () => wallLiveSession, () => voiceBridge);
 
   window.bindEvaTap?.($('eva-orb-btn'), () => !isEmbeddedWall && !wallLiveSession && !wallLiveOpening && wakeEnabled && Boolean(wakeNodes));
-  $('eva-orb-btn').onclick = () => {
-    if (isEmbeddedWall) { if (voiceBridge) voiceBridge.requestToggle(); return; }
-    if (wallLiveSession) {
-      stopWallLiveCall();
-      return;
+  window.evaBindWallTalk?.({
+    idle: () => !isEmbeddedWall && !wallSuspended && !wallLiveOpening && !wallLiveSession && snapshot?.realtime_voice,
+    toggle: () => {
+      if (isEmbeddedWall) return voiceBridge?.requestToggle();
+      if (wallLiveSession) return stopWallLiveCall();
+      return startWallLiveCall({ wokenByVoice: false });
     }
-    startWallLiveCall({ wokenByVoice: false });
-  };
+  });
 
   $('wake-toggle-btn').onclick = () => {
     wakeEnabled = !wakeEnabled;
@@ -2874,7 +2857,11 @@ WALL_DASHBOARD_HTML = """<!doctype html>
   };
   /* Boot */
   updateClock(); setInterval(updateClock, 1000);
-  fetchSnapshot(false, true).then(() => { wakeEnabled = !isEmbeddedWall && snapshot?.config?.wake_word_enabled !== false; if (wakeEnabled) startWakeWordSentinel(); });
+  fetchSnapshot(false, true).then(() => {
+    wakeEnabled = !isEmbeddedWall && snapshot?.config?.wake_word_enabled !== false;
+    if (!isEmbeddedWall && !wallSuspended) window.evaWallBoot?.(snapshot?.realtime_voice);
+    if (wakeEnabled) startWakeWordSentinel();
+  });
   setInterval(() => { if (!liveWorkFastPollTimer) fetchSnapshot(true, true); }, 8000);
 })();
 </script>
