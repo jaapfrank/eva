@@ -203,12 +203,15 @@ fn review_choice(mode: &Obj<'_>, args: &Obj<'_>, contact: bool) -> PyResult<bool
 // Both private reviews require a silent decision or a permitted urgency-one
 // message. A result notice must be nonblank. An exchange has a length limit.
 fn response_allowed(args: &Obj<'_>, contact: bool, exchange: bool) -> PyResult<bool> {
-    let expression = args.get_item("expression")?;
     let urgency = args.get_item("urgency")?;
     if args.get_item("disposition")?.eq("silence")? {
-        return Ok(urgency.eq(0)? && expression.is_none());
+        return Ok(urgency.eq(0)? && args.get_item("expression")?.is_none());
     }
-    if !contact || !urgency.eq(1)? || !expression.is_instance_of::<PyString>() {
+    if !contact || !urgency.eq(1)? {
+        return Ok(false);
+    }
+    let expression = args.get_item("expression")?;
+    if !expression.is_instance_of::<PyString>() {
         return Ok(false);
     }
     if exchange {

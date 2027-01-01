@@ -41,10 +41,11 @@ const DIGITAL: &str = "eva.contracts.delegated_digital_work";
 /// UTF-16 units. Split only at a UTF-8 character boundary, with room to spare.
 #[pyfunction]
 fn work_delivery_parts<'p>(py: Python<'p>, work_id: &str, output: &str) -> PyResult<Bound<'p, PyTuple>> {
-    if output.trim().is_empty() || output.len() > 65_536 {
+    let blank = |s: &str| s.chars().all(|c| c.is_whitespace() || matches!(c, '\u{1c}'..='\u{1f}'));
+    if output.len() > 65_536 || blank(output) {
         return Err(PyValueError::new_err("saved result is outside its contract"));
     }
-    if work_id.trim().is_empty() || work_id.chars().count() > 240 {
+    if work_id.chars().count() > 240 || blank(work_id) {
         return Err(PyValueError::new_err("work identity is outside its contract"));
     }
     let mut parts = Vec::new();

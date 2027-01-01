@@ -339,10 +339,11 @@ fn api_stream_line<'p>(kind: &str, value: &Obj<'p>) -> PyResult<Bound<'p, PyByte
 #[pyfunction]
 fn api_read_reply<'p>(
     lines: &Obj<'p>, replace_invalid_utf8: bool,
-) -> PyResult<(String, Obj<'p>, bool, Obj<'p>)> {
+) -> PyResult<(Obj<'p>, Obj<'p>, bool, Obj<'p>)> {
     let py = lines.py();
     let loads = py.import("json")?.getattr("loads")?;
     let default = PyString::new(py, "actief");
+    let empty = PyString::new(py, "").into_any();
     for line in lines.try_iter()? {
         let line = line?;
         let decoded = if replace_invalid_utf8 {
@@ -358,19 +359,19 @@ fn api_read_reply<'p>(
         let Ok(record) = row.cast::<PyDict>() else { continue };
         let Some(contract) = record.get_item("contract")? else { continue };
         if contract.eq("EvaTextStreamError/v1")? {
-            return Ok((String::new(), default.into_any(), true,
+            return Ok((empty, default.into_any(), true,
                        record.get_item("code")?.unwrap_or_else(|| py.None().into_bound(py))));
         }
         if contract.eq("EvaInternalGroundedReply/v1")? {
             let text = match record.get_item("text")? {
-                Some(value) if value.is_instance_of::<PyString>() => value.call_method0("strip")?.extract()?,
-                _ => String::new(),
+                Some(value) if value.is_instance_of::<PyString>() => value.call_method0("strip")?,
+                _ => empty,
             };
             return Ok((text, record.get_item("provider")?.unwrap_or_else(|| default.into_any()),
                        false, py.None().into_bound(py)));
         }
     }
-    Ok((String::new(), default.into_any(), false, py.None().into_bound(py)))
+    Ok((empty, default.into_any(), false, py.None().into_bound(py)))
 }
 
 #[pyfunction]

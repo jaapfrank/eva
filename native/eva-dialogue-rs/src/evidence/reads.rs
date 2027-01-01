@@ -75,7 +75,7 @@ fn known(value: &Obj<'_>) -> PyResult<bool> {
         return Ok(false);
     }
     let state = value.call_method0("strip")?.call_method0("casefold")?;
-    Ok(!matches!(state.extract::<&str>()?, "" | "unknown" | "unavailable"))
+    Ok(state.is_truthy()? && !state.eq("unknown")? && !state.eq("unavailable")?)
 }
 
 fn inventory(output: &Obj<'_>, missing: &mut HashSet<String>) -> PyResult<()> {
