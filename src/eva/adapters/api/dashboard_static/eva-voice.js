@@ -144,11 +144,11 @@
             timer=setTimeout(()=>{timer=null;pump();},Math.ceil((delay-0.07)*1000));
             return;
           }
-          let frame, captured;
+          let frame, captured, observed, voiced;
           // Drain only old, nearly silent packets from the native startup
           // queue. Preserve the lead-in and a full pause between utterances.
           do {
-            ({frame,captured}=queue.shift());
+            ({frame,captured,observed,voiced}=queue.shift());
             samples-=frame.length;
             if (frame.some(x=>Math.abs(x)>14)) {
               spoke=true; quietSamples=0;
@@ -159,17 +159,8 @@
                    queue.slice(0,3).every(f=>f.frame.every(x=>Math.abs(x)<=14)));
           const buf=ctx.createBuffer(1,frame.length,16000);
           const chan=buf.getChannelData(0);
-          let voiced=false;
-          for (let i=0;i<frame.length;i+=320) {
-            let square=0;
-            for (let j=i;j<i+320;j++) {
-              const s=chan[j]=frame[j]/32768;
-              hp=0.957*(hp+s-prev); prev=s; square+=hp*hp;
-            }
-            const rms=Math.sqrt(square/320);
-            if (rms>0.004) { lastVoice=captured+(i+320)/16; voiced=true; }
-            monitor?.feed(frame.subarray(i,i+320),rms,0.004);
-          }
+          for (let i=0;i<frame.length;i++) chan[i]=frame[i]/32768;
+          if (!observed) voiced=observeInput(frame,captured);
           const node=ctx.createBufferSource();
           node.buffer=buf;
           node.connect(dest);
@@ -183,9 +174,24 @@
           if (next<=ctx.currentTime) next=ctx.currentTime+0.012;
           node.start(next,0,duration);
           next+=duration/rate;
-          // Age of the last voiced packet on the outgoing audio clock.
           if (voiced) lag=Math.max(0,Math.round(Date.now()-captured-frame.length/16+(next-ctx.currentTime)*1000));
           pump();
+        }
+        // The local recognizer consumes live, echo-cancelled frames on arrival.
+        // The RTP queue may still be catching up with the start of the call.
+        function observeInput(frame,captured) {
+          let voiced=false;
+          for (let i=0;i<frame.length;i+=320) {
+            let square=0;
+            for (let j=i;j<i+320;j++) {
+              const sample=frame[j]/32768;
+              hp=0.957*(hp+sample-prev); prev=sample; square+=hp*hp;
+            }
+            const rms=Math.sqrt(square/320);
+            if (rms>0.004) { lastVoice=captured+(i+320)/16; voiced=true; }
+            monitor?.feed(frame.subarray(i,i+320),rms,0.004);
+          }
+          return voiced;
         }
         function deadline() {
           clearTimeout(timeout);
@@ -209,8 +215,12 @@
             samples+=pcm.length;
             if (samples>16000*16) return fail();
             const start=Date.now()-pcm.length/16;
-            for (let i=0;i<pcm.length;i+=960)
-              queue.push({frame:pcm.subarray(i,i+960),captured:start+i/16});
+            for (let i=0;i<pcm.length;i+=960) {
+              const frame=pcm.subarray(i,i+960), captured=start+i/16;
+              const observed=live && !!monitor && queue[0]?.observed !== false;
+              const voiced=observed && observeInput(frame,captured);
+              queue.push({frame,captured,observed,voiced});
+            }
             pump();
           },
           close() {
@@ -1087,12 +1097,21 @@
       sess.voiceInputId = id;
       // RTP can start playing before the final transcript. Seal only the
       // matching microphone window. Verification still requires actual words.
-      if (sess.pc) sess.pc.evaHoldSpeaker = input => {
+      if (sess.pc) sess.pc.evaHoldSpeaker = (input, recognition) => {
         if (!input || input !== sess.voiceInputId || sess.voiceSampleSent) return;
         mon.holdTurn?.();
         // Begin verification in parallel with the final transcript. No words,
         // no sample. submit() still awaits this same ID-bound check.
-        if (sess.voiceHasWords) flushSpeaker();
+        if (!sess.voiceHasWords) return;
+        // A final local clip can still be decoding when the remote peer
+        // delegates. Keep the sealed sample until one route claims it.
+        if (recognition) {
+          const capture=mon.captureId();
+          recognition.then(() => {
+            if (input === sess.voiceInputId && sess.voiceHasWords && !sess.voiceSampleSent &&
+                capture === mon.captureId()) flushSpeaker();
+          });
+        } else flushSpeaker();
       };
       // A displaced start has no isolated sample. The live window may
       // already contain the next speaker. Never submit it for this ID.
@@ -1494,6 +1513,7 @@
           expireSample();
         },
         sampleStatus: () => sampleStatus,
+        captureId: () => captureId,
         discardTurn() { if (wall) resetWindow(); },
         taskCapture(enabled) { taskCapture=enabled; },
         flush(force, binding) { return flush(force !== false,binding); },
@@ -3287,7 +3307,8 @@
           // A bare VAD start without a handoff still does nothing.
           if (!question && !busy && candidate?.start.turn.id===pendingId) confirm();
           if (question?.id===pendingId) {
-            pc.evaHoldSpeaker?.(pendingId);
+            const local = draft?.id === pendingId && draft.task;
+            pc.evaHoldSpeaker?.(pendingId, local?.final && !local.failed ? local.chain : null);
             waitForFinal(question);
           }
           speak(false);

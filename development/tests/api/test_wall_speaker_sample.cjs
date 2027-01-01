@@ -338,6 +338,40 @@ test('native microphone keeps quiet onsets across three turns and excludes playb
   f.mon.stop();
 });
 
+test('local recognition and handoff cannot spend the same speaker sample twice', async () => {
+  const f = monitor(undefined, {native:true, speakerTurn: () => 'session:one'});
+  f.event({type:'turn.created',turn:{role:'user',id:'one'}});
+  f.feed(44);
+  f.event({type:'input_transcript.added',turn_id:'one',delta:'Een vraag'});
+  let release;
+  const recognition = new Promise(resolve => { release = resolve; });
+  f.pc.evaHoldSpeaker('one', recognition);
+  assert.equal(f.requests.length, 0);
+  f.feed(30, () => 0.06);
+  release();
+  await recognition;
+  await f.mon.getPendingPromise();
+  assert.equal(f.requests.length, 1);
+  assert.equal(Buffer.from(f.requests[0].audio_pcm_b64, 'base64').length, 44 * 640);
+  f.event({type:'turn.done',turn:{role:'user',id:'one',transcript:'Een vraag'}});
+  assert.equal(f.requests.length, 1);
+  f.mon.stop();
+});
+
+test('a late local result cannot submit the next microphone window', async () => {
+  const f = monitor(undefined, {native:true, speakerTurn: () => 'session:one'});
+  f.event({type:'turn.created',turn:{role:'user',id:'one'}});
+  f.feed(44);
+  f.event({type:'input_transcript.added',turn_id:'one',delta:'Een vraag'});
+  const recognition = Promise.resolve();
+  f.pc.evaHoldSpeaker('one', recognition);
+  f.mon.finishTurn();
+  f.feed(44);
+  await recognition;
+  assert.equal(f.requests.length, 0);
+  f.mon.stop();
+});
+
 test('a handoff with words starts one speaker check before the final transcript', async () => {
   const f=monitor(undefined,{native:true,speakerTurn:()=> 'session:one'});
   f.event({type:'turn.created',turn:{role:'user',id:'one'}});
