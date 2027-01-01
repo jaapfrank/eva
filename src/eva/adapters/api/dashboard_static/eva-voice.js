@@ -1066,6 +1066,17 @@
   window.evaWallSpeakerEvent = function (sess, ev) {
     const mon = sess.speakerMon;
     if (!mon) return;
+    if (sess.pc && !sess.pc.evaTaskSpeaker) {
+      sess.pc.evaTaskSpeaker = input => {
+        if (!sess.sessionId || !input || !mon.flush || sess.voiceSampleSent) return null;
+        const check=mon.flush(true,sess.sessionId+':'+input);
+        if (!check || mon.sampleStatus?.()!=='submitted') return null;
+        sess.voiceInputId=input;
+        sess.voiceSampleSent=true;
+        return {id:input,check,reason:'submitted'};
+      };
+      sess.pc.evaTaskCapture = enabled => mon.taskCapture?.(enabled);
+    }
     const t = ev.type, role = ev.turn?.role;
     const start = (t === 'turn.created' && role === 'user') || t === 'input_audio_buffer.speech_started';
     const words = t === 'input_transcript.added' || t === 'conversation.item.input_audio_transcription.completed';
@@ -1179,7 +1190,9 @@
       const levels = [];
       let lowActive = Infinity;
       let held = false, openingHeld = false, sampleExpiry = null, spokenTurn;
+      let captureId=0;
       const resetWindow = () => {
+        captureId++;
         lead.length = 0;
         chunks = []; totalSamples = 0; activeFrames = 0; silenceFrames = 0; burstPeakRms = 0;
         clearTimeout(sampleExpiry);
@@ -1211,14 +1224,15 @@
       let sumSq = 0;
       let hpSumSq = 0;
 
-      const flush = (force) => {
+      let taskCapture=false;
+      const flush = (force, binding) => {
         const paused = typeof cfg.isPaused === 'function' && cfg.isPaused();
         const allowCheck = typeof cfg.shouldCheck !== 'function' || cfg.shouldCheck();
         if (stopped || !allowCheck) return null;
         if (inFlight && (!wall || !activeFrames)) return pendingPromise;
         // A short final utterance can contain enough speech to score. Require
         // actual words, a current turn binding and the full server minimum.
-        const boundTurn = wall && force && cfg.speakerTurn?.();
+        const boundTurn = wall && force && (binding || cfg.speakerTurn?.());
         const minSamples = force ? (boundTurn ? 4000 : 6800) : 14400;
         const minActiveFrames = force ? 5 : 16;
         if (totalSamples < minSamples || activeFrames < minActiveFrames) {
@@ -1372,7 +1386,8 @@
         // In the room a grinder, footsteps or a closing door can all pass an RMS gate.
         // Silence alone may discard stale audio, never publish a speaker change.
         if (wall) {
-          if (activeFrames >= 16 && (totalSamples===16000 || totalSamples===35200 || silenceFrames===9)) {
+          if (activeFrames >= 16 && (totalSamples===16000 || totalSamples===35200 || silenceFrames===9 ||
+              (taskCapture && nativeMic && totalSamples%5120===0))) {
             cfg.onPreviewReady?.();
           }
           if (silenceFrames >= 35) {
@@ -1479,7 +1494,8 @@
         },
         sampleStatus: () => sampleStatus,
         discardTurn() { if (wall) resetWindow(); },
-        flush(force) { return flush(force !== false); },
+        taskCapture(enabled) { taskCapture=enabled; },
+        flush(force, binding) { return flush(force !== false,binding); },
         getPendingPromise() { return pendingPromise; },
         finishTurn() {
           if (stopped || !wall) return;
@@ -1491,8 +1507,8 @@
           cfg.onUnverified?.();
         },
         previewPcm() {
-          if (!wall || stopped || totalSamples<8000 || activeFrames<12 || totalSamples>=windowSamples) return null;
-          return {pcm:pcm16ChunksToBase64(chunks,totalSamples), quiet:silenceFrames>=9, samples:totalSamples};
+          if (!wall || stopped || totalSamples<(taskCapture ? 5120 : 8000) || activeFrames<12 || totalSamples>=windowSamples) return null;
+          return {pcm:pcm16ChunksToBase64(chunks,totalSamples), quiet:silenceFrames>=9, samples:totalSamples, captureId};
         },
         captureContext: ctx,
         stop() {
@@ -2768,6 +2784,7 @@
     function cancel() {
       // Retire the interrupted input as well as its reply before a new turn takes over.
       if (question) seen.add(question.id);
+      repeat=null;
       displacedStart=null;
       silence();
       generation++;
@@ -2779,7 +2796,7 @@
     }
     function dispose() {
       if (closed) return;
-      closed=true; cancel(); clearClip(); stop.abort();
+      closed=true; clearTask(); cancel(); clearClip(); stop.abort();
       output?.stream.getAudioTracks().forEach(t=>t.stop?.());
       if (!shared) ctx?.close().catch(()=>{});
     }
@@ -2955,9 +2972,18 @@
       const {first_onset_ms,first_uplink_ms}=pc.evaTiming || {};
       return pc.evaTiming=first_onset_ms===undefined ? {} : {first_onset_ms,first_uplink_ms};
     }
-    let busy=0;
-    async function submit(id, transcript, script=false) {
-      if (closed || !id || seen.has(id) || !clean(transcript)) return;
+    let busy=0, lastTask, repeat, taskTimer;
+    function clearTask() {
+      clearTimeout(taskTimer);
+      lastTask=null;
+      pc.evaTaskCapture?.(false);
+    }
+    const taskWords = text => clean(text).toLowerCase().replace(/[.?!]+$/u,'').trim();
+    async function submit(id, transcript, script=false, task=null) {
+      if (closed || !id || seen.has(id) || (!task && !clean(transcript))) {
+        task?.resolve(false);
+        return;
+      }
       seen.add(id);
       const gen = generation;
       const active = () => live(gen);
@@ -2967,25 +2993,25 @@
       const timing = script ? null : nextTiming();
       busy++;
       if (!script) event({type:'delegation.created'});
-      let text='', played=false, approved=transcript, publicFact=false, guestReply=false;
+      let text='', played=false, approved=transcript, publicFact=false, guestReply=false, taskAudio=false;
       try {
         if (script) text=clean(transcript);
         else {
           // A delayed Android upload must not race the request it authorizes.
           // Only the server can decide speaker identity. The monitor has a
           // bounded abort and a new turn invalidates the waiting submission.
-          const probe=pc.evaProbe;
+          const probe=task?.probe || pc.evaProbe;
           if (offload && probe?.id===id && probe.check) {
             await probe.check;
             if (!active()) return;
           }
-          const visual=offload && !window.evaWallPrivate && wantsDocument(transcript);
+          const visual=!task && offload && !window.evaWallPrivate && wantsDocument(transcript);
           counts.submitted++;
           const res = await fetch('/internal/v1/appliance/living/realtime/turn', {
             method:'POST', credentials:'same-origin', headers:{'Content-Type':'application/json'},
             signal:stop.signal,body:JSON.stringify({session_id:data.session_id, turn_token:data.turn_token,
               ...(offload && probe?.id===id && probe.reason ? {speaker_check:probe.reason} : {}),
-              turn_id:id,transcript,...(visual ? {show_on_wall:true} : {}),...(streamAudio ? {stream_audio:true} : {})})
+              turn_id:id,...(task ? {task_audio:true} : {transcript}),...(visual ? {show_on_wall:true} : {}),...(streamAudio ? {stream_audio:true} : {})})
           });
           if (!res.ok || !active()) return;
           const result = await res.json();
@@ -2993,17 +3019,21 @@
           if (result.screen_text && (!visual || !showDocument(result.text,result.screen_text))) {
             onFailure?.('Het document kon niet worden getoond.'); return;
           }
+          taskAudio=result.task_audio===true;
+          if (task && !taskAudio) return;
           approved=result.text;
           publicFact=result.public_fact===true;
           guestReply=result.guest_reply===true;
           text=clean(approved);
           timing.core_ms=elapsed();
           if (text) counts.core_replies++;
+          if (task) task.resolve(!!text);
+          clearTask();
         }
         if (!text) return;
         if (offload) speak(false);
         else speak?.reader?.(prepareOutput());
-        if (draft && (draft.id!==id || draft.text!==text)) dropDraft();
+        if (!task && draft && (draft.id!==id || draft.text!==text)) dropDraft();
         event({type:'turn.created',turn:{role:'assistant',id:'core_'+id}});
         event({type:'output_transcript.added',turn_id:'core_'+id,delta:text});
         if (offload) {
@@ -3013,6 +3043,11 @@
           if (played && active() && !script) {
             interrupted=false;
             counts.played_replies++;
+            if (!task && taskAudio && pcmAudio && earlyWall && data.protocol==='codex_v3') {
+              lastTask=taskWords(transcript);
+              taskTimer=setTimeout(clearTask,30000);
+              pc.evaTaskCapture?.(!!lastTask);
+            }
           }
           return;
         }
@@ -3095,8 +3130,9 @@
       } catch (_) { /* A transport failure never repeats an action. */ }
       finally {
         busy--;
-        if (active()) {
-          dropDraft();
+        task?.resolve(false);
+        if (active() && (!task || text)) {
+          if (!task) dropDraft();
           extra?.abort(); extra=null;
           event({type:'turn.done',turn:{role:'assistant',id:'core_'+id,transcript:text}});
           if (!played) onFailure?.(text ? 'Het antwoord staat op het scherm.' : 'Geen antwoord ontvangen van Eva.');
@@ -3146,10 +3182,48 @@
       }
       return draft;
     }
+    function previewTask(d) {
+      const frame=pcmSource?.();
+      if (!frame || frame.samples>64000 || frame.samples<5120 || !lastTask) return;
+      const task=d.task ||= {id:'local_'+(++hints),offset:0,chain:Promise.resolve(),phrase:lastTask,captureId:frame.captureId};
+      if (frame.captureId!==task.captureId) { task.failed=true; return; }
+      if (task.final || task.failed || task.offset>=frame.samples || task.count>=16) return;
+      const offset=task.offset;
+      task.offset=frame.samples;
+      task.count=(task.count||0)+1;
+      const final=task.final=!!frame.quiet;
+      const pcm=btoa(atob(frame.pcm).slice(offset*2));
+      task.chain=task.chain.then(async()=>{
+        if (closed || d!==draft || task.failed) return;
+        const res=await fetch('/internal/v1/appliance/living/realtime/prepare-audio',{
+          method:'POST', credentials:'same-origin', headers:{'Content-Type':'application/json'},
+          signal:d.abort.signal, body:JSON.stringify({session_id:data.session_id, turn_token:data.turn_token,
+            turn_id:task.id, offset, pcm, final, task_audio:true})
+        });
+        if (!res.ok) { task.failed=true; return; }
+        if (!final) return;
+        const result=await res.json();
+        if (d!==draft || closed || result.turn_id!==task.id || result.matched!==true ||
+            question?.output || question?.visual || busy || playing || rendering) return;
+        const current=pcmSource?.();
+        if (!current?.quiet || current.captureId!==task.captureId || current.samples<frame.samples ||
+            !atob(current.pcm).startsWith(atob(frame.pcm))) return;
+        const probe=pc.evaTaskSpeaker?.(task.id);
+        if (!probe?.check || probe.reason!=='submitted') return;
+        task.probe=probe;
+        task.providerId=inputId;
+        repeat=task;
+        task.accepted=new Promise(resolve=>{task.resolve=resolve;});
+        speak(false);
+        submit(task.id,'',false,task);
+      }).catch(()=>{task.failed=true;});
+    }
     if (pcmAudio && earlyWall && data.protocol==='codex_v3') {
       pc.evaPreviewReady=()=>{
-        if (closed || !started || busy || playing || rendering || draft?.warmed) return;
+        if (closed || !started || busy || playing || rendering) return;
         const d=localDraft();
+        if (lastTask && !window.evaWallPrivate && !question?.output && !question?.visual) previewTask(d);
+        if (d.warmed) return;
         d.warmed=true;
         // No samples or words cross this boundary. The reader waits locally
         // for the handoff, even on a false start or a direct model reply.
@@ -3227,6 +3301,7 @@
       }
       if (direct && (m.turn?.role==='assistant' || m.type==='output_transcript.added')) {
         const q=question;
+        if (repeat && repeat.providerId===q?.id) return;
         const rid=m.turn?.id || m.turn_id || m.item?.turn_id;
         // Open only the existing remote track for a current, uninterrupted
         // spoken turn. A fragment cannot submit a request or set the caption.
@@ -3246,7 +3321,7 @@
             !(rid && pastAnswers.has(rid)) && q.id===inputId) {
           const pending=q.pending ||= [];
           // Older peers may send the assistant ID first.
-          if (offload && !interrupted && !fileStop && !q.visual &&
+          if (offload && !interrupted && !fileStop && !q.visual && repeat?.providerId!==inputId &&
               m.type==='turn.created' && rid && !q.earlyAnswer) {
             q.earlyAnswer=rid;
             pc.evaHoldSpeaker?.(q.id);
@@ -3320,7 +3395,7 @@
         } else if (inputId && streamAudio && data.stream_preview) {
           anticipate(inputId, m.item?.text || m.transcript || m.delta || m.text || '');
         }
-        if (inputId && !candidate) {
+        if (inputId && !candidate && repeat?.providerId!==inputId) {
           if (stamped && question?.id===inputId) Object.assign(question,{inputStart:m.start_ms,inputEnd});
           waitForFinal(question);
           event(m);
@@ -3332,7 +3407,7 @@
         if (meaningful(candidate.words)) {
           const words=candidate.words;
           confirm();
-          if (earlyWall) event({type:'input_transcript.added',turn_id:m.turn_id,item:{text:words}});
+          if (earlyWall && repeat?.providerId!==m.turn_id) event({type:'input_transcript.added',turn_id:m.turn_id,item:{text:words}});
         }
         return;
       }
@@ -3342,7 +3417,7 @@
         mirrored=null;
         if (!duplicate) {
           anticipate(m.turn_id,m.delta);
-          if (earlyWall && typeof m.delta==='string')
+          if (earlyWall && typeof m.delta==='string' && repeat?.providerId!==m.turn_id)
             event({type:'input_transcript.added',turn_id:m.turn_id,item:{text:m.delta}});
         }
         return;
@@ -3364,7 +3439,7 @@
           mirrored={id:m.turn.id,fragment:lead.text};
           confirm();
           if (question?.id===m.turn.id) Object.assign(question,{inputStart:lead.start,inputEnd:lead.end});
-          event({type:'input_transcript.added',item:{text:lead.text}});
+          if (repeat?.providerId!==m.turn.id) event({type:'input_transcript.added',item:{text:lead.text}});
         } else if (meaningful(candidate.words)) confirm();
         return;
       }
@@ -3406,6 +3481,33 @@
         draft.words='';
         draft.begin=null;
       }
+      if (repeat?.providerId===m.turn.id) {
+        const task=repeat;
+        const q=question;
+        clearTimeout(q?.timer);
+        const corrected=taskWords(words)!==task.phrase;
+        if (corrected) {
+          generation++;
+          fileStop?.();
+          task.resolve(false);
+        }
+        task.accepted.then(ok=>{
+          if (closed || task!==repeat || q!==question) return;
+          repeat=null;
+          if (ok && !corrected) {
+            seen.add(m.turn.id);
+            silence();
+            dropDraft();
+            return;
+          }
+          // A correction must take the ordinary path, never inherit the
+          // sample or the already accepted playback of the local request.
+          pc.evaProbe={id:m.turn.id,reason:'displaced'};
+          event(m);
+          if (q) { q.words=words; handoff(q); }
+        });
+        return;
+      }
       event(m);
       if (direct) {
         const q=question;
@@ -3435,6 +3537,7 @@
       displacedStart=null;
       if (draft?.early) {
         clearTimeout(draft.hintTimer);
+        if (repeat && !repeat.providerId) repeat.providerId=candidate.start.turn.id;
         draft.early=false;
         draft.id=candidate.start.turn.id;
       } else cancel();
@@ -3449,9 +3552,9 @@
         waitForFinal(question);
         // For a fresh exchange RTP can lead the first transcript event.
         // On interruption wait for a new answer ID before reopening.
-        speak(!offload && !interrupted && inputId!==acknowledged);
+        if (repeat?.providerId!==inputId) speak(!offload && !interrupted && inputId!==acknowledged);
       }
-      event(candidate.start);
+      if (!repeat || repeat.providerId!==inputId) event(candidate.start);
       anticipate(inputId,candidate.words);
       if (draft && data.prepare_audio && pcmSource) {
         const d=draft;

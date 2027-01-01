@@ -10,6 +10,7 @@ function fixture(answer='Gelukt.',hold=false,opts={}) {
   const acks=[], scripts=[], gate={}, card=opts.card;
   const ui=[], jobs=[], players=[], streams=[], peers=[];
   const captures=[], fragments=[], warmups=[], preview=opts.preview, hint=opts.hint;
+  const chunks=[], task=opts.task;
   const stream=()=>({getAudioTracks:()=>[{kind:'audio'}]});
   const node=()=>({connect(){},disconnect(){},stop(){},start(){}});
   class AudioContext {
@@ -39,13 +40,21 @@ function fixture(answer='Gelukt.',hold=false,opts={}) {
   let contexts=0;
   const window=opts.native?{EvaDisplayNative:{}}:{};
   if (opts.early) window.MediaSource={isTypeSupported:()=>true};
+  if (task) {
+    const element={};
+    window.document={getElementById:()=>element};
+    window.evaNativeMic={speaker:()=>({
+      gate(){},
+      pcm:()=>({append(){players.push('pcm');},drain:async()=>true,disconnect(){}})
+    })};
+  }
   if (opts.document) {
     window.addEventListener=window.removeEventListener=()=>{};
     window.evaWallPrivate=opts.shield;
   }
   if (opts.hash) window.crypto={subtle:{digest:async(_,bytes)=>require('node:crypto').createHash('sha256').update(bytes).digest()}};
   vm.runInNewContext(src,{window, document:opts.document, AudioContext, AbortController, setTimeout:opts.schedule||setTimeout, clearTimeout, TextEncoder,
-    RTCPeerConnection:Peer, MediaStream:class {}, ReadableStream, TextDecoder,
+    RTCPeerConnection:Peer, MediaStream:class {}, ReadableStream, TextDecoder, atob, btoa,
     Audio:class {
       async play(){
         if (!opts.offload) return assert.equal(this.muted,true);
@@ -61,6 +70,10 @@ function fixture(answer='Gelukt.',hold=false,opts={}) {
     fetch:async (path,opts)=>{
       if(path.endsWith('/prepare-audio')){
         const msg=JSON.parse(opts.body);
+        if (msg.task_audio) {
+          chunks.push(msg);
+          return {ok:true,json:async()=>({turn_id:msg.turn_id,matched:msg.final && task.matched})};
+        }
         assert.equal(msg.pcm,'synthetic-pcm');
         return {ok:true,json:async()=>({turn_id:msg.turn_id,text:await hint()})};
       }
@@ -77,17 +90,22 @@ function fixture(answer='Gelukt.',hold=false,opts={}) {
       if (req.speech_for) {
         assert.equal(req.transcript,undefined);
         scripts.push(req.text);
+        if (task) {
+          const packet={turn_id:req.speech_for,pcm24:'AQI='};
+          const lines=[packet,{turn_id:req.speech_for,done:true}].map(m=>JSON.stringify(m)+'\n');
+          return new Response(lines.join(''),{headers:{'content-type':'application/x-ndjson'}});
+        }
         return {ok:true,json:async()=>({turn_id:req.speech_for,wav:'UklG'})};
       }
       jobs.push(req);
       const text=await (Array.isArray(answer)?answer[jobs.length-1]:answer);
-      return {ok:text!==null,json:async()=>({turn_id:req.turn_id,text,screen_text:card})};
+      return {ok:text!==null,json:async()=>({turn_id:req.turn_id,text,screen_text:card,task_audio:!!task && (jobs.length===1 || req.task_audio===true)})};
     }});
   window.evaNegotiateWebrtcOffer=async(_,cfg)=>opts.stall&&cfg.tail?new Promise(()=>{}):{ok:true,data:{session_id:'reader',media:'render'}};
   window.evaStopRealtimeSession=()=>{};
   const pc={ontrack:e=>streams.push(e.streams[0]),addEventListener(){}};
   const dc={readyState:'open',send:raw=>acks.push(JSON.parse(raw)),addEventListener(){},onmessage:m=>ui.push(JSON.parse(m.data))};
-  window.evaBindCoreVoice(pc,dc,{protocol:'codex_v3',media:'input',session_id:'mic',turn_token:'opaque',direct_dialogue:!!opts.direct,display_audio:!!opts.offload,display_pcm:!!opts.pcm,stream_preview:!!opts.early,prepare_voice:!!preview,prepare_audio:!!hint},null,()=> ({pcm:'synthetic-pcm',quiet:opts.quiet!==false}));
+  window.evaBindCoreVoice(pc,dc,{protocol:'codex_v3',media:'input',session_id:'mic',turn_token:'opaque',direct_dialogue:!!opts.direct,display_audio:!!opts.offload,display_pcm:!!opts.pcm,stream_preview:!!opts.early,prepare_voice:!!preview,prepare_audio:!!hint},null,()=>task ? task.sample : ({pcm:'synthetic-pcm',quiet:opts.quiet!==false}));
   const send=m=>dc.onmessage({data:JSON.stringify(m)});
   const raw={}, track={kind:'audio',enabled:true};
   pc.ontrack({streams:[raw],track});
@@ -110,7 +128,7 @@ function fixture(answer='Gelukt.',hold=false,opts={}) {
       outputBuffer:{getChannelData:()=>new Float32Array(2048)}});
   }
   const note=()=>window.evaSendSpeakerContextNote(dc,'codex_v3','fixture');
-  return {pc, contexts:()=>contexts, track, streams, raw, gate, note, ui, fragments, warmups, jobs, players, send, reader, peers, acks, scripts, read:dc.evaRead};
+  return {pc, contexts:()=>contexts, track, streams, raw, gate, note, ui, fragments, warmups, chunks, jobs, players, send, reader, peers, acks, scripts, read:dc.evaRead};
 }
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
 
@@ -1189,4 +1207,77 @@ test('a bounded preview suppresses redundant hints but never supersedes a correc
   f.send({type:'turn.done',turn:{role:'user',id:'u',transcript:'Waar kan ik dat vinden in mijn mail?'}});
   await tick();
   assert.deepEqual(f.jobs.map(x=>x.transcript),['Waar kan ik dat vinden in mijn mail?']);
+});
+
+for (const mode of ['repeat','different','correction']) test('local task audio with a late provider transcript, '+mode,async t=>{
+  const matched=mode==='repeat';
+  const task={matched:mode!=='different'};
+  const answer='De kaart is geplaatst.';
+  const f=fixture([answer,matched?answer:'Ik controleer de wijziging.'],false,
+    {direct:true,native:true,offload:true,early:true,pcm:true,task,preview:()=>null});
+  t.after(()=>f.pc.evaCloseCore());
+  const initial='Is de kaart klaar?';
+  function provider(id,words) {
+    const turn={id,role:'user',transcript:words};
+    f.send({type:'turn.created',turn});
+    f.send({type:'delegation.created',item:{type:'delegation',target:'client',handoff_id:'h'+id,user_bidi_turn_id:id}});
+    f.send({type:'turn.done',turn});
+  }
+  provider('first',initial);
+  await tick();
+  assert.equal(f.pc.evaDelivery.played_replies,1);
+  let release;
+  const check=new Promise(resolve=>{release=resolve;});
+  const probes=[];
+  f.pc.evaTaskSpeaker=id=>{probes.push(id);return {id,check,reason:'submitted'};};
+  for (const samples of [8000,16000]) {
+    task.sample={pcm:Buffer.alloc(samples*2).toString('base64'),samples,quiet:samples===16000};
+    f.pc.evaPreviewReady();
+    await tick();
+    assert.equal(f.jobs.length,1);
+  }
+  assert.equal(f.chunks.length,2);
+  const local=f.chunks[0].turn_id;
+  assert.match(local,/^local_\d+$/);
+  for (const [i,chunk] of f.chunks.entries()) {
+    assert.equal(chunk.turn_id,local);
+    assert.equal(chunk.session_id,'mic');
+    assert.equal(chunk.turn_token,'opaque');
+    assert.equal(chunk.task_audio,true);
+    assert.equal(chunk.offset,8000*i);
+    assert.equal(chunk.final,i===1);
+    assert.equal(Buffer.from(chunk.pcm,'base64').length,16000);
+    assert.equal(chunk.transcript,undefined);
+  }
+  assert.deepEqual(probes,task.matched?[local]:[]);
+  const corrected=initial+' Controleer ook de verlichting.';
+  if (mode==='correction') {
+    f.send({type:'turn.created',turn:{id:'second',role:'user',transcript:initial}});
+    f.send({type:'turn.created',turn:{id:'candidate',role:'assistant'}});
+    assert.equal(f.track.enabled,false);
+    f.send({type:'turn.done',turn:{id:'second',role:'user',transcript:corrected}});
+    await tick();
+  }
+  release();
+  await tick();
+  assert.equal(f.jobs.length,mode==='different'?1:2);
+  if (matched) {
+    const repeat=f.jobs[1];
+    assert.equal(repeat.turn_id,local);
+    assert.equal(repeat.task_audio,true);
+    assert.equal(repeat.stream_audio,true);
+    assert.equal(repeat.transcript,undefined);
+    assert.equal(f.pc.evaDelivery.played_replies,2);
+  }
+  if (mode!=='correction') provider('second',matched?'is de kaart klaar':corrected);
+  await tick();
+  assert.equal(f.jobs.length,2);
+  assert.deepEqual(f.scripts,[answer,matched?answer:'Ik controleer de wijziging.']);
+  assert.equal(f.pc.evaDelivery.played_replies,2);
+  assert.equal(f.track.enabled,false);
+  if (!matched) {
+    assert.equal(f.jobs[1].turn_id,'second');
+    assert.equal(f.jobs[1].transcript,corrected);
+    assert.equal(f.jobs[1].task_audio,undefined);
+  }
 });

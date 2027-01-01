@@ -1,0 +1,175 @@
+"""Bounded local audio recognition for one wall microphone. No action authority."""
+
+from __future__ import annotations
+
+import base64
+from array import array
+from dataclasses import dataclass
+from importlib import import_module
+import json
+from pathlib import Path
+import threading
+import time
+from typing import Any
+
+_RATE = 16000
+_LIMIT = 4 * _RATE
+_QUIET = 9 * 320
+_LOCK = threading.Condition()
+_model: tuple[Path, Any] | None = None
+_loading: Path | None = None
+_failed: Path | None = None
+_last_use = 0.0
+
+
+def _model_path(service) -> Path:
+    from eva.operations.appliance_fastpath import LocalDutchWakeWordDaemon
+
+    return service.runtime_root / "wakeword" / LocalDutchWakeWordDaemon.MODEL_DIR_NAME
+
+
+def _load(path: Path) -> None:
+    global _model, _loading, _failed, _last_use
+    try:
+        vosk = import_module("vosk")
+        vosk.SetLogLevel(-1)
+        model = vosk.Model(str(path))
+    except Exception:
+        with _LOCK:
+            _loading = None
+            _failed = path
+        return
+    with _LOCK:
+        _model = (path, model)
+        _loading = None
+        _last_use = time.monotonic()
+        # The loading thread also retires the idle model. No permanent worker.
+        while (remaining := 60 - (time.monotonic() - _last_use)) > 0:
+            _LOCK.wait(remaining)
+        _model = None
+
+
+def warm(service) -> bool:
+    """Start or reuse an installed Dutch model. Never download or block the call."""
+    global _loading, _last_use
+    try:
+        path = _model_path(service)
+    except (AttributeError, OSError, TypeError):
+        return False
+    with _LOCK:
+        if _model:
+            if _model[0] != path:
+                return False
+            _last_use = time.monotonic()
+            return True
+        if _loading is not None:
+            return _loading == path
+        if _failed == path or not (path / "conf").is_dir():
+            return False
+        _loading = path
+        try:
+            threading.Thread(target=_load, args=(path,), daemon=True, name="eva-wall-stt").start()
+        except RuntimeError:
+            _loading = None
+            return False
+        return True
+
+
+@dataclass
+class _Clip:
+    turns: Any
+    turn_id: str
+    recognizer: Any
+    expiry: threading.Timer
+    samples: int = 0
+    quiet: int = 0
+    busy: bool = False
+
+
+_clips: dict[int, _Clip] = {}
+
+
+def discard(turns) -> None:
+    """Release the recognizer without retaining samples, words or partial results."""
+    with _LOCK:
+        clip = _clips.pop(id(turns), None)
+        if clip:
+            clip.expiry.cancel()
+
+
+def _expire(key: int, turn_id: str) -> None:
+    with _LOCK:
+        current = _clips.get(key)
+        if current and current.turn_id == turn_id:
+            _clips.pop(key)
+
+
+def _start(service, turns, turn_id: str) -> _Clip | None:
+    global _last_use
+    # Called under the short reservation lock. At most two active decoders.
+    if len(_clips) >= 2 or not _model or _model[0] != _model_path(service):
+        return None
+    _last_use = time.monotonic()
+    vosk = import_module("vosk")
+    decoder = vosk.KaldiRecognizer(_model[1], _RATE)
+    timer = threading.Timer(6, _expire, args=(id(turns), turn_id))
+    timer.daemon = True
+    clip = _Clip(turns, turn_id, decoder, timer)
+    timer.start()
+    _clips[id(turns)] = clip
+    return clip
+
+
+def _decode(clip: _Clip, data: bytes, final: bool) -> str | None:
+    samples = array("h", data)
+    for i in range(0, len(samples), 320):
+        frame = samples[i:i + 320]
+        # The native monitor reports quiet frames after echo cancellation.
+        # Reject a final marker on an audible tail, even across a packet split.
+        quiet = sum(s * s for s in frame) <= 33**2 * len(frame)
+        clip.quiet = clip.quiet + len(frame) if quiet else 0
+    if clip.recognizer.AcceptWaveform(data):
+        # A completed internal segment is ambiguous. Never return only its tail.
+        raise ValueError("multiple segments")
+    if not final or clip.quiet < _QUIET or clip.samples < 8000:
+        return None
+    words = json.loads(clip.recognizer.FinalResult()).get("text")
+    return words.strip() if isinstance(words, str) and 0 < len(words) <= 240 else None
+
+
+def process(service, turns, turn_id, pcm, offset, final) -> str | None:
+    """Consume consecutive 20 ms frames at sample offsets. Only a final clip may yield text."""
+    if (not isinstance(turn_id, str) or not turn_id or len(turn_id) > 128
+            or not isinstance(pcm, str) or not 0 < len(pcm) <= 170668
+            or type(offset) is not int or offset < 0 or type(final) is not bool):
+        discard(turns)
+        return None
+    try:
+        data = base64.b64decode(pcm, validate=True)
+        if not data or len(data) % 640 or offset + len(data) // 2 > _LIMIT:
+            discard(turns)
+            return None
+        with _LOCK:
+            clip = _clips.get(id(turns))
+            if clip is None and offset == 0:
+                clip = _start(service, turns, turn_id)
+            if clip is None:
+                return None
+            if clip.busy or clip.turn_id != turn_id or clip.samples != offset:
+                _clips.pop(id(turns))
+                clip.expiry.cancel()
+                return None
+            clip.busy = True
+            clip.samples += len(data) // 2
+        words = _decode(clip, data, final)
+    except Exception:
+        discard(turns)
+        return None
+    with _LOCK:
+        if _clips.get(id(turns)) is not clip:
+            return None
+        clip.busy = False
+        if final:
+            _clips.pop(id(turns))
+            clip.expiry.cancel()
+        return words

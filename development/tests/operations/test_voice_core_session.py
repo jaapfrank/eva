@@ -337,3 +337,54 @@ def test_native_preview_budget_recovers_without_reopening_a_completed_input(call
     with pytest.raises(InactiveTurn):
         turns.preview("fragment_0")
     handler.assert_not_called()
+
+
+@pytest.mark.parametrize("role", ["owner", "guest"])
+def test_repeat_needs_local_match_and_a_fresh_owner_check(call, monkeypatch, role):
+    import asyncio
+    from eva.operations import display_stream, voice_speaker_routing, wall_dashboard, wall_task_audio
+    from eva.operations.appliance_core_reply import spoken_result
+    from eva.operations.display_speech import speak
+    from eva.operations.voice_core_session import microphone, prepare_voice_audio
+
+    service, request, handler = call
+    _, turns = microphone(service._realtime_hub, request)
+    turns.server_audio = turns.server_pcm = turns.bind_speaker_turn = True
+    service._load_state = lambda: {}
+    monkeypatch.setattr(wall_dashboard, "wall_guest", lambda *_: False)
+    monkeypatch.setattr(wall_task_audio, "warm", lambda _: True)
+    output = turns.reader = display_stream._Output(capacity=240)
+    output.reusable = True
+    for _ in range(227):
+        output.packets.put_nowait("AQI=")
+    output.packets.put_nowait(None)
+    def reply(_):
+        turns.reader_identity = ("owner", "test")
+        return spoken_result("Een resultaat. " * 20, "core:private-task")
+    handler.side_effect = reply
+    body = dict(request, stream_audio=True, transcript="Is de kaart klaar?")
+    approved = submit_voice_turn(service, body)
+    assert approved["task_audio"]
+    async def consume(stream):
+        return [r async for r in stream.body_iterator]
+    read = dict(body, speech_for=body["turn_id"], text=approved["text"])
+    assert len(asyncio.run(consume(speak(service, read)))) == 228
+    assert turns.last_clip and not turns.public_fact
+    hint = dict(session_id=request["session_id"], turn_token=request["turn_token"],
+                turn_id="local_1", task_audio=True, stream_audio=True)
+    with pytest.raises(InactiveTurn):
+        submit_voice_turn(service, hint)
+    monkeypatch.setattr(wall_task_audio, "process", lambda *_: "is de kaart klaar")
+    assert prepare_voice_audio(service, dict(hint, pcm="AA==", offset=0, final=True))["matched"]
+    monkeypatch.setattr(voice_speaker_routing, "prepare_shared_voice_core_turn", lambda *a, **kw: ("", role, "test"))
+    if role == "guest":
+        with pytest.raises(InactiveTurn):
+            submit_voice_turn(service, hint)
+    else:
+        repeated = submit_voice_turn(service, hint)
+        assert repeated["text"] == approved["text"]
+        assert len(asyncio.run(consume(speak(service, dict(hint, speech_for="local_1", text=repeated["text"]))))) == 228
+        assert turns.reader is output and not output.stop.is_set()
+    with pytest.raises(InactiveTurn):
+        submit_voice_turn(service, hint)
+    assert handler.call_count == 1

@@ -166,6 +166,17 @@ class _ReaderVoice(NamedTuple):
     language: str
 
 
+class _TaskReplay(NamedTuple):
+    question: bytes
+    answer: str
+    identity: tuple[str, ...]
+    expires: float
+
+
+def _question_key(words: str) -> bytes:
+    return hashlib.sha256(" ".join(words.casefold().split()).rstrip("?.!").encode()).digest()
+
+
 class CoreTurns:
     """Transport bookkeeping lives only on the lease. Never keep a second transcript."""
 
@@ -183,6 +194,8 @@ class CoreTurns:
         self.surface = ""
         self.last_clip: tuple[bytes, float, tuple[str, ...], tuple[str, ...] | None] | None = None
         self.last_public: tuple[FactRequest, float] | None = None
+        self.task_replay: _TaskReplay | None = None
+        self.task_match: str | None = None
         self.public_fact = False
         self.render_scope: tuple[str, ...] = ()
         self.reader_voice: _ReaderVoice | None = None
@@ -205,6 +218,8 @@ class CoreTurns:
             self.expected = None
             self.public_fact = False
             self.reader_identity = None
+            self.task_match = None
+            self.task_replay = None
 
 
 def microphone(hub, payload: Mapping[str, Any]):
@@ -240,7 +255,7 @@ def _validated_input(service, payload: Mapping[str, Any]):
 
 
 def prepare_voice_audio(service, payload: Mapping[str, Any]) -> dict[str, Any]:
-    """A local microphone hint can return only the same public computation."""
+    """Local microphone hints do not authorize any action."""
     from eva.operations.local_voice_preview import recognize
     from eva.operations.public_computation import compute_public
     from eva.operations.voice_speaker_routing import require_live_microphone
@@ -250,6 +265,24 @@ def prepare_voice_audio(service, payload: Mapping[str, Any]) -> dict[str, Any]:
     if not isinstance(turn_id, str) or not isinstance(sample, str) or len(sample) > 171000:
         raise InactiveTurn()
     require_live_microphone(service, call)
+    if payload.get("task_audio") is True:
+        from eva.operations.wall_task_audio import process
+
+        if not turn_id.startswith("local_") or not turns.server_pcm or not turns.bind_speaker_turn:
+            raise InactiveTurn()
+        with turns.lock:
+            replay = turns.task_replay
+            if not replay or not turns.last_clip or replay.expires < time.monotonic() or turn_id in turns.seen:
+                raise InactiveTurn()
+            turns.task_match = None
+        words = process(service, turns, turn_id, sample, payload.get("offset"), payload.get("final"))
+        require_live_microphone(service, call)
+        with turns.lock:
+            matched = bool(words and replay is turns.task_replay and turns.last_clip
+                           and replay.expires >= time.monotonic() and _question_key(words) == replay.question)
+            if matched:
+                turns.task_match = turn_id
+        return {"turn_id": turn_id, "matched": matched}
     with turns.lock:
         if not turns.local or not turns.seen.audio(turn_id):
             raise InactiveTurn()
@@ -296,12 +329,54 @@ def prepare_voice_turn(service, payload: Mapping[str, Any]) -> dict[str, Any]:
     return {"turn_id": turn_id, "text": text}
 
 
+def _repeat_task_audio(service, payload):
+    """Only repeat the same approved clip, after a new bound speaker check."""
+    from eva.operations.display_speech import authorize
+    from eva.operations.voice_speaker_routing import prepare_shared_voice_core_turn, require_live_microphone
+    from eva.operations.wall_dashboard import wall_guest
+
+    call, turns = microphone(service._realtime_hub, payload)
+    tid = payload.get("turn_id")
+    if (not isinstance(tid, str) or not tid.startswith("local_") or "transcript" in payload
+            or payload.get("stream_audio") is not True or not turns.server_pcm or not turns.bind_speaker_turn
+            or call.session_id not in getattr(service, "_voice_sample_gates", {})):
+        raise InactiveTurn()
+    require_live_microphone(service, call)
+    with turns.lock:
+        replay, clip = turns.task_replay, turns.last_clip
+        if (not replay or not clip or turns.task_match != tid or replay.expires < time.monotonic()
+                or clip[1] < time.monotonic() or clip[0] != hashlib.sha256(replay.answer.encode()).digest()
+                or clip[3] != replay.identity):
+            raise InactiveTurn()
+        turns.task_match = None
+    _, audience, member = prepare_shared_voice_core_turn(
+        service, replay.answer, session_id=call.session_id, speaker_turn=f"{call.session_id}:{tid}", claim=True,
+    )
+    if (audience != "owner" or (audience, str(member or "")) != replay.identity
+            or wall_guest(service, service._load_state())):
+        raise InactiveTurn()
+    require_live_microphone(service, call)
+    with turns.lock:
+        if (turns.task_replay is not replay or turns.last_clip is not clip or replay.expires < time.monotonic()
+                or not turns.seen.claim(tid)):
+            raise InactiveTurn()
+        turns.current = tid
+        turns.reader_identity = replay.identity
+        turns.public_fact = False
+        turns.expected = None
+        turns.task_replay = None
+    authorize(turns, tid, replay.answer)
+    return {"turn_id": tid, "text": replay.answer, "task_audio": True}
+
+
 def submit_voice_turn(service, payload: Mapping[str, Any]) -> dict[str, Any]:
     from eva.operations.appliance_realtime_voice import _CURRENT_CODEX_VOICE_CALL
     from eva.operations.voice_speaker_routing import require_live_microphone
 
     if "speech_for" in payload:
         raise InactiveTurn()  # Playback is handled separately, never submit it as an action.
+    if payload.get("task_audio") is True:
+        return _repeat_task_audio(service, payload)
     call, turns, turn_id, words = _validated_input(service, payload)
     turns.admit(turn_id)
     if turns.server_audio and payload.get("stream_audio") is True:
@@ -332,7 +407,7 @@ def submit_voice_turn(service, payload: Mapping[str, Any]) -> dict[str, Any]:
         require_live_microphone(service, call)
         if turns.server_audio:
             from eva.operations.display_speech import GuestReply, WallReply, authorize
-            from eva.operations.appliance_core_reply import PublicFact
+            from eva.operations.appliance_core_reply import PrivateTask, PublicFact
             from eva.operations.voice_speaker_routing import InconclusiveVoice
             authorize(turns, turn_id, reply)
             if isinstance(reply, InconclusiveVoice) and prior:
@@ -345,6 +420,17 @@ def submit_voice_turn(service, payload: Mapping[str, Any]) -> dict[str, Any]:
                     if turns.current == turn_id and topic and topic.kind == "weather":
                         turns.last_public = (topic, time.monotonic() + 90)
                 return {"turn_id": turn_id, "text": str(reply), "public_fact": True}
+            if (isinstance(reply, PrivateTask) and turns.server_pcm and turns.bind_speaker_turn
+                    and turns.reader_identity and turns.reader_identity[0] == "owner" and len(reply) <= 480):
+                from eva.operations.wall_task_audio import warm
+
+                if warm(service):
+                    with turns.lock:
+                        if turns.current == turn_id and turns.reader_identity:
+                            turns.task_replay = _TaskReplay(
+                                _question_key(text), str(reply), turns.reader_identity, time.monotonic() + 60,
+                            )
+                            return {"turn_id": turn_id, "text": str(reply), "task_audio": True}
             if isinstance(reply, GuestReply):
                 return {"turn_id": turn_id, "text": str(reply), "guest_reply": True}
             if isinstance(reply, WallReply) and call.show_on_wall:

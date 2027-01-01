@@ -46,9 +46,9 @@ def _fact_audio(scope: tuple[str, ...], key: bytes, blocks: tuple[str, ...] = ()
 class _Output:
     """A bounded queue separates the private RTP reader from HTTP backpressure."""
 
-    def __init__(self, *, local_only=False):
+    def __init__(self, *, local_only=False, capacity=180):
         self.local_only = local_only
-        self.packets = queue.Queue(maxsize=180)
+        self.packets = queue.Queue(maxsize=capacity)
         self.connect = threading.Event()
         self.submitted = threading.Event()
         self.stop = threading.Event()
@@ -295,11 +295,15 @@ def response(service, call, turns, tid, text, check, permitted):
         clip, turns.last_clip = turns.last_clip, None
         replay = cached or (clip[2] if clip and clip[0] == key and clip[3] == identity
                             and time.monotonic() < clip[1] else ())
-        if current and (replay or (current.key and (current.tid != tid or current.key != key))
+        keep_reader = bool(current and current.idle_since is not None and current.identity == identity
+                           and not current.stop.is_set() and not current.expired())
+        if current and ((replay and not keep_reader) or (current.key and (current.tid != tid or current.key != key))
                         or (current.idle_since is not None and current.identity != identity)):
             current.stop.set()
         if replay:
-            output = turns.reader = _Output()
+            output = _Output(capacity=len(replay) + 1)
+            if not keep_reader:
+                turns.reader = output
             for block in replay:
                 output.packets.put_nowait(block)
             output.packets.put_nowait(None)
@@ -335,6 +339,8 @@ def response(service, call, turns, tid, text, check, permitted):
         field = "pcm24" if turns.server_pcm else "mp3"
         deadline = 0.0
         saved = []
+        task = turns.task_replay
+        limit = 320 if task and task.identity == identity and task.answer == text else 120
         try:
             while True:
                 check()
@@ -368,9 +374,9 @@ def response(service, call, turns, tid, text, check, permitted):
                 if output.stop.is_set():
                     continue
                 completed = packet is None
-                if not completed and not replay and len(saved) < 121:
+                if not completed and not replay and len(saved) <= limit:
                     saved.append(packet)
-                if completed and 0 < len(saved) <= 120 and len(text) <= 240:
+                if completed and 0 < len(saved) <= limit and (len(text) <= 240 or limit == 320):
                     with turns.lock:
                         if turns.current == tid:
                             if scope:
@@ -387,6 +393,8 @@ def response(service, call, turns, tid, text, check, permitted):
             reason = "inactive"
         finally:
             with turns.lock:
+                if not completed and keep_reader and turns.reader is current and current:
+                    current.stop.set()
                 if (completed and output.reusable and output.identity is not None
                         and turns.current == tid and turns.reader is output and not output.stop.is_set()):
                     output.key = output.tid = None
