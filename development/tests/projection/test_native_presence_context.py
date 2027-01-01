@@ -52,6 +52,67 @@ def test_missing_subject_precedes_alias_and_journal_resolution(path):
         getattr(memory, path)(replace(_query(), subject_ids=("other",)))
 
 
+@pytest.mark.parametrize("extra", [None, "development", "shield"])
+def test_contact_reuses_only_the_current_post_source_check(monkeypatch, extra):
+    from eva.application import housemate_development
+
+    query = _query()
+    calls = []
+
+    def aliases(_):
+        calls.append("binding")
+        return ("alias",)
+
+    def sources(*_):
+        calls.append("source")
+        return ()
+
+    def project(current, *_):
+        calls.append("development")
+        return current
+
+    def shield():
+        calls.append("shield")
+        return False
+
+    monkeypatch.setattr(housemate_development, "with_current_development", project)
+    memory = HindsightMemoryEngine(
+        HindsightProjectionConfig("http://memory.local"),
+        private_alias_resolver=aliases,
+        private_source_resolver=sources,
+        development_projection=object() if extra == "development" else None,
+        private_shield=shield if extra == "shield" else None,
+    )
+    for _ in range(2):
+        calls.clear()
+        memory.read_contact_context(query)
+        assert calls.count("source") == 1
+        assert calls.count("binding") == (2 if extra is None else 3)
+        assert calls[0] == calls[-1] == "binding"
+        assert calls.index("source") < calls.index("binding", 1)
+
+
+def test_revocation_during_source_read_discards_contact(monkeypatch):
+    from eva.application import preference_feedback
+
+    query = _query()
+    linked = True
+
+    def sources(*_):
+        nonlocal linked
+        linked = False
+        return preference_feedback.PrivateSources((), ())
+
+    monkeypatch.setattr(preference_feedback, "preference_hint", lambda *_: "private hint")
+    memory = HindsightMemoryEngine(
+        HindsightProjectionConfig("http://memory.local"),
+        private_alias_resolver=lambda _: ("alias",) if linked else (),
+        private_source_resolver=sources,
+    )
+    assert memory.read_contact_context(query) == memory._empty_presence(query)
+    assert not linked
+
+
 def test_post_read_shield_drops_private_enrichment(monkeypatch):
     from eva.application import housemate_development
 

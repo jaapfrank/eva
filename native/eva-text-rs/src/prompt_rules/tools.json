@@ -580,6 +580,6 @@
   "preamble": {
     "type": "string",
     "maxLength": 1000,
-    "description": "Korte natuurlijke voorafzin voor deze echte actie, hoogstens 35 woorden; leeg als geen voorafzin past. Geen uitvoeringsclaim of onbewezen feiten. Wordt alleen aangeboden na validatie van de hele modelreactie."
+    "description": "Voorafzin of lege tekst"
   }
 }

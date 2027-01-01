@@ -49,7 +49,9 @@ fn prompt_catalog_valid<'p>(tools: &Obj<'p>, registered: &Obj<'p>, voice: &Obj<'
             break;
         }
     }
-    if !has_search && !deferred {
+    // A speech-only catalog can have no deferred tools. Its descriptors still
+    // have to match the currently authorized voice schema exactly.
+    if !has_search && !deferred && (voice.is_none() || items.is_empty()) {
         return Ok(true);
     }
     let host = py.import(HOST)?;

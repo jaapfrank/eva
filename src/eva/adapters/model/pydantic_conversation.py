@@ -821,8 +821,6 @@ class PydanticConversationModel:
             available_actions, action_tools, receipts, not guest and not social,
             SPEAK_DESCRIPTOR.name, _registry()["_MEMORY_SEARCH_TOOL"])
         voice = current_voice_context()
-        if voice is not None and SPEAK_DESCRIPTOR.name in available_actions:
-            pydantic_catalog = tuple(_voice_preamble_tool(tool) for tool in pydantic_catalog)
         prompt, window = conversation_prompt(turn), recent_messages[-12:]
         starts = native_text().model_history(window)
         compact, first = native_text().prompt_window(
@@ -834,8 +832,10 @@ class PydanticConversationModel:
         scene = conversation_scene(turn, guest=guest, social=social, after_action=bool(receipts))
         knowledge = (native_text().prompt_knowledge(turn, prompt, window, identity, available_actions, sizes)
                      if compact and voice is None and scene == "ordinary" else None)
-        if compact and voice is None:
+        if compact:
             pydantic_catalog = brief_tools(self, pydantic_catalog, knowledge=bool(knowledge))
+        if voice is not None and SPEAK_DESCRIPTOR.name in available_actions:
+            pydantic_catalog = tuple(_voice_preamble_tool(tool) for tool in pydantic_catalog)
         while True:
             shown = selected_recent
             if compact and voice is None and not knowledge and turn.conversation_id.startswith("dashboard:"):

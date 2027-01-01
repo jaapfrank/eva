@@ -61,8 +61,13 @@ fn retention_contact<'p>(py: Python<'p>, owner: &Obj<'p>, query: &Obj<'p>) -> Py
     }
     // A native style summary cannot establish current journal revisions.
     let empty = owner.call_method1("_empty_presence", (query,))?;
-    let current = retention_presence(py, owner, query, &empty)?;
-    if principals.ne(owner.call_method1("_private_recall_principals", (query,))?)? {
+    let mut checked = None;
+    let current = presence(py, owner, query, &empty, &mut checked)?;
+    let after = match checked {
+        Some(verified) => verified,
+        None => owner.call_method1("_private_recall_principals", (query,))?,
+    };
+    if principals.ne(after)? {
         return owner.call_method1("_empty_presence", (query,));
     }
     Ok(current)
@@ -74,6 +79,16 @@ pub(crate) fn retention_presence<'p>(
     owner: &Obj<'p>,
     query: &Obj<'p>,
     memory: &Obj<'p>,
+) -> PyResult<Obj<'p>> {
+    presence(py, owner, query, memory, &mut None)
+}
+
+fn presence<'p>(
+    py: Python<'p>,
+    owner: &Obj<'p>,
+    query: &Obj<'p>,
+    memory: &Obj<'p>,
+    checked: &mut Option<Obj<'p>>,
 ) -> PyResult<Obj<'p>> {
     let private = query.getattr("audience")?.getattr("kind")?.eq("private_person")?;
     let shield = if private {
@@ -90,7 +105,7 @@ pub(crate) fn retention_presence<'p>(
         || memory.getattr("confirmed_facts")?.is_truthy()?
         || !memory.getattr("preference_hint")?.is_none()
     {
-        let (recall, facts, hint) = super::private::current_sources(py, owner, query, memory)?;
+        let (recall, facts, hint) = super::private::current_sources(py, owner, query, memory, checked)?;
         let style = if journal {
             py.None().into_bound(py)
         } else {
@@ -102,6 +117,12 @@ pub(crate) fn retention_presence<'p>(
         memory.clone()
     };
     let development = owner.getattr("_development_projection")?;
+    // Only the source-only path can use the post-read check as its final
+    // check. A later projection or privacy callback can cross another I/O
+    // boundary. Always re-read the binding after either one.
+    if !development.is_none() || !shield.is_none() {
+        *checked = None;
+    }
     if !development.is_none() {
         current = py
             .import("eva.application.housemate_development")?

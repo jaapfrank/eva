@@ -300,17 +300,13 @@ pub(super) const REPOSITORY: &str = "De receipt bevat de werkelijk gekozen repos
     geen interne events of hashes tenzij daarom wordt gevraagd.";
 pub(super) const INTEREST: &str = "De persoonlijke interesse uit de action receipt is werkelijk en duurzaam vastgelegd. Baseer je antwoord op \
     precies die receipt.";
-pub(super) const VOICE: &str = "\n\nVul bij een gewone toegelaten toolkeuze _spoken_preamble in met één korte natuurlijke voorafzin, samen \
-    met de echte toolargumenten in dezelfde request. Laat dit veld leeg als geen voorafzin past; het is geen \
-    argument voor de externe tool. Als dat veld niet aangeboden is, kan expliciete commentary dezelfde rol \
-    vervullen. De voorafzin wordt pas na validatie aangeboden; gebruik geen final_answer bij een toolcall. Dit is \
-    geen eindantwoord of bewijs dat de actie al uitgevoerd is. Gebruik speak_and_continue alleen wanneer een los \
-    eerste antwoorddeel nodig is zonder dat je in dezelfde beslissing een gewone tool kiest. Formuleer zelf \
-    vanuit het gesprek, zonder vaste wachtzin of onbewezen resultaat. Heb je nog geen antwoordinhoud, houd de \
-    denkreactie bij hoogstens acht woorden: een kleine aarzeling of gedachte die hier past. Bij een vraag over je \
-    eigen dag denk je even terug; kondig geen externe navraag aan. Een al bekend inhoudelijk antwoorddeel mag \
-    langer zijn. Maak van die tussenreactie geen toelichting over je betrouwbaarheid, verzinnen, brongebruik of \
-    antwoordregels. Kun je nu al inhoudelijk antwoorden, antwoord dan direct zonder tussenreactie.";
+pub(super) const VOICE: &str = "\n\nBij een toolcall: vul _spoken_preamble in dezelfde request in, buiten de externe argumenten. \
+    Gebruik een lege tekst als er geen voorafzin past. Zonder dit veld mag commentary die rol vervullen. \
+    Alleen na validatie, zonder final_answer of uitvoeringsclaim. Gebruik speak_and_continue alleen voor \
+    een los eerste deel zonder gewone toolcall. Hoogstens 35 woorden, bij een denkreactie zonder inhoud \
+    hoogstens acht woorden. Spreek vanuit het gesprek, zonder vaste wachtzin of uitleg over je regels, \
+    betrouwbaarheid of bronnen. Denk bij je eigen dag terug zonder een externe navraag aan te kondigen. \
+    Als je al kunt antwoorden, doe dat direct.";
 pub(super) const PERSONAL: &str = "Geef je eigen digitaal perspectief en antwoord als jezelf, niet vanuit een vaste antwoordvorm. Haak warm in \
     op één detail dat ertoe doet. Zeg wat jij zou kiezen en waarom als je om raad wordt gevraagd. Verzin geen \
     menselijke belevenissen. Gebruik een herinnering alleen als die hier iets verandert. Reageer op een bedankje \
