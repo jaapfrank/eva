@@ -17,7 +17,13 @@ class PublicFact(str):
     """Only the fixed public computation in Core may issue this marker."""
 
 
+class PrivateTask(str):
+    """Core has resolved a named owner task without invoking a tool or model."""
+
+
 def spoken_result(text: str, provider: object) -> str:
+    if provider == "core:private-task":
+        return PrivateTask(text)
     return PublicFact(text) if provider == "core:public-computation" else text
 
 

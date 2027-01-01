@@ -531,7 +531,7 @@ def _private_replay(service, sid, heard):
 
 def live_codex_reply(service, call, clean, prepare, *, timeout):
     """Keep live responses on their original lease. No retries or broadcasts."""
-    from eva.operations.appliance_core_reply import PublicFact, unconfirmed_reply_message
+    from eva.operations.appliance_core_reply import PrivateTask, PublicFact, unconfirmed_reply_message
 
     too_long = "Dat was te lang om in één keer door te geven. Ik heb niets verstuurd. Kun je het korter zeggen?"
     try:
@@ -680,7 +680,7 @@ def live_codex_reply(service, call, clean, prepare, *, timeout):
             if refused:
                 result = "Ik kan het antwoord hier niet meer veilig delen. Controleer de uitkomst privé."
             else:
-                result = reply if public else (
+                result = reply if public or isinstance(reply, PrivateTask) and not error and audience == "owner" else (
                     str(reply or "").strip() or unconfirmed_reply_message(error))
                 if visual and reply and not error:
                     result = wall_reply(result)
