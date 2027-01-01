@@ -138,6 +138,7 @@ pub(crate) fn conversation_commentary<'py>(
         || !voice.getattr("allow_interim_speech")?.is_truthy()?
         || offered
         || !result.getattr("text_phase")?.eq("commentary")?
+        || ports.getattr("review")?.call_method1("interim_claim", (result.getattr("text")?,))?.is_truthy()?
     {
         return Ok((names, offered));
     }

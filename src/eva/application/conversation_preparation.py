@@ -211,7 +211,7 @@ class TurnPorts:
             (
                 stream_conversation_text(lambda _delta: None)
                 if blocked
-                else review.stream(_TEXT_DELTA_SINK, _TEXT_DELTA_PARTS, completed, available_names)
+                else review.stream(_TEXT_DELTA_SINK, _TEXT_DELTA_PARTS, available_names)
             ),
         ):
             model_started_at = core.monotonic()

@@ -1,5 +1,6 @@
 """Private tool selection, continuation, cancellation and synthetic provider boundary."""
 from collections import deque
+from contextlib import nullcontext
 from dataclasses import replace
 
 import pytest
@@ -353,3 +354,108 @@ def test_unverified_voice_or_active_work_does_not_gain_discovery():
             actions = Meter()
             answer, _ = speak(actions, DENIAL, msg=replace(TASK, conversation_id="voice:fixture"))
             assert answer.text == DENIAL and not actions.jobs
+
+
+@pytest.mark.parametrize("channel", ["dashboard:fixture", "telegram:123", "voice:fixture"])
+def test_memory_search_is_not_a_check_of_available_services(channel):
+    from eva.application.voice_context import VoiceContext, voice_context
+
+    emitted = []
+    actions = Meter()
+    recall = Call("memory", "search_personal_memory", {"query_text": "mijn pomp"})
+    context = voice_context(VoiceContext((), (), lambda _: None, lambda _: None)) if channel.startswith("voice:") else nullcontext()
+    with context, stream_conversation_text(emitted.append):
+        answer, requests = speak(actions, recall, DENIAL, LOOKUP, MEASURE, CORRECT,
+                                 msg=replace(TASK, conversation_id=channel))
+    assert answer.text == CORRECT and emitted == [CORRECT]
+    assert requests[2]["completed_action"].call == recall
+    assert requests[2]["available_actions"] == (FIND,)
+    assert "nog niet gecontroleerd" in " ".join(requests[2]["self_context"])
+    assert list(actions.jobs.values()) == [FIND, USE]
+
+
+@pytest.mark.parametrize("position", ["before", "after", "alone"])
+def test_spoken_progress_neither_authorizes_work_nor_proves_a_source_check(position):
+    from eva.application.voice_context import VoiceContext, voice_context
+
+    actions, events, emitted = Meter(), [], []
+    recall = Call("memory", "search_personal_memory", {"query_text": "mijn pomp"})
+    spoken = Call("speak", "speak_and_continue", {"text": "Ik kijk even."})
+    steps = {"before": (spoken, recall), "after": (recall, spoken), "alone": (spoken,)}[position]
+    with voice_context(VoiceContext((), (), lambda _: None, events.append)), stream_conversation_text(emitted.append):
+        answer, requests = speak(actions, *steps, DENIAL, LOOKUP, PREMATURE, MEASURE, CORRECT,
+                                 msg=replace(TASK, conversation_id="voice:fixture"))
+    assert answer.text == CORRECT and emitted == [CORRECT]
+    assert requests[len(steps) + 1]["available_actions"] == (FIND,)
+    assert list(actions.jobs.values()) == [FIND, USE]
+    assert len([e for e in events if e["type"] == "spoken_update"]) == 1
+
+
+def test_access_denial_after_recall_stops_on_revocation():
+    actions = Meter()
+    recall = Call("memory", "search_personal_memory", {"query_text": "mijn pomp"})
+
+    def revoke(turn, usage):
+        if usage.input_tokens == 20:
+            actions.authorized = False
+
+    answer, requests = speak(actions, recall, DENIAL, check=revoke)
+    assert answer.text == DENIAL and len(requests) == 2 and not actions.jobs
+    assert not actions.authorized
+
+
+@pytest.mark.parametrize("draft", [DENIAL, PROMISE, "Ik heb het aangepast."])
+def test_unbound_speaker_cannot_reopen_a_previous_task_after_recall(draft):
+    from eva.application.direct_contact import UNBOUND_TURN
+
+    actions = Meter()
+    recall = Call("memory", "search_personal_memory", {"query_text": "mijn pomp"})
+    task = replace(TASK, text=UNBOUND_TURN + "Doe die dan maar.")
+    answer, requests = speak(actions, recall, draft, msg=task)
+    assert len(requests) == 2 and not actions.jobs
+    assert (answer.text == draft) == (draft == DENIAL)
+
+
+def test_interim_speech_does_not_confirm_a_change_or_mask_an_actual_write():
+    from eva.application.voice_context import VoiceContext, voice_context
+    from tests.application.test_change_evidence import CLAIM, Device, REQUEST, WRITE
+
+    spoken = Call("speak", "speak_and_continue", {"text": "Ik kijk even."})
+    for steps in ((spoken, CLAIM, WRITE, CLAIM), (spoken, WRITE, CLAIM)):
+        actions, stream = Device(), []
+        with voice_context(VoiceContext((), (), lambda _: None, lambda _: None)), stream_conversation_text(stream.append):
+            answer, requests = speak(actions, *steps, msg=replace(REQUEST, conversation_id="voice:fixture"))
+        assert answer.text == CLAIM and stream == [CLAIM]
+        assert len(requests) == len(steps) and list(actions.jobs) == [WRITE.call_id]
+
+
+@pytest.mark.parametrize("draft", ["Ik heb de taak gestart.", "Ik heb het aangepast.", DENIAL])
+@pytest.mark.parametrize("via_tool", [True, False])
+def test_unverified_interim_claim_is_never_spoken_or_counted_as_a_real_step(draft, via_tool):
+    from eva.application.conversation import ConversationModelResult
+    from eva.application.voice_context import VoiceContext, voice_context
+
+    actions, events = Meter(), []
+
+    class Script:
+        calls = 0
+
+        def generate(self, *args, **context):
+            self.calls += 1
+            if self.calls == 1 and via_tool:
+                speech = Call("speech", "speak_and_continue", {"text": draft})
+                return ConversationModelResult(None, "fixture", speech)
+            if not context["completed_action"]:
+                if via_tool:
+                    assert "speak_and_continue" not in context["available_actions"]
+                return ConversationModelResult(draft, "fixture", MEASURE, text_phase="commentary")
+            assert context["completed_action"].call == MEASURE
+            return ConversationModelResult(CORRECT, "fixture")
+
+    script = Script()
+    with voice_context(VoiceContext((), (), lambda _: None, events.append)):
+        answer = LivingConversation(_Memory(), script, IDENTITY, actions, contact_model=script).respond(
+            replace(TASK, conversation_id="voice:fixture"))
+    assert not [event for event in events if event["type"] == "spoken_update"]
+    assert answer.text == CORRECT and list(actions.jobs) == ["measure"]
+    assert script.calls == (3 if via_tool else 2)

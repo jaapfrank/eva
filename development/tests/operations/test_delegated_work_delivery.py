@@ -171,3 +171,37 @@ def test_database_loss_cannot_replay_or_leak_provider_details(monkeypatch, caplo
     assert len(sent) == 1 and len(writes) == 4
     assert 'ConnectionError' in caplog.text
     assert 'private database connection detail' not in caplog.text
+
+
+@pytest.mark.parametrize("outcome", ["recovered", "expired", "revoked", "unavailable"])
+def test_authority_interruption_after_first_part_never_replays_that_part(monkeypatch, outcome):
+    store = Store("a" * 3000 + "b" * 3000 + "c" * 1000)
+    now = [NOW]
+    sent = []
+    interrupted = []
+    original = store.authorize_delivery
+
+    def authorize(*args, **kwargs):
+        if len(sent) == 1 and (not interrupted or outcome == "unavailable"):
+            interrupted.append(True)
+            if outcome == "expired":
+                now[0] = store.claim.deadline
+            if outcome == "revoked":
+                store.result = None
+            raise ConnectionError("read interrupted")
+        return original(*args, **kwargs)
+
+    def send(text, **kwargs):
+        sent.append(text)
+        return f"telegram:42:{len(sent)}"
+
+    monkeypatch.setattr(store, "authorize_delivery", authorize)
+    worker = _receipt_worker(store, send, lambda: now[0])
+    assert worker.run_once() == ("acknowledged" if outcome == "recovered" else "ambiguous")
+    assert len(interrupted) == (3 if outcome == "unavailable" else 1)
+    if outcome == "recovered":
+        assert "".join(sent) == store.result.output
+        assert store.calls[-1] == ("ack", f"telegram:42:{len(sent)}")
+    else:
+        assert len(sent) == 1
+        assert store.calls[-1][0] == "ambiguous"

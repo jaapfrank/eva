@@ -130,6 +130,38 @@ def test_telegram_documents_claim_once_restart_ack_and_no_fake_research(completi
     assert c['adapter'].store.state(goal_id,str(c['owner'])).delivery_status == 'accepted'
 
 
+def test_closed_document_skips_changed_source_and_keeps_next_result_deliverable(completion, monkeypatch):
+    c = completion
+    _, first = c['start']()
+    c['finish'](first)
+    original = first['plan']['goal_id']
+    now = c['at'][0]
+    delivery = c['delivery']
+    claimed = delivery.claim_next(now=now)
+    assert claimed.work_id == original
+    load = c['source'].load
+    reads = []
+
+    def changed_source(work_id):
+        reads.append(work_id)
+        if work_id == original:
+            raise ValueError('document version or recipient has changed')
+        return load(work_id)
+
+    monkeypatch.setattr(c['source'], 'load', changed_source)
+    assert delivery.claim_next(now=now) is None
+    assert reads == []
+    assert delivery.acknowledge(claimed, 'telegram:42:7', now=now) == 'acknowledged'
+    _, second = c['start'](content='A newer document for the same person')
+    c['finish'](second)
+    restarted = PostgresDelegatedWorkDeliveryStore(c['work'],
+        destination_authority=delivery._destination_authority, document_source=c['source'])
+    next_claim = restarted.claim_next(now=now)
+    assert next_claim.work_id == second['plan']['goal_id']
+    assert reads and set(reads) == {next_claim.work_id}
+    assert restarted.rejection_counts() == {}
+
+
 @pytest.mark.parametrize('change', ['pairing', 'binding', 'stop', 'mandate'])
 def test_current_authority_changes_block_before_claim_and_between_parts(completion, change):
     c = completion

@@ -255,7 +255,12 @@ class PostgresSensoryEventStore:
     def _exchange_opportunity(self, connection, scope, source, now, *, family=False):
         """One decision and an optional revisit bound to the exact original evidence."""
         from eva.contracts.timestamps import parse_utc_timestamp
-        identity = {"family_episode": source["episode"]} if family else {"private_exchange": source}
+        # A correction or erasure of supporting context cannot create another
+        # opportunity for the same trigger, including across upgrades.
+        if family:
+            identity = {"family_episode": source["episode"]}
+        else:
+            identity = {"private_exchange": {k: source[k] for k in ("local_date", "source_sha256")}}
         key = str(int(canonical_sha256(identity), 16))
         thread = self._decision_prefix + key
         c, e = operational_checkpoints.c, operational_events.c
@@ -284,6 +289,8 @@ class PostgresSensoryEventStore:
                 return None, False
             if source.get("deferred"):
                 reference = timing_key
+        elif data.get("exchange_revisit_context") != source.get("earlier_sha256"):
+            return None, False
         revisit_id = str(int(canonical_sha256({"private_revisit": reference}), 16))
         if connection.scalar(sa.select(c.phase).where(
                 c.tenant_id == scope.tenant_id, c.installation_id == scope.installation_id,

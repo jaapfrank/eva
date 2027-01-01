@@ -38,7 +38,7 @@ def allowed_followup(arguments: dict[str, Any], contact_allowed: bool, *, contex
 
 def prepare_followup(body: dict[str, Any], name: str, character: str, contact_allowed: bool,
                      context: dict | None, *, revisit=False) -> None:
-    """Expose just this exchange, never dump unrelated household history."""
+    """Expose the current exchange and only its bounded, verified context."""
     native_text().review_prepare_followup(body, name, character, contact_allowed, context, revisit)
 
 

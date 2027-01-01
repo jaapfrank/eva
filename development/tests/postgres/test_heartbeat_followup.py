@@ -595,6 +595,73 @@ def test_new_exchange_after_silence_gets_a_new_opportunity(opening):
     assert state.model.evaluate_sensory_event.call_count == 3
 
 
+@pytest.mark.parametrize("stage", ["dispatch", "delivery", "revisit", "restart"])
+def test_private_context_includes_the_correction_and_expires_with_each_source(opening, stage):
+    from eva.adapters.model.private_conversation_followup import prepare_followup
+    from eva.contracts.canonical_json import canonical_json_bytes
+
+    state = opening
+    wish = seed(state.case, "wish", seconds=7200, content="Ik wil een verhaal over een draak.")
+    correction = seed(state.case, "correction", seconds=3600, conversation="voice:private",
+                      content="Toch liever over een muis.")
+    seed(state.case, "other", seconds=2600, principal="person:other", content="Andere bewoner")
+    latest = seed(state.case, "limit", seconds=1800, content="Voor het slapengaan, dus hou het rustig.")
+    assert state.store.schedule_context_review(now=NOW) == "scheduled"
+    if stage == "dispatch":
+        erase(state, correction)
+        state.tick()
+        assert state.run() == "cancelled"
+        state.model.evaluate_sensory_event.assert_not_called()
+        return
+    if stage == "delivery":
+        state.model.evaluate_sensory_event.return_value = FreeWillDecision(
+            "respond", "Opening", 1, "test", expression="De muis dekte de maan toe met een wolkje.")
+    if stage == "revisit":
+        state.model.evaluate_sensory_event.return_value = FreeWillDecision(
+            "silence", "Wait", 0, "test", next_attention=NextAttention(NOW + timedelta(minutes=5), "Later"))
+    state.tick()
+    assert state.run() == ("respond" if stage == "delivery" else "silence")
+    call = state.model.evaluate_sensory_event.call_args
+    ctx = call.kwargs["private_day_context"]
+    assert len(canonical_json_bytes(ctx)) <= 4096
+    body = {}
+    prepare_followup(body, "Eva", "Huisgenoot", True, ctx)
+    review = json.loads(body["input"][0]["content"])
+    assert review["private_day_context"]["text"] == latest.content
+    assert [row["text"] for row in review["earlier"]] == [correction.content, wish.content]
+    assert "Andere bewoner" not in str(body) and "source_ref" not in str(body)
+    ref = call.args[0].payload["private_exchange_source"]
+    assert len(ref["earlier_sha256"]) == 2 and correction.content not in str(ref)
+    if stage == "delivery":
+        message = state.store.claim_next_expression(now=NOW)
+        state.store.authorize_private_expression(message, now=NOW)
+        erase(state, correction)
+        with pytest.raises(ValueError):
+            state.store.authorize_private_expression(message, now=NOW)
+        return
+    erase(state, correction)
+    restarted = followups(state.auth, state.old,
+        private_exchange_reader=private_followup.PrivateExchangeSource(lambda: state.runtime))
+    assert restarted.schedule_context_review(now=NOW + timedelta(minutes=10)) == "idle"
+    state.model.evaluate_sensory_event.assert_called_once()
+
+
+@pytest.mark.parametrize("barrier", ["truncated", "dismissed", "unanswered", "late_reply"])
+def test_private_context_cannot_skip_a_missing_or_partial_correction(opening, barrier):
+    state = opening
+    seed(state.case, "past", seconds=7200)
+    seed(state.case, "correction", seconds=3600,
+         content={"truncated": "Lang. " * 120, "dismissed": "Hoeft niet meer."}.get(barrier, "Ik denk nog na."),
+         reply_mode=None if barrier == "unanswered" else "reply", reply_delay=1900 if barrier == "late_reply" else 0)
+    doc = seed(state.case, "latest", seconds=1800)
+    state.tick()
+    assert state.run() == "silence"
+    call = state.model.evaluate_sensory_event.call_args
+    source, = call.kwargs["private_day_context"]["sources"]
+    assert source["text"] == doc.content
+    assert "earlier_sha256" not in call.args[0].payload["private_exchange_source"]
+
+
 def test_many_delivered_messages_on_one_day_are_chosen_by_eva(opening):
     state = opening
     for i in range(6):

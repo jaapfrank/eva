@@ -12,10 +12,9 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(tool_discovery_only, m)?)?;
     m.add_function(wrap_pyfunction!(tool_inventory, m)?)?;
     m.add_function(wrap_pyfunction!(tool_missing, m)?)?;
-    m.add_function(wrap_pyfunction!(tool_read_context, m)?)?;
+    m.add_function(wrap_pyfunction!(tool_review, m)?)?;
     m.add_function(wrap_pyfunction!(tool_change, m)?)?;
     m.add_function(wrap_pyfunction!(tool_retry, m)?)?;
-    m.add_function(wrap_pyfunction!(tool_admission_failed, m)?)?;
     Ok(())
 }
 
@@ -35,7 +34,7 @@ fn no(v: &Obj<'_>) -> bool {
     v.is(PyBool::new(v.py(), false))
 }
 fn failed(row: &Obj<'_>) -> PyResult<bool> {
-    row.py().import("eva.application.outcome_learning")?.call_method1("receipt_failures", (row,))?.is_truthy()
+    Ok(!super::work::receipt_failures(row)?.is_empty())
 }
 
 struct Entry<'p> {
@@ -433,12 +432,7 @@ fn admission(s: &str) -> bool {
             | "resume_delegated_work"
     )
 }
-#[pyfunction]
-fn tool_admission_failed(completed: &Obj<'_>) -> PyResult<bool> {
-    if completed.is_none() {
-        return Ok(false);
-    }
-    let e = Entry::new(completed)?;
+fn admission_failed(e: &Entry<'_>) -> PyResult<bool> {
     if !admission(&e.name) {
         return Ok(false);
     }
@@ -459,75 +453,94 @@ fn tool_change(row: &Obj<'_>) -> PyResult<bool> {
                 || no(&get(&d, "external_state_verified")?)
                 || failed(row)?)))
 }
+// A single snapshot for streaming, final review and authorization of a
+// reconsideration. Recalling a preference never tests access to a service.
 #[pyfunction]
-fn tool_read_context(completed: &Obj<'_>, rows: &Obj<'_>) -> PyResult<bool> {
+fn tool_review(completed: &Obj<'_>, rows: &Obj<'_>) -> PyResult<(bool, bool, bool, bool)> {
+    let empty = !rows.is_truthy()?;
     if completed.is_none() {
-        return Ok(!rows.is_truthy()?);
+        return Ok((empty, false, false, false));
     }
-    if !completed.getattr("call")?.getattr("name")?.eq("search_personal_memory")?
-        && (!rows.is_truthy()? || !completed.is(rows.get_item(-1)?))
-    {
-        return Ok(false);
-    }
+    let latest = Entry::new(completed)?;
+    let recalled = latest.name == "search_personal_memory";
+    let before_action = empty && recalled;
+    let mut read_context = recalled || (!empty && completed.is(rows.get_item(-1)?));
+    let latest_failed = failed(completed)?;
+    let mut failed_change = latest_failed
+        || matches!(text(&get(&latest.output, "status")?).as_str(), "conflict" | "timed_out" | "failed" | "rejected")
+        || yes(&get(&latest.output, "verification_conflict")?);
     for row in rows.try_iter()? {
         let row = row?;
-        let e = Entry::new(&row)?;
-        let d = &e.output;
-        if admission(&e.name)
-            || !get(d, "status")?.eq("verified")?
-            || yes(&get(d, "verification_conflict")?)
-            || failed(&row)?
-        {
+        if !failed_change && tool_change(&row)? {
+            failed_change = true;
+        }
+        if !read_context {
+            if failed_change {
+                break;
+            }
+            continue;
+        }
+        read_context = if row.is(completed) {
+            !latest_failed && verified_read(&row, &latest)?
+        } else {
+            !failed(&row)? && verified_read(&row, &Entry::new(&row)?)?
+        };
+    }
+    Ok((before_action, read_context, failed_change && !read_context, admission_failed(&latest)?))
+}
+
+fn verified_read(row: &Obj<'_>, e: &Entry<'_>) -> PyResult<bool> {
+    let d = &e.output;
+    if admission(&e.name) || !get(d, "status")?.eq("verified")? || yes(&get(d, "verification_conflict")?) {
+        return Ok(false);
+    }
+    if e.name == "get_delegated_work" {
+        let work = get(&get(d, "operation_result")?, "work")?;
+        if matches!(text(&get(&work, "state")?).as_str(), "admitted" | "call_started") {
             return Ok(false);
         }
-        if e.name == "get_delegated_work" {
-            let work = get(&get(d, "operation_result")?, "work")?;
-            if matches!(text(&get(&work, "state")?).as_str(), "admitted" | "call_started") {
-                return Ok(false);
-            }
+    }
+    let mut any_kind = false;
+    let mut invoke = true;
+    let mut read = true;
+    for data in [d, &e.evidence] {
+        if !data.is_instance_of::<PyDict>() || !data.contains("operation_kind")? {
+            continue;
         }
-        let mut any_kind = false;
-        let mut invoke = true;
-        let mut read = true;
-        for data in [d, &e.evidence] {
-            if !data.is_instance_of::<PyDict>() || !data.contains("operation_kind")? {
-                continue;
-            }
-            let kind = data.get_item("operation_kind")?;
-            any_kind = true;
-            invoke &= kind.eq("invoke")?;
-            read &= kind.eq("read")?;
-        }
-        if any_kind && !read {
-            if !invoke {
-                return Ok(false);
-            }
-            let policy = row
-                .py()
-                .import("eva.providers.receipt_policies")?
-                .call_method1("receipt_policy", (&e.name,))?;
-            if !policy.hasattr("checkpoint_source_read")? {
-                return Ok(false);
-            }
-            let verify = policy.getattr("checkpoint_source_read")?;
-            if !verify.is_callable() || verify.call1((&row,))?.is_none() {
-                return Ok(false);
-            }
-        } else if !any_kind
-            && !matches!(
-                e.name.as_str(),
-                "search_public_info"
-                    | "read_recent_activity"
-                    | "list_delegated_work"
-                    | "list_scheduled_work"
-                    | "search_delegated_work"
-                    | "get_delegated_work"
-                    | "get_related_work"
-            )
-            && !Registry::default().catalog(&e)?
-        {
+        let kind = data.get_item("operation_kind")?;
+        any_kind = true;
+        invoke &= kind.eq("invoke")?;
+        read &= kind.eq("read")?;
+    }
+    if any_kind && !read {
+        if !invoke {
             return Ok(false);
         }
+        let policy = row
+            .py()
+            .import("eva.providers.receipt_policies")?
+            .call_method1("receipt_policy", (&e.name,))?;
+        if !policy.hasattr("checkpoint_source_read")? {
+            return Ok(false);
+        }
+        let verify = policy.getattr("checkpoint_source_read")?;
+        if !verify.is_callable() || verify.call1((row,))?.is_none() {
+            return Ok(false);
+        }
+    } else if !any_kind
+        && !matches!(
+            e.name.as_str(),
+            "search_public_info"
+                | "read_recent_activity"
+                | "list_delegated_work"
+                | "list_scheduled_work"
+                | "search_delegated_work"
+                | "get_delegated_work"
+                | "get_related_work"
+        )
+        && !Registry::default().catalog(e)?
+    {
+        return Ok(false);
     }
     Ok(true)
 }

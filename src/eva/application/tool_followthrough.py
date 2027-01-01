@@ -8,7 +8,7 @@ from dataclasses import dataclass, replace
 
 from eva.application.action_claims import CHANGE_LEADS, PROMISE_LEADS, change_claim, commitment
 from eva.application.background_execution import background_execution_namespace
-from eva.application.conversation import ConversationActionReceipt, ConversationModelResult, MEMORY_SEARCH_ACTION
+from eva.application.conversation import ConversationActionReceipt, ConversationModelResult
 from eva.application.task_runtime import engine
 from eva.application.tool_discovery import (
     DISCOVERY_GUIDANCE,
@@ -114,6 +114,8 @@ class ToolReview:
     explain: bool = False
     denied: bool = False
     promised: bool = False
+    before_action: bool = True
+    admission_failed: bool = False
     read_context: bool = False
     promise_source: ConversationActionReceipt | None = None
     checked: bool = False
@@ -158,12 +160,24 @@ class ToolReview:
             return tuple(name for name in names if name == "build_and_run_capability")
         return names
 
-    def stream(self, sink_var, parts_var, completed, names):
-        denials = completed is None and not self.denied and not self.promised and "discover_tools" in names
-        check_reply = self.read_context or self.failed_change or engine().tool_admission_failed(completed)
+    def can_check_access(self, names):
+        return (self.enabled and self.before_action and not self.denied and not self.promised
+                and (self.explain or not self.block_retry) and "discover_tools" in names)
+
+    @staticmethod
+    def interim_claim(text):
+        """Check both forms of interim speech before offering audio to a listener."""
+        if not isinstance(text, str):
+            return False
+        words = " ".join(text.split())
+        return bool(_DENIAL.match(words[:200]) or change_claim(words) or commitment(words, after_read=True))
+
+    def stream(self, sink_var, parts_var, names):
+        denials = self.can_check_access(names)
+        check_reply = self.read_context or self.failed_change or self.admission_failed
         if (self.check_changes or self.enabled and (denials or not self.explain)) and (
-                completed is None or check_reply) and sink_var.get() is not None:
-            return _hold_draft(sink_var, parts_var, denials=self.enabled and denials,
+                self.before_action or check_reply) and sink_var.get() is not None:
+            return _hold_draft(sink_var, parts_var, denials=denials,
                                promises=self.enabled and not self.explain,
                                after_read=check_reply, changes=self.check_changes)
         return nullcontext()
@@ -235,15 +249,9 @@ class ToolReview:
         self.gap = None
         self.storage_notice = ""
         self.empty_lookup = False
-        from eva.application.outcome_learning import receipt_failures
-        self.failed_change = bool(self.check_changes and completed is not None and (
-            completed.output.get("status") in ("conflict", "timed_out", "failed", "rejected")
-            or completed.output.get("verification_conflict") is True or receipt_failures(completed)
-            or any(engine().tool_change(row) for row in receipts)))
-        self.read_context = bool((self.check_changes or self.enabled and not self.explain) and completed is not None
-                                 and engine().tool_read_context(completed, receipts))
-        if self.read_context:
-            self.failed_change = False
+        if self.enabled or self.check_changes:
+            self.before_action, self.read_context, self.failed_change, self.admission_failed = (
+                engine().tool_review(completed, receipts))
         if self.enabled and not self.explain and receipts and completed is receipts[-1]:
             from eva.application.skill_evidence import skill_gap
             from eva.application.skill_guidance import recovery_guidance
@@ -301,12 +309,12 @@ class ToolReview:
                     "de passende aangeboden tool. Kies voor langer werk een beschikbare achtergrondtaak en "
                     "voor uitgesteld werk de planning. Zeg pas na bevestigde toelating dat je ermee doorgaat. "
                     "Herhaal geen eerdere stappen. Vraag bij twijfel om verduidelijking.",)
-        if self.denied and completed is None:
+        if self.denied and self.before_action:
             return (_RECHECK,)
         return ()
 
     def revalidated(self, offered: tuple[str, ...], current: object, actions, turn) -> tuple[str, ...]:
-        if current is None and (self.promise_source is None or self.promise_source.call.name == MEMORY_SEARCH_ACTION):
+        if current is None and self.before_action:
             select = getattr(actions, "available_action_names", None)
             current = select(turn) if callable(select) else ()
         if not isinstance(current, tuple):
@@ -329,7 +337,7 @@ class ToolReview:
                published: int) -> ConversationModelResult | None:
         """Return None only for a bounded new decision, never to repeat an effect."""
         text = (draft.text or "").strip()
-        if (self.enabled and not self.explain and engine().tool_admission_failed(completed)
+        if (self.enabled and not self.explain and self.admission_failed
                 and commitment(text, after_read=True)):
             return replace(draft, text="Die vervolgopdracht is niet gestart.")
         change = self.check_changes and change_claim(text)
@@ -347,15 +355,14 @@ class ToolReview:
                 return replace(draft, text="De teruggelezen waarde wijkt af van wat je vroeg.")
             return replace(draft, text="Ik heb de gevraagde wijziging niet kunnen bevestigen bij de bron.")
         if (not self.listing and not self.gap and not self.empty_lookup and not self.failed_change
-                and (self.read_context or completed is None and not receipts)
+                and (self.read_context or self.before_action)
                 and (change or self.enabled and not self.explain and commitment(text, after_read=self.read_context))):
             self.change_claim = self.change_claim or change
-            retry = not self.promised and not self.denied and not published
+            retry = not self.block_retry and not self.promised and not self.denied and not published
             self.promised = True
             self.promise_source = completed
             return None if retry and self.retry_options(available) else self.unavailable(draft)
-        if (self.enabled and not self.denied and not self.promised and not published and not receipts and completed is None
-                and "discover_tools" in available and _DENIAL.match(text[:200])):
+        if not published and self.can_check_access(available) and _DENIAL.match(text[:200]):
             self.denied = True
             return None
         if (self.empty_lookup and not self.reconsider_lookup and not published
