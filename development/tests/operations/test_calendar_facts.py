@@ -184,6 +184,7 @@ def test_repeated_room_measurement_after_calendar_and_screen_exchange(case, monk
     question = "Hoe warm is het in de woonkamer?"
     first = case.run(replace(PRIVATE, text=question))
     assert first.text == "Daar is het nu 19,5 graden."
+    assert first.provider == "core:room-measurement"
     words = question.removesuffix("?")
     screen = screen_prompt(DEVICE + LABEL + words, words)
     previous = replace(USER, text=screen, source_turn_sha256="c" * 64)
@@ -256,12 +257,15 @@ def test_local_room_followup_reads_the_current_binding(case, monkeypatch, words,
     monkeypatch.setattr(room_facts, "_station", lambda *_: station)
     case.journal.recent.return_value = _room_pair()
     result = case.run(replace(PRIVATE, text=words))
+    from eva.operations.appliance_core_reply import PublicFact, spoken_result
+    assert result.provider == "core:room-measurement"
+    assert not isinstance(spoken_result(result.text, result.provider), PublicFact)
     assert result.text == ("De luchtvochtigheid is daar nu 47 procent." if humidity else "Daar is het nu 20,5 graden.")
     station._device_context.room_measurement.assert_called_once_with(room, humidity, allow_sensor=True)
     case.model.assert_not_called()
 
 
-@pytest.mark.parametrize("provider", ["eva:direct-command", "core:public-computation", "model"])
+@pytest.mark.parametrize("provider", ["eva:direct-command", "core:public-computation", "core:room-measurement", "model"])
 def test_room_reference_uses_committed_source_and_never_a_model_guess(provider):
     from types import SimpleNamespace
     from eva.application.task_runtime import engine

@@ -177,6 +177,11 @@ def test_mic_hint_only_prepares_a_local_offer(call, monkeypatch):
         prepare_voice_turn(service, hint)
         assert thread.call_count == 1
         assert not turns.reader.connect.is_set() and not turns.reader.submitted.is_set()
+        reader = turns.reader
+        reader.claimed = True
+        prepare_voice_turn(service, dict(hint, turn_id="local_2"))
+        assert turns.reader is reader and not reader.stop.is_set()
+        reader.claimed = False
         assert not turns.expected and not turns.seen
         handler.assert_not_called()
         prepare_voice_turn(service, dict(request, stream_audio=True, handoff=True))
@@ -469,6 +474,7 @@ def test_repeat_needs_local_match_and_a_fresh_owner_check(call, monkeypatch, rol
             assert turns.last_clip and turns.last_clip[1] == 130.0
             if tid == "local_1":
                 assert turns.reader is output and not output.stop.is_set()
+                assert output.idle_since == now
         assert not warmups
         clock.monotonic = lambda: 130.0
         assert prepare_voice_audio(service, dict(hint, turn_id="local_3", pcm="AA==", offset=0, final=True))["matched"]

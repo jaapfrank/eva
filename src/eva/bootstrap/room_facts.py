@@ -45,6 +45,10 @@ def _thermostat(provider: Any, room: str, humidity: bool, inventory=None) -> flo
     )
 
 
+class RoomMeasurement(str):
+    """Keep live home readings out of the public speech cache."""
+
+
 def _ambient(provider: Any, turn: ConversationTurn, question: dict[str, str | None], *,
              followup: bool = False) -> str | None:
     """One current measurement only. Never return names, setpoints, modes or other state."""
@@ -70,8 +74,8 @@ def _ambient(provider: Any, turn: ConversationTurn, question: dict[str, str | No
     if value is None:
         return None
     if humidity:
-        return f"De luchtvochtigheid is daar nu {_fmt(value)} procent."
-    return f"Daar is het nu {_degrees(value)}."
+        return RoomMeasurement(f"De luchtvochtigheid is daar nu {_fmt(value)} procent.")
+    return RoomMeasurement(f"Daar is het nu {_degrees(value)}.")
 
 
 def room_answer(runtime: Any, turn: ConversationTurn, words: str, recent=None, plan: ReadPlan | None = None) -> str | None:

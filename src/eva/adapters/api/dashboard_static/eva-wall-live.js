@@ -7,6 +7,15 @@
     voice:rt?.selected_voice || rt?.voice || '',
     gemini:(rt?.selected_model || rt?.model || '').startsWith('gemini')
   });
+  // Once per armed page, never on a background snapshot or on a timer.
+  let prepared=false;
+  window.evaWallStandby=rt=>{
+    if (prepared || !rt || window.evaVoiceChoice(rt).gemini) return;
+    prepared=true;
+    fetch('/internal/v1/appliance/living/realtime/standby',{
+      method:'POST', credentials:'same-origin'
+    }).then(r=>{if (!r.ok) prepared=false;},()=>{prepared=false;});
+  };
   // A cold tap has no wake pre-roll. Start the existing capture immediately,
   // then move to the audio thread only during overlapping startup silence.
   // Never splice into a word, delay the microphone or feed both paths.

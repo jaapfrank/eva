@@ -3,6 +3,22 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 
+test('an armed ChatGPT wall prepares one local process without a microphone payload',()=>{
+  const window={}, requests=[];
+  vm.runInNewContext(fs.readFileSync(require.resolve('../../../src/eva/adapters/api/dashboard_static/eva-wall-live.js'),'utf8'),
+    {window,fetch:async(url,options)=>{requests.push([url,options]);return {ok:true};}});
+  window.evaWallStandby();
+  window.evaWallStandby({model:'gemini-live-1'});
+  assert.equal(requests.length,0);
+  for (let i=0;i<3;i++) window.evaWallStandby({model:'gpt-realtime-2.1'});
+  assert.equal(requests.length,1);
+  const [[url,options]]=requests;
+  assert.equal(url,'/internal/v1/appliance/living/realtime/standby');
+  assert.equal(options.method,'POST');
+  assert.equal(options.credentials,'same-origin');
+  assert.equal(options.body,undefined);
+});
+
 function fixture(){
   const window={isSecureContext:true}, events=[], calls=[], handed=[];
   const channel=()=>({label:'events',readyState:'open',close(){this.readyState='closed';},send(data){calls.push(JSON.parse(data));}});

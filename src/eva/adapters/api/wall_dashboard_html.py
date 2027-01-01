@@ -2507,6 +2507,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
   async function startWakeWordSentinel() {
     if (wallSuspended || wakeCtx || wakeStarting || wallLiveOpening || wallLiveSession || !wakeEnabled) return;
     if (window.evaNativeMic) return window.evaNativeMic.arm(() => handleWallWakeTrigger(''), ok => {
+      if (ok) window.evaWallStandby?.(snapshot?.realtime_voice);
       $('eva-orb-btn').classList.toggle('listening', ok);
       $('wake-toggle-btn').classList.toggle('on', ok);
       $('eva-voice-status').textContent = ok ? '👂 “Hé Eva” luistert via Android' : 'Microfoon niet beschikbaar. Ik probeer opnieuw.';
@@ -2589,6 +2590,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
         return;
       }
       wakeNodes = graph;
+      window.evaWallStandby?.(snapshot?.realtime_voice);
       $('eva-orb-btn').classList.add('listening');
       $('wake-toggle-btn').classList.add('on');
       updateWakeStatusLine();

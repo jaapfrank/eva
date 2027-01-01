@@ -448,9 +448,6 @@ class ApplianceSetupService:
             self.runtime_root,
             delegated_turn_handler=self._execute_codex_voice_delegation,
         )
-        lease_p = self.runtime_root / "model-lease" / "auth.json"
-        if not dry_run_apply and lease_p.is_file():
-            self._realtime_hub.warm_standby_async(lease_p)
         # The display has its own wake word. Only dedicated speech hosts opt in to a warm worker.
         self._wake_daemon = LocalDutchWakeWordDaemon(
             self.runtime_root, auto_warm=not dry_run_apply and os.environ.get("EVA_WARM_LOCAL_STT") == "1",
@@ -5510,8 +5507,19 @@ class ApplianceSetupService:
         self._record_active_voice_client(client_id)
         if not self.dry_run_apply:
             start_async_speaker_probe(self, pcm_b64, client_id=client_id)
-            lease = self.runtime_root / "model-lease" / "auth.json"
-            if lease.is_file() or self.codex_auth_file.is_file():
+            self.prepare_voice_standby()
+        return {"ok": True}
+
+    def prepare_voice_standby(self) -> dict[str, bool]:
+        """Prepare a local process, without opening WebRTC or sending any audio."""
+        from eva.operations.voice_core_session import live_choice
+
+        lease = self.runtime_root / "model-lease" / "auth.json"
+        if not self.dry_run_apply and (lease.is_file() or self.codex_auth_file.is_file()):
+            state = self._load_state()
+            config = state.get("realtime_voice")
+            paid = isinstance(config, Mapping) and config.get("allow_paid_audio_api") is True
+            if not paid and not live_choice(state)["model"].startswith("gemini"):
                 self._realtime_hub.warm_standby_async(lease, self.codex_auth_file, target_count=1)
         return {"ok": True}
 

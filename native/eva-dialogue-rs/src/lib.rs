@@ -453,8 +453,8 @@ fn run_turn<'py>(
     // Reuse the already authorized timeline. A standing instruction or an
     // open question still requires ordinary conversation, even for dates.
     if let Some((question, calendar, plan)) = room_question {
-        let answer = py.import("eva.bootstrap.room_facts")?
-            .call_method1("room_answer", (runtime, turn, &question, &recent, plan))?;
+        let facts = py.import("eva.bootstrap.room_facts")?;
+        let answer = facts.call_method1("room_answer", (runtime, turn, &question, &recent, plan))?;
         let answer = if answer.is_none() && calendar {
             py.import("eva.operations.public_computation")?
                 .call_method1("calendar_answer", (&question, &recent))?
@@ -462,7 +462,13 @@ fn run_turn<'py>(
             answer
         };
         if !answer.is_none() {
-            if let Some(reply) = public_reply(answer)? { return Ok(reply); }
+            // A measurement is local, but still requires the speaker recheck.
+            let source = if answer.is_instance(&facts.getattr("RoomMeasurement")?)? {
+                "core:room-measurement"
+            } else {
+                "core:public-computation"
+            };
+            if let Some(reply) = local_reply(source, answer)? { return Ok(reply); }
         }
     }
     let scope = py
