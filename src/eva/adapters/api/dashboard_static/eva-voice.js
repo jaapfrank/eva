@@ -2699,6 +2699,10 @@
       // Only a hint. The final transcript independently selects the display.
       if (earlyWall && question?.id===id) {
         const visual=wantsDocument(d.words);
+        if (wantsTask(d.words)) {
+          question.task=true;
+          speak(false);
+        }
         if (visual && !question.visual) speak(false);
         question.visual=visual;
       }
@@ -2996,6 +3000,12 @@
     let busy=0, repeat;
     let taskCapture=data.task_audio===true;
     const taskWords = text => clean(text).toLowerCase().replace(/[.?!]+$/u,'').trim();
+    // A provider can send its own answer before the last words of the user
+    // arrive. Keep that track muted for a named status check, even when the
+    // local decoder misses it. Only Core can authenticate and read the task.
+    const taskStatus = offload && data.task_status_pattern
+      ? new RegExp('^(?:' + data.task_status_pattern + ')$', 'iu') : null;
+    const wantsTask = words => taskStatus?.test(taskWords(words).replace(/\s+/gu, ' '));
     async function submit(id, transcript, script=false, task=null) {
       if (closed || !id || seen.has(id) || (!task && !clean(transcript))) {
         task?.resolve(false);
@@ -3325,8 +3335,12 @@
       }
       if (direct && (m.turn?.role==='assistant' || m.type==='output_transcript.added')) {
         const q=question;
-        if (repeat && repeat.providerId===q?.id) return;
         const rid=m.turn?.id || m.turn_id || m.item?.turn_id;
+        if (q?.task) {
+          if (rid && m.turn?.role==='assistant') pastAnswers.add(rid);
+          return;
+        }
+        if (repeat && repeat.providerId===q?.id) return;
         // Open only the existing remote track for a current, uninterrupted
         // spoken turn. A fragment cannot submit a request or set the caption.
         if (m.type==='output_transcript.added' && timedWord(m,'output_transcript') &&
@@ -3549,7 +3563,7 @@
         if (!q || q.id!==m.turn.id || q.words) return;
         clearTimeout(q.timer);
         q.words=words;
-        if (acknowledged===q.id || (offload && wantsDocument(words))) handoff(q);
+        if (acknowledged===q.id || q.task || wantsTask(words) || (offload && wantsDocument(words))) handoff(q);
         else {
           if (q.output) observeOutput(q);
           else q.timer=setTimeout(()=>handoff(q),4500);
