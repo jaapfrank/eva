@@ -56,6 +56,57 @@ test('a tap without wake shares a pending standby and retries only on a later ac
   assert.deepEqual(states,[]);
 });
 
+test('the first native snapshot can warm but cannot start a call, hidden and busy taps stay idle',async()=>{
+  let posts=0, calls=0, busy=true;
+  const {window,document,advance}=standbyFixture(async()=>{posts++;return {ok:true};});
+  const events={}, rt={model:'gpt-realtime-2.1',ready:true};
+  const addEventListener=(name,fn)=>{events[name]=fn;};
+  const orb={addEventListener,classList:{contains:()=>true}};
+  document.getElementById=()=>orb;
+  document.addEventListener=addEventListener;
+  window.evaBindWallTalk({idle:()=>!busy && rt,toggle:()=>{calls++;}});
+  window.evaWallBoot(undefined);
+  window.evaWallBoot(rt);
+  assert.equal(posts,1);
+  await new Promise(setImmediate);
+  advance(15*60000);
+  const primary={isPrimary:true,button:0};
+  events.pointerdown(primary);
+  busy=false;
+  events.pointerdown({isPrimary:false,button:0});
+  document.visibilityState='hidden';
+  events.visibilitychange();
+  assert.equal(posts,1);
+  document.visibilityState='visible';
+  events.pointerdown(primary);
+  events.visibilitychange();
+  assert.equal(posts,2);
+  assert.equal(calls,0);
+  orb.onclick();
+  assert.equal(calls,1);
+});
+
+test('the stage overlay shares an active wall session and does not reload on return',()=>{
+  const {window,document}=standbyFixture(()=>assert.fail('standby'));
+  let pushed=0, prevented=0;
+  const frame={}, overlay={style:{}}, back={}, open={style:{}};
+  const controls={'btn-open-3d-stage':open,'stage-live-overlay':overlay,'stage-live-iframe':frame,'stage-live-back':back};
+  document.getElementById=id=>controls[id];
+  window.evaBindWallStage(false,()=>true,()=>({pushState:()=>{pushed++;}}));
+  const click=()=>open.onclick({preventDefault:()=>{prevented++;}});
+  click();
+  assert.equal(frame.src,'/?kiosk=1&stage=1&embedded=1');
+  const onload=frame.onload;
+  frame.onload();
+  assert.equal(overlay.style.display,'flex');
+  back.onclick();
+  assert.equal(overlay.style.display,'none');
+  click();
+  assert.equal(frame.onload,onload);
+  assert.equal(prevented,2);
+  assert.equal(pushed,3);
+});
+
 function fixture(){
   const window={isSecureContext:true}, events=[], calls=[], handed=[];
   const channel=()=>({label:'events',readyState:'open',close(){this.readyState='closed';},send(data){calls.push(JSON.parse(data));}});

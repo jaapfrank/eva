@@ -2668,44 +2668,17 @@ WALL_DASHBOARD_HTML = """<!doctype html>
   };
   window.addEventListener('pagehide', window.pauseEvaWallAudio);
   window.addEventListener('pageshow', event => { if (event.persisted) window.resumeEvaWallAudio(); });
-  $('btn-open-3d-stage').onclick = (ev) => {
-    if (wallLiveSession || window.EvaDisplayNative || /EvaUnifiDisplay/i.test(navigator.userAgent || '')) {
-      ev.preventDefault();
-      const ov = $('stage-live-overlay');
-      const ifr = $('stage-live-iframe');
-      if (ifr && !ifr.src) {
-        ifr.onload = () => { if (voiceBridge) voiceBridge.pushState(); };
-        ifr.src = '/?kiosk=1&stage=1&embedded=1';
-      }
-      if (ov) ov.style.display = 'flex';
-      if (voiceBridge) voiceBridge.pushState();
-    }
-  };
-  $('stage-live-back').onclick = () => {
-    const ov = $('stage-live-overlay');
-    if (ov) ov.style.display = 'none';
-  };
-  if (isEmbeddedWall) {
-    $('btn-open-3d-stage').style.display = 'none';
-  }
+  window.evaBindWallStage?.(isEmbeddedWall, () => wallLiveSession, () => voiceBridge);
 
   window.bindEvaTap?.($('eva-orb-btn'), () => !isEmbeddedWall && !wallLiveSession && !wallLiveOpening && wakeEnabled && Boolean(wakeNodes));
-  $('eva-orb-btn').addEventListener('pointerdown', event => {
-    if (event.isPrimary && event.button===0 && !isEmbeddedWall && !wallSuspended && !wallLiveOpening && !wallLiveSession)
-      window.evaWallStandby?.(snapshot?.realtime_voice);
-  });
-  document.addEventListener('visibilitychange', () => {
-    if (!isEmbeddedWall && !wallSuspended && !wallLiveOpening && !wallLiveSession && wakeEnabled &&
-        $('eva-orb-btn').classList.contains('listening')) window.evaWallStandby?.(snapshot?.realtime_voice);
-  });
-  $('eva-orb-btn').onclick = () => {
-    if (isEmbeddedWall) { if (voiceBridge) voiceBridge.requestToggle(); return; }
-    if (wallLiveSession) {
-      stopWallLiveCall();
-      return;
+  window.evaBindWallTalk?.({
+    idle: () => !isEmbeddedWall && !wallSuspended && !wallLiveOpening && !wallLiveSession && snapshot?.realtime_voice,
+    toggle: () => {
+      if (isEmbeddedWall) return voiceBridge?.requestToggle();
+      if (wallLiveSession) return stopWallLiveCall();
+      return startWallLiveCall({ wokenByVoice: false });
     }
-    startWallLiveCall({ wokenByVoice: false });
-  };
+  });
 
   $('wake-toggle-btn').onclick = () => {
     wakeEnabled = !wakeEnabled;
@@ -2886,10 +2859,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
   updateClock(); setInterval(updateClock, 1000);
   fetchSnapshot(false, true).then(() => {
     wakeEnabled = !isEmbeddedWall && snapshot?.config?.wake_word_enabled !== false;
-    // A paired native display can prepare its local process before the first
-    // tap. Never arm a disabled microphone or warm on periodic snapshots.
-    if (!isEmbeddedWall && !wallSuspended && window.evaNativeMic && snapshot?.realtime_voice?.ready)
-      window.evaWallStandby?.(snapshot.realtime_voice);
+    if (!isEmbeddedWall && !wallSuspended) window.evaWallBoot?.(snapshot?.realtime_voice);
     if (wakeEnabled) startWakeWordSentinel();
   });
   setInterval(() => { if (!liveWorkFastPollTimer) fetchSnapshot(true, true); }, 8000);
