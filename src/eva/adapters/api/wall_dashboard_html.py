@@ -1898,6 +1898,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       showEvaReply('De spraakinstelling wordt nog geladen.'); return;
     }
     const choice=window.evaVoiceChoice?.(snapshot.realtime_voice) || {};
+    if (!wokenByVoice) window.evaWallStandby?.(snapshot.realtime_voice);
     const gemini=choice.gemini;
     if (typeof RTCPeerConnection !== 'function') {
       showEvaReply('WebRTC wordt niet ondersteund op deze browser.'); return;
@@ -2507,6 +2508,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
   async function startWakeWordSentinel() {
     if (wallSuspended || wakeCtx || wakeStarting || wallLiveOpening || wallLiveSession || !wakeEnabled) return;
     if (window.evaNativeMic) return window.evaNativeMic.arm(() => handleWallWakeTrigger(''), ok => {
+      if (wallSuspended || !wakeEnabled || wallLiveOpening || wallLiveSession) return;
       window.evaWallInputState?.(snapshot?.realtime_voice, ok);
       $('eva-voice-status').textContent = ok ? '👂 “Hé Eva” luistert via Android' : 'Microfoon niet beschikbaar. Ik probeer opnieuw.';
     });
@@ -2688,6 +2690,14 @@ WALL_DASHBOARD_HTML = """<!doctype html>
   }
 
   window.bindEvaTap?.($('eva-orb-btn'), () => !isEmbeddedWall && !wallLiveSession && !wallLiveOpening && wakeEnabled && Boolean(wakeNodes));
+  $('eva-orb-btn').addEventListener('pointerdown', event => {
+    if (event.isPrimary && event.button===0 && !isEmbeddedWall && !wallSuspended && !wallLiveOpening && !wallLiveSession)
+      window.evaWallStandby?.(snapshot?.realtime_voice);
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (!isEmbeddedWall && !wallSuspended && !wallLiveOpening && !wallLiveSession && wakeEnabled &&
+        $('eva-orb-btn').classList.contains('listening')) window.evaWallStandby?.(snapshot?.realtime_voice);
+  });
   $('eva-orb-btn').onclick = () => {
     if (isEmbeddedWall) { if (voiceBridge) voiceBridge.requestToggle(); return; }
     if (wallLiveSession) {
@@ -2874,7 +2884,14 @@ WALL_DASHBOARD_HTML = """<!doctype html>
   };
   /* Boot */
   updateClock(); setInterval(updateClock, 1000);
-  fetchSnapshot(false, true).then(() => { wakeEnabled = !isEmbeddedWall && snapshot?.config?.wake_word_enabled !== false; if (wakeEnabled) startWakeWordSentinel(); });
+  fetchSnapshot(false, true).then(() => {
+    wakeEnabled = !isEmbeddedWall && snapshot?.config?.wake_word_enabled !== false;
+    // A paired native display can prepare its local process before the first
+    // tap. Never arm a disabled microphone or warm on periodic snapshots.
+    if (!isEmbeddedWall && !wallSuspended && window.evaNativeMic && snapshot?.realtime_voice?.ready)
+      window.evaWallStandby?.(snapshot.realtime_voice);
+    if (wakeEnabled) startWakeWordSentinel();
+  });
   setInterval(() => { if (!liveWorkFastPollTimer) fetchSnapshot(true, true); }, 8000);
 })();
 </script>

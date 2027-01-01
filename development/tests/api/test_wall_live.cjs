@@ -3,17 +3,28 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 
-test('an armed ChatGPT wall prepares one local process without a microphone payload',()=>{
-  const window={}, requests=[], states=[];
-  const document={getElementById:id=>({classList:{toggle:(key,flag)=>states.push([id,key,flag])}})};
+function standbyFixture(fetch){
+  const window={evaNativeMic:{}}, states=[];
+  const document={visibilityState:'visible',getElementById:id=>({classList:{toggle:(key,flag)=>states.push([id,key,flag])}})};
+  let now=100000;
   vm.runInNewContext(fs.readFileSync(require.resolve('../../../src/eva/adapters/api/dashboard_static/eva-wall-live.js'),'utf8'),
-    {window,document,fetch:async(url,options)=>{requests.push([url,options]);return {ok:true};}});
+    {window,document,RTCPeerConnection:class {},Date:{now:()=>now},fetch});
+  return {window,document,states,advance:ms=>{now+=ms;}};
+}
+
+test('an armed ChatGPT wall prepares one local process without a microphone payload',async()=>{
+  const requests=[], rt={model:'gpt-realtime-2.1'};
+  const {window,document,states,advance}=standbyFixture(async(url,options)=>{requests.push([url,options]);return {ok:true};});
   window.evaWallInputState(undefined,true);
   window.evaWallInputState({model:'gemini-live-1'},true);
-  window.evaWallInputState({model:'gpt-realtime-2.1'},false);
+  window.evaWallInputState({...rt, ready:false},true);
+  document.visibilityState='hidden';
+  window.evaWallInputState(rt,true);
+  document.visibilityState='visible';
+  window.evaWallInputState(rt,false);
   assert.deepEqual(states.slice(-2),[['eva-orb-btn','listening',false],['wake-toggle-btn','on',false]]);
   assert.equal(requests.length,0);
-  for (let i=0;i<3;i++) window.evaWallInputState({model:'gpt-realtime-2.1'},true);
+  for (let i=0;i<3;i++) window.evaWallInputState(rt,true);
   assert.deepEqual(states.slice(-2),[['eva-orb-btn','listening',true],['wake-toggle-btn','on',true]]);
   assert.equal(requests.length,1);
   const [[url,options]]=requests;
@@ -21,6 +32,28 @@ test('an armed ChatGPT wall prepares one local process without a microphone payl
   assert.equal(options.method,'POST');
   assert.equal(options.credentials,'same-origin');
   assert.equal(options.body,undefined);
+  await new Promise(setImmediate);
+  window.evaWallStandby(rt);
+  assert.equal(requests.length,1);
+  advance(15*60000);
+  window.evaWallStandby(rt);
+  assert.equal(requests.length,2);
+});
+
+test('a tap without wake shares a pending standby and retries only on a later activation',async()=>{
+  const rt={selected_model:'gpt-realtime-2.1-mini'};
+  let attempts=0;
+  const {window,states,advance}=standbyFixture(async()=>{attempts++;throw new Error('offline');});
+  window.evaWallStandby(rt);
+  window.evaWallStandby(rt);
+  assert.equal(attempts,1);
+  await new Promise(setImmediate);
+  window.evaWallStandby(rt);
+  assert.equal(attempts,1);
+  advance(10000);
+  window.evaWallStandby(rt);
+  assert.equal(attempts,2);
+  assert.deepEqual(states,[]);
 });
 
 function fixture(){
