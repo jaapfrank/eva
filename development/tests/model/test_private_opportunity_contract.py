@@ -1,6 +1,7 @@
 """Private orientation has phase-appropriate metadata and the same host schema."""
 from copy import deepcopy
 from datetime import UTC, datetime
+from typing import Any
 import json
 
 import pytest
@@ -289,7 +290,7 @@ def test_private_review_input_is_bounded_and_does_not_mutate_evidence(monkeypatc
               "reply_text": "Goed", "reply_truncated": True, "source_ref": "Hidden"}
     context = {"as_of": "2026-10-19T13:00:00Z", "available": True,
                "is_execution_permission": False, "sources": [source]}
-    body = {"tools": ["existing"]}
+    body: dict[str, Any] = {"tools": ["existing"]}
     prepare_followup(body, "Eva", "Huisgenoot", True, context)
     assert body["tools"] == ["existing"]
     assert body["input"] == [{"role": "user", "type": "message", "content": (
