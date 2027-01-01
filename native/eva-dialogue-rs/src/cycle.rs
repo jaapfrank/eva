@@ -30,6 +30,7 @@ struct Cycle<'py> {
     names: Obj<'py>,
     memory: Obj<'py>,
     search: Option<(usize, Obj<'py>)>,
+    spoken_index: Option<usize>,
     repaired: bool,
     prompt: Obj<'py>,
     bridge: bool,
@@ -81,6 +82,7 @@ pub(super) fn run<'py>(mut preparation: Preparation<'py>) -> PyResult<Obj<'py>> 
         memory: py.None().into_bound(py),
         bridge: false,
         search: None,
+        spoken_index: None,
         repaired: false,
         prompt: PyString::new(py, "").into_any(),
         ports,
@@ -164,6 +166,27 @@ impl<'py> Cycle<'py> {
     }
     fn tuple(&self) -> PyResult<Bound<'py, PyTuple>> {
         PyTuple::new(self.py, self.receipts.iter())
+    }
+    // Keep an interim utterance in model history, but never let it substitute
+    // for an action or hide the last result from review. Only exclude the
+    // actual event this cycle offered to the voice adapter.
+    fn review_inputs(&self) -> PyResult<(Obj<'py>, Bound<'py, PyList>)> {
+        let Some(index) = self.spoken_index else {
+            return Ok((self.completed.clone(), self.receipts.clone()));
+        };
+        let rows = self.receipts.get_slice(0, self.receipts.len());
+        let spoken = rows.get_item(index)?;
+        rows.del_item(index)?;
+        let completed = if !self.completed.is(&spoken) {
+            self.completed.clone()
+        } else if let Some((_, search)) = &self.search {
+            search.clone()
+        } else if !rows.is_empty() {
+            rows.get_item(rows.len() - 1)?
+        } else {
+            self.none()
+        };
+        Ok((completed, rows))
     }
     fn max_words(&self) -> PyResult<usize> {
         self.ports
@@ -270,24 +293,25 @@ impl<'py> Cycle<'py> {
             "published",
             self.api.call_method0("published_conversation_text_count")?,
         )?;
+        let (completed, rows) = self.review_inputs()?;
         let mut assessed = self.review.call_method(
             "assess",
             (
                 &attempt.generated,
-                &self.completed,
-                &self.receipts,
+                &completed,
+                &rows,
                 &self.names,
             ),
             Some(&args),
         )?;
         if assessed.is_none() {
             self.check()?;
-            if self.completed.is_none()
+            if self.review.getattr("before_action")?.is_truthy()?
                 || (self.review.getattr("promised")?.is_truthy()?
-                    && self.review.getattr("promise_source")?.is(&self.completed))
+                    && self.review.getattr("promise_source")?.is(&completed))
             {
-                let current = if !self.completed.is_none() && !self.receipts.is_empty() {
-                    conversation_continuations(&self.ports, &self.completed, &mut self.read_candidate)?
+                let current = if !rows.is_empty() {
+                    conversation_continuations(&self.ports, &completed, &mut self.read_candidate)?
                 } else {
                     self.none()
                 };

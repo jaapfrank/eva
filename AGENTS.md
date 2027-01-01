@@ -1,7 +1,6 @@
 # Eva2 — actuele werkafspraken
 
-Bijgewerkt op 7 december 2026 (aanvulling op 5 november 2026). Dit bestand bevat de geldende uitvoering; gedateerde
-voortgang en oude opdrachten staan in het [exacte archief](development/archive/history/20261015-authority-consolidation/snapshot.json).
+Het hoofddoel en de werkverdeling volgen de eigenaaropdracht van 1 januari 2027. [Eerdere werkafspraken](https://github.com/jaapfrank/eva/blob/242afb4cc4a6f5b51680cdb596e62779be81cf7a/AGENTS.md) blijven raadpleegbaar.
 
 ## Eén doel en één werkregistratie
 
@@ -18,35 +17,22 @@ nieuwe afspraak het bestaande doel en de juiste kaart; stapel geen nieuwe
 
 ## Opdracht en volgorde
 
-Lever één geïnstalleerde digitale huisgenoot met vier uitkomsten: persoon,
-geheugen/mensbegrip, eigen initiatief en zelfstandig werk/ontwikkeling. Eva moet
-ontbrekende mogelijkheden kunnen ontdekken, maken, aansluiten en hergebruiken;
-HA, camera, browser of een bepaald gezinsvoorbeeld zijn geen verplichte aparte
-kernfuncties. De algemene kringloop is waarnemen → context → afwegen → communiceren
-of handelen → resultaat controleren → leren en later toepassen.
+Bouw één herkenbare, creatieve en ondernemende digitale huis- en werkgenoot.
+Eva pakt eigen ideeën op, voert opdrachten tot gecontroleerd resultaat uit en
+past lessen uit fouten, successen en correcties later toe. Meet per resultaat
+hoe vaak een mens moet bijspringen, de hoorbare snelheid en het werkelijke
+verbruik. Toets karakter, timing en nut bij de betrokken bewoner.
 
-De opdracht van 5 november geeft **prioriteit aan concrete fouten, dubbele en
-kwetsbare code en veilige taakaflevering**. Voer eerst de P0-stappen uit volgens
-`audit.deliveryPlan.finishOrder` van het canonieke werkbord en
-[AFRONDINGSPLAN](development/docs/AFRONDINGSPLAN.md). Start veilige observaties
-van gezinsgebruik zodra de bestaande route daarvoor geschikt is, zonder te wachten
-op optionele nieuwe features. Rond daarna dagelijkse zelfstandigheid, spraak en de
-bestaande gezinsacceptatie af. Dit wijzigt geen taakstatus of oorspronkelijke
-acceptatiecriteria. Bestaande automatische reflectie/AIDE² blijft werken;
-nieuwe verbeterbouw volgt uit concrete fouten, niet uit een nieuwe onderzoekscyclus.
-
-HUE5/HUE6 zijn met hun beperkte oorspronkelijke bewijs afgerond; begin die oude
-proeven niet opnieuw. Dagelijks passend initiatief en de volledige gezinsacceptatie
-zijn daarmee niet automatisch af. De actuele telling staat alleen in het werkbord.
-Eva1 blijft gestopt en wordt niet verder ontwikkeld. De tijdelijk behouden
-foto-providerbibliotheek is een expliciete technische afhankelijkheid, geen tweede
-Eva-agent. Werk die afhankelijkheid gericht weg wanneer haar vervanging is bewezen.
-
-De directe eigenaaropdracht van 7 december 2026 ([Noordster #194](https://github.com/jaapfrank/eva/issues/194) en [Project #1](https://github.com/users/jaapfrank/projects/1/views/1)) vergrendelt de eindkoers zodat geen sessie of agent nog kan zwalken of onnodige herbouw start:
-- **Één Eva overal:** één centraal Eva-brein, één doorlopend gesprek per persoon over scherm en Telegram heen, één vaste stem en één kanaal-onafhankelijk uitvoerpad (camera, Telegram, huis, dashboards). Geen losse tussenbreinen of kanaalmuren.
-- **Verbod op "oja dat kan ook!"-herbouw:** stel geen nieuwe programmeertalen, geheugen-engines of frameworks meer voor. **Hindsight blijft** het geheugen; **Home Assistant blijft** onzichtbaar onder de motorkap de driver-laag ("zet neer en het werkt" via spraak/scherm, zie #195); **Rust blijft** beperkt tot altijd-aan edge/audio (`eva-edge-rs`); gebruik bewezen open-source i.p.v. eigen duizenden-regels code en laat monolieten 0 regels groeien (`check_codebase_hygiene.py`).
-- **Betaalbare hardware & €0 kosten-slot:** houd zintuigen, spraak en reflexen lokaal op gewone CPU zonder zware GPU; houd het denk-/programmeerbrein achter één verwisselbare modelstekker zonder stilzwijgende betaalde API-routes.
-- **Vaste volgorde zonder zijpaden:** (1) #73/#77/#184 één snel gecachet brein, kosten-slot & 1 stem → (2) #190 `PersonDirectory` voor gezin, familie elders & bekende visite → (3) #191 lokale ONNX stem-/gezichtsherkenning & voordeur/bezorger-reflex → (4) #192/#193 proactieve routes/weekoverzicht, muziekbeleving & werkende `AIDE²`/dashboards → (5) #195 onzichtbare HA auto-koppeling, scherm-invulvak, kluis-import & taalkeuze → daarna stabiliseren op echte gebruikersroutes. De robotinterface en een aparte CPU-basismodus zijn uit scope; werk eerst aan betrouwbare werking met ChatGPT of een ander gekozen online model.
+Werk tegelijk aan karakter en initiatief, zelfstandige uitvoering en herstel,
+en de gedeelde gespreksroute met spraak. Gebruik één praktijkgeval en één
+release. De actuele prioriteit is audit.deliveryPlan.finishOrder. Bundel de
+655 oorspronkelijke kandidaten per beslissing en betrek ook initiatief,
+spraak en leren. Gebruik de bestaande Rust-kern voor gedeelde beslissingen
+en Python waar dat beter past bij de integratie. Schrap oude implementaties
+zodra alle aanroepers en het foutgedrag gecontroleerd zijn.
+Behoud Hindsight, Home Assistant als optionele koppeling, de bestaande
+modelkeuze, persoonsgrenzen, kostenafspraken en stopbediening. Eva1 blijft
+gestopt. De robotinterface en een aparte CPU-basismodus blijven buiten scope.
 
 ## Eén gebruikersuitkomst afmaken
 
@@ -84,10 +70,9 @@ De directe eigenaaropdracht van 7 december 2026 ([Noordster #194](https://github
 
 ## Samenwerken en kosten
 
-Eén coördinator, drie uitvoerders met afzonderlijke bestandsverantwoordelijkheid en één onafhankelijke tester/reviewer.
-Deze vijf chats houden rekening met de laatste directe eigenaaropdracht (5 november 2026). Een open gebruikersvraag blokkeert ander
-uitvoerbaar werk niet. Vraag alleen wat werkelijk ontbreekt en geef één concrete
-handeling wanneer die nodig is; reeds gegeven toestemming blijft gelden.
+Eén coördinator, drie parallelle teams met eigen bestanden en één onafhankelijke
+beoordelaar. Stem lopend spraakwerk en elke installatie met de uitvoerder af.
+Vraag alleen de keuze die na eigen onderzoek nog ontbreekt.
 
 Gebruik de bestaande providerroute: Sol/none alleen voor eenvoudig contact;
 Astra minimaal medium voor inhoudelijk werk, programmeren en verbetering. Nieuwe

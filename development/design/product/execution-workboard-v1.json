@@ -838,7 +838,7 @@
   ],
   "contract": "EvaExecutionWorkboard/v2",
   "schemaVersion": 2,
-  "lastUpdated": "2026-11-15",
+  "lastUpdated": "2027-01-01",
   "commandWorkingDirectory": ".",
   "humanBoardPath": "development/docs/WERKBORD.md",
   "activeTaskId": "E4.16",
@@ -847,13 +847,13 @@
     "title": "Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen",
     "status": "in_progress",
     "doneWhen": "Een echte interne fout wordt zonder nieuwe eigenaaropdracht idempotent aan een blijvend hersteldoel gekoppeld, met oorspronkelijke bron, huidige release, privacy en status. Na daadwerkelijke registratie/uitvoering volgt één korte passende melding; herhaling bundelt bewijs in hetzelfde doel. Eva onderzoekt de oorzaak en maakt via de bestaande ontwikkeluitvoerder een kandidaat voor het werkelijk getroffen onderdeel, ook als dat nog geen historische componentproef was. Een gescheiden actuele beoordeling controleert oorspronkelijke fout en regressies; alleen bewezen verbetering gaat via de bestaande beheerde installatie met controle van huidig werk/configuratie, STOP, gegevensbehoud en herstelmogelijkheid. Pas controle van het oorspronkelijke gedrag op de werkelijk geïnstalleerde versie sluit het hersteldoel. Onzekere huis- of andere externe effecten worden niet herhaald; ontbrekende toegang, onzekere toepassing en mislukte reparaties blijven zichtbaar en krijgen passend begrensd vervolg. Een latere onafhankelijke fout of concrete verbeterkans gebruikt dezelfde route zonder handmatige Codex-kandidaat of nieuwe hostoverdracht per fout. Oorspronkelijke criteria en eerdere afrondingen blijven intact; volledige betrouwbaarheid of gezinsacceptatie wordt niet uit een beperkte proef afgeleid.",
-    "nextAction": "28 december · Breng de afhankelijkheden per bestand in kaart. Verwijder dubbele stappen bij gereedschapskeuze, acties, herhaalplanning en spraak. Controleer gelijk gedrag, de geladen bibliotheken en het geheugen na installatie. Volledige omzetting blijft open.",
+    "nextAction": "Toets één gesprek over meerdere beurten. Verbind een eerder idee aan passend initiatief, controleer beweringen over uitvoering en herstel een tijdelijke fout vóór aflevering. Meet ingrijpen, hoorbare reactie en verbruik tot het resultaat.",
     "ownerActionRequired": false,
     "startedAt": "2026-11-06T14:59:35.338758+00:00",
-    "executionStep": "Provide complete proven original import closure for the same independent assessment",
+    "executionStep": "Meet hoeveel menselijke hulp nodig is om na een onderbreking zelfstandig tot één gecontroleerd resultaat te komen.",
     "originalCriteriaPreserved": true,
     "fullCardCompleted": false,
-    "checkedAt": "2026-12-20T11:26:25+00:00",
+    "checkedAt": "2027-01-01T20:32:38+00:00",
     "completedOutcome": {
       "status": "completed",
       "built": true,
@@ -878,25 +878,21 @@
   },
   "maxActiveImplementationTasks": 1,
   "rules": [
-    "Eén volledige gebruikersuitkomst tegelijk; alleen noodzakelijke tussenstappen.",
+    "Drie teams werken parallel aan één gezamenlijke gebruikersuitkomst.",
     "Bestaande eindvoorwaarden en acceptaties blijven behouden.",
     "Review en installatie gebundeld op één werkend resultaat.",
-    "Geen nieuwe vergelijkingsserie; spraak geparkeerd."
+    "Meet hulp, tijd tot eerste hoorbare inhoud en werkelijk tokengebruik per resultaat. Houd dagelijks nut en technische proeven apart."
   ],
   "team": {
-    "coordinator": "01a16a55-7f38-76c2-9691-31421caafbe7",
-    "executor": "01a0c537-54d0-7080-9e4c-74db537877af",
-    "executors": [
-      "01a0c537-54d0-7080-9e4c-74db537877af",
-      "01a169e0-4ed1-75d1-9541-b5dae109b328",
-      "01a169f2-6ff6-7961-b16f-9fd0b836d3e3"
-    ],
-    "independentReviewer": "01a16a55-1607-7171-820e-a3918acaea3f",
     "maxConcurrentExecutorsIncludingReview": 4,
     "activeChatsIncludingCoordinator": 5,
-    "noSubagentsOrNewChats": true,
     "reviewerRole": "Independent tests/review of concrete deliveries; reproducible findings and GO/NO_GO; no product coding or coordination",
-    "ownerInstruction": "Direct eigenaar24oktober2026 vraagt vijf actieve chats; vervangt eerdere limiet van één coördinator plus twee uitvoerders."
+    "workstreams": [
+      "Karakter en initiatief",
+      "Zelfstandig werk en herstel",
+      "Gesprek, spraak en techniek"
+    ],
+    "ownerInstruction": "1 januari 2027 · Drie teams, één gedeeld doel en een gezamenlijke oplevering."
   },
   "audit": {
     "projectDashboard": {
@@ -976,7 +972,7 @@
           "keepVisible": true
         }
       ],
-      "priorityDecision": "Laatste eigenaaropdracht29oktober: E4.15-fundament via bestaande keten; E1.6-overdracht behouden. Geen persoonlijkheidswijziging, extra platform of verzonnen eindproduct.",
+      "priorityDecision": "De eerste drie werkstromen lopen parallel. Beoordeel hun resultaat gezamenlijk en volg de praktijkproef in het gezin.",
       "localAccess": {
         "checkedAt": "2026-10-06T16:26:18Z",
         "route": "http://127.0.0.1:44712/",
@@ -989,20 +985,24 @@
       "summary": [],
       "nextOutcomes": [
         {
-          "title": "Volledig resultaat geleverd",
-          "detail": "Eerst een gewone documentopdracht via de bestaande geïnstalleerde route uitvoeren, opslag teruglezen en bij de oorspronkelijke gebruiker melden. Tijd en verbruik meten waar beschikbaar."
+          "title": "Karakter en initiatief",
+          "detail": "Werk met de juiste herinneringen iets bruikbaars uit. Controleer uitstel, correctie, wissen en timing per persoon (E1.6–E1.12)."
         },
         {
-          "title": "Zelfverbetering afmaken",
-          "detail": "Behouden kandidaat en bestaande beoordelings-/toepassingsroute; geen nieuwe platformbouw."
+          "title": "Zelfstandig werk",
+          "detail": "Herstel de opdracht, controleer het effect bij de bron en lever één keer. Toon later hergebruik aan (E1.14, E4.15, E4.16, E4.19)."
         },
         {
-          "title": "Initiatief leert van jouw reactie",
-          "detail": "Een echte reactie beïnvloedt een later initiatief; menselijke feedback wordt niet verzonnen."
+          "title": "Gesprek en spraak",
+          "detail": "Deel beslissingen over scherm, stem en taken. Meet na rust, tijdens onderbreking en bij een andere spreker (C3.4–C3.6, C4.1, E4.11)."
         },
         {
-          "title": "Het geheel bruikbaar opleveren",
-          "detail": "Alle vier uitkomsten via dagelijkse chat, installatie en aparte gezinsacceptatie."
+          "title": "Gezamenlijke release",
+          "detail": "Vergelijk dezelfde en anders geformuleerde invoer. Controleer verwijderde routes, menselijke hulp, tijd en werkelijk tokengebruik op de geïnstalleerde versie."
+        },
+        {
+          "title": "Praktijk",
+          "detail": "Zeven dagen gezinsgebruik op één stabiele versie, daarna het oordeel van de eigenaar over nut, initiatief en herkenbaarheid (F2.1, F2.2)."
         }
       ],
       "openRisks": [
@@ -3674,31 +3674,33 @@
         },
         "now": {
           "taskId": "E4.16",
-          "title": "E4.16 · Dezelfde achtergrondfout autonoom herstellen",
-          "summary": "Een taak na een blokkade voortzetten en het resultaat controleren.",
-          "detail": "28 december · Breng de afhankelijkheden per bestand in kaart. Verwijder dubbele stappen bij gereedschapskeuze, acties, herhaalplanning en spraak. Controleer gelijk gedrag, de geladen bibliotheken en het geheugen na installatie. Volledige omzetting blijft open.",
+          "title": "E4.16 · Zelf herstellen en leren van het resultaat",
+          "summary": "Toets één gesprek over meerdere beurten. Verbind een eerder idee aan passend initiatief, controleer beweringen over uitvoering en herstel een tijdelijke fout vóór aflevering. Meet ingrijpen, hoorbare reactie en verbruik tot het resultaat.",
+          "detail": "Vergelijk de hele route met onderbreking, correctie, een andere spreker en tijdelijke uitval. Controleer bron en ontvanger opnieuw bij herstel.",
           "doneWhen": "Een echte interne fout wordt zonder nieuwe eigenaaropdracht idempotent aan een blijvend hersteldoel gekoppeld, met oorspronkelijke bron, huidige release, privacy en status. Na daadwerkelijke registratie/uitvoering volgt één korte passende melding; herhaling bundelt bewijs in hetzelfde doel. Eva onderzoekt de oorzaak en maakt via de bestaande ontwikkeluitvoerder een kandidaat voor het werkelijk getroffen onderdeel, ook als dat nog geen historische componentproef was. Een gescheiden actuele beoordeling controleert oorspronkelijke fout en regressies; alleen bewezen verbetering gaat via de bestaande beheerde installatie met controle van huidig werk/configuratie, STOP, gegevensbehoud en herstelmogelijkheid. Pas controle van het oorspronkelijke gedrag op de werkelijk geïnstalleerde versie sluit het hersteldoel. Onzekere huis- of andere externe effecten worden niet herhaald; ontbrekende toegang, onzekere toepassing en mislukte reparaties blijven zichtbaar en krijgen passend begrensd vervolg. Een latere onafhankelijke fout of concrete verbeterkans gebruikt dezelfde route zonder handmatige Codex-kandidaat of nieuwe hostoverdracht per fout. Oorspronkelijke criteria en eerdere afrondingen blijven intact; volledige betrouwbaarheid of gezinsacceptatie wordt niet uit een beperkte proef afgeleid.",
-          "state": "Bezig · HoloStage :44711, 3-paden spraak, MCP-gateway & E4.11 geheugenoverzicht live hersteld; F2.1 actief",
-          "checkedAt": "2026-11-15T15:45:00+00:00",
-          "nextAction": "Vier concrete live productie- en kwaliteitsleveringen zijn op 15 november opgelost, onafhankelijk gereviewd (VERDICT: APPROVED), lockstep op eva2-managed-b-slot3 geïnstalleerd (core/worker 4 OCI-lagen, check_delegated_runtime_profiles compatible=true, F2.1 rel-f4d4b55de9093346-4c8e1ed17e1c65e9 intact) en live geverifieerd: (1) HoloStage :44711 local-owner proxy (e7105f3d) laat veilige top-level GET HTML-navigaties door met intacte mutatiebescherming; (2) volledige 3-paden spraakherstel (7cc4b0b6 + f429e31b) voor huishoudspeakers/HA-ingang 10.0.20.46:44714 (vernieuwde HouseholdVoicePolicy/v1, eva2-voice-ingress.service gebonden aan eva2-telegram.service en /rtc/v1), LiveKit-sessies zonder event-loop-starvation of metadata-weigering (sessie-opbouw ~1.1s, _ffi_queue cleanup) en Eva Pocket/PC-dashboard spraaktoelating (allow_owner_voice op telefoon Jaap, fail-closed urlsplit/stream-guards); (3) MCP-gatewayherstel en CPU-gezichtsextractie (87327b69: per-(execute, observe)-isolatie zodat gestopte legacy containers de 6 actieve workspace-tools niet blokkeren, gezonde eva2-mcp-gateway op 172.30.0.2 en local_face_cpu van >30s timeout naar 1.42s HTTP 200); en (4) E4.11 geheugenrestanten-classificatie en verwerkingsoverzicht-waarheid (6337f6bc: memory_chronology_cleanup.py + classify_memory_remnants.py, validate_historical_retain_prefix voorkomt vals-groene up_to_date op onopgeloste memory_needs_help, met behoud van STOP-/wis-/WorkSourceRetention-grenzen; live read-only slot3-controle bevestigt 84/84 valid:up_to_date tijdlijnen, 11/11 voltooide droombatches en 0 ongeldige of corrupte bronnen). Volg nu het volgende echte autonome hersteldoel én de lopende meerdaagse gezinswaarneming (F2.1/F2.2).",
-          "nativeRuntime": "28 december · Rust verwerkt nu ook het contextbudget, de spraakbrug, sensorhistorie, planning van eigen initiatieven en de selectie van reflecties. De verkoopwerkers zijn vervallen. Oude resultaten blijven leesbaar. Controleer per installatie de werkprofielen, het eerste gebruik per dienst en het opgewarmde geheugen. De Python-adapters voor opslag, bevoegdheden en providers blijven actief. De verdere omzetting en fysieke hoorproef blijven open."
+          "state": "In uitvoering · drie teams werken aan dezelfde release",
+          "checkedAt": "2027-01-01T20:32:38+00:00",
+          "nextAction": "Toets één gesprek over meerdere beurten. Verbind een eerder idee aan passend initiatief, controleer beweringen over uitvoering en herstel een tijdelijke fout vóór aflevering. Meet ingrijpen, hoorbare reactie en verbruik tot het resultaat.",
+          "nativeRuntime": "Controleer de geladen Rust-bibliotheken op de geïnstalleerde release en vergelijk de werkprofielen."
         },
         "next": {
           "taskId": "E4.15",
-          "title": "Van zelfontdekte behoefte naar eigen uitvinding en later gebruik",
-          "detail": "Eva’s bewaarde pakket 0.3.0 is bytegelijk teruggevonden. De 41 geïsoleerde tests slagen. De onafhankelijke proef geeft HTTP 404 op het exacte interne terugkeerpad vóór contact met Google. Onafhankelijke toelating, configuratie, installatie en later werkelijk gebruik zijn nog niet bevestigd. Laat Eva in een geldige brongebonden taak haar bewaarde pakket 0.3.0 hergebruiken en het interne terugkeerpad, de exacte leesrechten en de gereedschapslijst corrigeren. Laat de beheerde route de kandidaat onafhankelijk beoordelen en het ingestelde terugkeerpad controleren vóór eigenaarconfiguratie, installatie en later gebruik. De huidige laatste poging blijft onzeker en valt buiten de bestaande hervatregel."
+          "title": "Van een ontbrekende vaardigheid naar zelfstandig hergebruik",
+          "detail": "Toets een tweede opdracht met andere invoer. Controleer of Eva het resultaat bij de bron bevestigt en minder hulp nodig heeft. Neem de eerder vastgestelde fout bij de terugkeer van de koppeling mee in de hercontrole.",
+          "checkedAt": "2027-01-01T20:32:38+00:00",
+          "state": "Volgende praktijkproef"
         },
         "ownerAction": {
           "required": false,
-          "detail": "Geen handmatige Google-inrichting door Codex. Eva moet eerst zelf de volledige aansluiting en geldige activatielink opleveren, of een echte ontbrekende voorwaarde aantonen.",
+          "detail": "De teams controleren eerst de werking. De bewoner beoordeelt later herkenbaarheid, timing en nut in het dagelijks gebruik.",
           "steps": []
         },
-        "checkedAt": "2026-11-07T16:22:10.472360+00:00",
-        "reviewedAt": "2026-11-07T14:46:03.325694+00:00",
+        "checkedAt": "2027-01-01T20:32:38+00:00",
+        "reviewedAt": "2027-01-01T20:32:38+00:00",
         "historySource": "development/archive/history/eva2/design/product/execution-workboard-v1.json"
       },
-      "reviewedAt": "2026-11-07T08:27:00.930248+00:00",
-      "checkedAt": "2026-11-07T16:22:10.472360+00:00",
+      "reviewedAt": "2027-01-01T20:32:38+00:00",
+      "checkedAt": "2027-01-01T20:32:38+00:00",
       "beforeFurtherBuild": null,
       "comparisonResults": {
         "status": "partial_closed_observations_both_objectives_failed",
@@ -3714,7 +3716,7 @@
       "housemateSummary": {
         "checkedAt": "2026-10-24T07:24:28.185511+00:00",
         "basis": "Persoonlijkheids- en geheugenacceptaties behouden. HUE6 en HUE5 technisch afgerond, met echte initiatiefreactie en latere toepassing. De bijdrage was niet nuttig voor de eigenaar; timing was goed. Dit is geen positieve algemene gezinsacceptatie.",
-        "headline": "Vier oorspronkelijke taken afgerond; nu zelfstandig onderhoud afmaken",
+        "headline": "Eva groeit als eigenzinnige, creatieve huis- en werkgenoot. Ze denkt vooruit, voert opdrachten tot gecontroleerd resultaat uit en heeft door ervaring steeds minder menselijke hulp nodig.",
         "note": "De bestaande 83/103 deeltaken behouden hun status en oorspronkelijke criteria. De gerichte P0-correcties zijn geïnstalleerd; de volledige autonome herstelketen, later hergebruik en echte gezinsacceptatie blijven afzonderlijk open. Er is nu geen eigenaarhandeling vereist.",
         "rows": [
           {
@@ -3838,7 +3840,7 @@
           }
         ]
       },
-      "lastUpdatedAt": "2026-11-07T16:22:10.472360+00:00",
+      "lastUpdatedAt": "2027-01-01T20:29:20+00:00",
       "resultLabelVerification": {
         "checkedAt": "2026-10-09T11:50:46.902135+00:00",
         "sourceSha256": {
@@ -3872,7 +3874,7 @@
         "productFunctionCompleted": false,
         "newEvaModelCalls": 0
       },
-      "updatedAt": "2026-11-07T16:22:10.472360+00:00",
+      "updatedAt": "2027-01-01T20:29:20+00:00",
       "auditUpdate": {
         "recordedAt": "2026-10-12T11:22:12.445290+02:00",
         "source": "development/evidence/product/dashboard-path-input-repair-current-20261012.json",
@@ -3880,7 +3882,7 @@
         "newProductFunctionCompleted": false
       },
       "deliveryPlan": {
-        "outcome": "Eva2 als volledige digitale huisgenoot: persoonlijkheid, geheugen en mensbegrip, eigen initiatief en zelfstandig werk, inclusief volledige leercyclus en AIDE² voor aansturing, code en uitbreidingen.",
+        "outcome": "Eva groeit als eigenzinnige, creatieve huis- en werkgenoot. Ze denkt vooruit, voert opdrachten tot gecontroleerd resultaat uit en heeft door ervaring steeds minder menselijke hulp nodig.",
         "currentStep": "E4.16",
         "steps": [
           {
@@ -10551,16 +10553,16 @@
           }
         ],
         "status": "in_progress",
-        "nextAction": "27 december · #353 · De meetontvanger toetst op 48 kHz de volledige openingszin, de hervatte microfoon en vervolgbeurten. Fysieke hoorproef blijft open. Controleer de gecombineerde GitHub-versie, de video en de gepubliceerde gateway.",
+        "nextAction": "Toets één gesprek over meerdere beurten. Verbind een eerder idee aan passend initiatief, controleer beweringen over uitvoering en herstel een tijdelijke fout vóór aflevering. Meet ingrijpen, hoorbare reactie en verbruik tot het resultaat.",
         "finishOrder": [
-          "Fase 1 · Continue Liquid-Tijdskern (dx/dt), 15+ LLM-catalogus als verwisselbaar taalorgaan & strikt privé Telegram (default-deny, 0 antwoorden aan vreemden, uitsluitend eenmalige 256-bit eigenaar-uitnodigingslink zonder agent/principal-gedoe) (M3.3, E1.10, E1.13, E2.1, E2.2, E2.5, O1.1).",
-          "Fase 2 · Fysieke Huis-Proprioceptie (Spatial Presence Field incl. Hue/Zigbee & Wi-Fi bewegingsveld), actieve LAN-ontdekking (óók zonder Home Assistant, zoals Lidl/Tuya-, ONVIF- of RTSP-camera's), pre-LLM wachtwoordkluis & Digitale Organogenese (éénmalige LLM-synthese naar 2ms deterministische micro-drivers zonder LLM-tokens) (E1.6, E1.12, E2.8, E4.15).",
-          "Fase 3 · Causale Tijdmachine & Counterfactual Droom-Ontdekking (oorzaak->gevolg graaf i.p.v. LLM-gokken), één onfeilbare taakafleverroute in delegated_work_delivery.py, duurzame 429/503-overleving (E1.14) & genetische zelfreparatie (E4.16, E4.19; E4.18 technisch behouden).",
-          "Fase 4 · Alomtegenwoordige Eva HoloStage (UniFi Screen APK met gaze-to-talk, Chromecast/Google TV op-het-scherm-toveren + afstandsbediening-mic, iPhone/Android Eva Pocket met live camera + Tailscale HTTPS én gedeelde HA-boodschappenlijst/gezinskaarten), Lokale Stem- & Multi-Frame Gezichtsherkenning voor Jaap & Lola (ECAPA-TDNN + ArcFace zonder 'wie is dit?'-spam), Sub-300ms Single-Hop Spraak & Zero-UI Anticipatie (P1-02, E1.6–E1.12, E4.11, AU-008 + C3.5→C3.4→C4.1→C3.6, C4.3; P1-03/P1-04/P1-06 grenzen behouden).",
-          "Fase 5 · Symbiotische Co-Evolutie, parallelle gezinswaarneming, zeven dagen echt gezinsgebruik & expliciete eigenaaracceptatie (P1-05, F2.1 → F2.2; P2.1 en C4.3 geparkeerd; E2.6 door eigenaar ingetrokken)."
+          "Karakter en initiatief · Werk met de juiste herinneringen iets bruikbaars uit. Controleer uitstel, correctie, wissen en timing per persoon (E1.6–E1.12).",
+          "Zelfstandig werk · Herstel de opdracht, controleer het effect bij de bron en lever één keer. Toon later hergebruik aan (E1.14, E4.15, E4.16, E4.19).",
+          "Gesprek en spraak · Deel beslissingen over scherm, stem en taken. Meet na rust, tijdens onderbreking en bij een andere spreker (C3.4–C3.6, C4.1, E4.11).",
+          "Gezamenlijke release · Vergelijk dezelfde en anders geformuleerde invoer. Controleer verwijderde routes, menselijke hulp, tijd en werkelijk tokengebruik op de geïnstalleerde versie.",
+          "Praktijk · Zeven dagen gezinsgebruik op één stabiele versie, daarna het oordeel van de eigenaar over nut, initiatief en herkenbaarheid (F2.1, F2.2)."
         ],
         "comparisonExecution": "parked_no_new_series",
-        "updatedAt": "2026-11-14T20:18:00+00:00",
+        "updatedAt": "2027-01-01T20:29:20+00:00",
         "finalizationPlan": {
           "source": "development/docs/AFRONDINGSPLAN.md",
           "updatedAt": "2026-10-18T02:24:39.871399+00:00",
@@ -10839,7 +10841,7 @@
             "activeOtherWorkPreserved": "E5.1 and currentWork remain owned by the ongoing core executor; no parallel primary task started."
           }
         },
-        "checkedAt": "2026-12-20T11:26:25+00:00",
+        "checkedAt": "2027-01-01T20:32:38+00:00",
         "voiceFluencyExecution": {
           "scopeOrigin": "voice-fluency-20261019",
           "taskIds": [
@@ -11320,7 +11322,7 @@
       }
     },
     "deliveryPlan": {
-      "outcome": "Eva2 als volledige digitale huisgenoot: persoonlijkheid, geheugen en mensbegrip, eigen initiatief en zelfstandig werk, inclusief volledige leercyclus en AIDE² voor aansturing, code en uitbreidingen.",
+      "outcome": "Eva groeit als eigenzinnige, creatieve huis- en werkgenoot. Ze denkt vooruit, voert opdrachten tot gecontroleerd resultaat uit en heeft door ervaring steeds minder menselijke hulp nodig.",
       "currentStep": "E4.16",
       "steps": [
         {
@@ -17991,16 +17993,16 @@
         }
       ],
       "status": "in_progress",
-      "nextAction": "27 december · #353 · De meetontvanger toetst op 48 kHz de volledige openingszin, de hervatte microfoon en vervolgbeurten. Fysieke hoorproef blijft open. Controleer de gecombineerde GitHub-versie, de video en de gepubliceerde gateway.",
+      "nextAction": "Toets één gesprek over meerdere beurten. Verbind een eerder idee aan passend initiatief, controleer beweringen over uitvoering en herstel een tijdelijke fout vóór aflevering. Meet ingrijpen, hoorbare reactie en verbruik tot het resultaat.",
       "finishOrder": [
-        "Fase 1 · Continue Liquid-Tijdskern (dx/dt), 15+ LLM-catalogus als verwisselbaar taalorgaan & strikt privé Telegram (default-deny, 0 antwoorden aan vreemden, uitsluitend eenmalige 256-bit eigenaar-uitnodigingslink zonder agent/principal-gedoe) (M3.3, E1.10, E1.13, E2.1, E2.2, E2.5, O1.1).",
-        "Fase 2 · Fysieke Huis-Proprioceptie (Spatial Presence Field incl. Hue/Zigbee & Wi-Fi bewegingsveld), actieve LAN-ontdekking (óók zonder Home Assistant, zoals Lidl/Tuya-, ONVIF- of RTSP-camera's), pre-LLM wachtwoordkluis & Digitale Organogenese (éénmalige LLM-synthese naar 2ms deterministische micro-drivers zonder LLM-tokens) (E1.6, E1.12, E2.8, E4.15).",
-        "Fase 3 · Causale Tijdmachine & Counterfactual Droom-Ontdekking (oorzaak->gevolg graaf i.p.v. LLM-gokken), één onfeilbare taakafleverroute in delegated_work_delivery.py, duurzame 429/503-overleving (E1.14) & genetische zelfreparatie (E4.16, E4.19; E4.18 technisch behouden).",
-        "Fase 4 · Alomtegenwoordige Eva HoloStage (UniFi Screen APK met gaze-to-talk, Chromecast/Google TV op-het-scherm-toveren + afstandsbediening-mic, iPhone/Android Eva Pocket met live camera + Tailscale HTTPS én gedeelde HA-boodschappenlijst/gezinskaarten), Lokale Stem- & Multi-Frame Gezichtsherkenning voor Jaap & Lola (ECAPA-TDNN + ArcFace zonder 'wie is dit?'-spam), Sub-300ms Single-Hop Spraak & Zero-UI Anticipatie (P1-02, E1.6–E1.12, E4.11, AU-008 + C3.5→C3.4→C4.1→C3.6, C4.3; P1-03/P1-04/P1-06 grenzen behouden).",
-        "Fase 5 · Symbiotische Co-Evolutie, parallelle gezinswaarneming, zeven dagen echt gezinsgebruik & expliciete eigenaaracceptatie (P1-05, F2.1 → F2.2; P2.1 en C4.3 geparkeerd; E2.6 door eigenaar ingetrokken)."
+        "Karakter en initiatief · Werk met de juiste herinneringen iets bruikbaars uit. Controleer uitstel, correctie, wissen en timing per persoon (E1.6–E1.12).",
+        "Zelfstandig werk · Herstel de opdracht, controleer het effect bij de bron en lever één keer. Toon later hergebruik aan (E1.14, E4.15, E4.16, E4.19).",
+        "Gesprek en spraak · Deel beslissingen over scherm, stem en taken. Meet na rust, tijdens onderbreking en bij een andere spreker (C3.4–C3.6, C4.1, E4.11).",
+        "Gezamenlijke release · Vergelijk dezelfde en anders geformuleerde invoer. Controleer verwijderde routes, menselijke hulp, tijd en werkelijk tokengebruik op de geïnstalleerde versie.",
+        "Praktijk · Zeven dagen gezinsgebruik op één stabiele versie, daarna het oordeel van de eigenaar over nut, initiatief en herkenbaarheid (F2.1, F2.2)."
       ],
       "comparisonExecution": "parked_no_new_series",
-      "updatedAt": "2026-11-14T20:18:00+00:00",
+      "updatedAt": "2027-01-01T20:29:20+00:00",
       "finalizationPlan": {
         "source": "development/docs/AFRONDINGSPLAN.md",
         "updatedAt": "2026-10-18T02:24:39.871399+00:00",
@@ -18279,7 +18281,7 @@
           "activeOtherWorkPreserved": "E5.1 and currentWork remain owned by the ongoing core executor; no parallel primary task started."
         }
       },
-      "checkedAt": "2026-12-20T11:26:25+00:00",
+      "checkedAt": "2027-01-01T20:32:38+00:00",
       "voiceFluencyExecution": {
         "scopeOrigin": "voice-fluency-20261019",
         "taskIds": [
@@ -21296,9 +21298,28 @@
       "noNewLegacyDispatch": true,
       "otherPrioritiesStarted": false,
       "developmentCredits": "unknown"
+    },
+    "au002Delivery": {
+      "ownerAccepted": false,
+      "live": true,
+      "technicalComplete": true,
+      "completedAt": "2026-09-12T16:52:05Z",
+      "remaining": "Jaaps Telegramproef en oordeel staan open. De timinggarantie geldt tot de laatste consistentiecontrole vóór het opslaan van het antwoord.",
+      "historicalSource": "development/archive/history/eva2/design/product/execution-workboard-v1.json#/audit/au002Delivery",
+      "evidencePath": "development/evidence/product/AU-002-readable-status-live-2026-09-12.json",
+      "reviewPath": "development/reviews/AU-002-telegram-365128c1.md",
+      "telegramBridgeProbe": {
+        "passed": true,
+        "externalTelegramMessagesSent": 0,
+        "humanAcceptance": false
+      },
+      "telegramUserTrial": {
+        "status": "failed",
+        "date": "2026-09-11"
+      }
     }
   },
-  "updatedAt": "2026-11-15T15:45:00+00:00",
+  "updatedAt": "2027-01-01T20:29:20+00:00",
   "taskConsolidations": [
     {
       "primaryTaskId": "C3.1",
@@ -21380,8 +21401,8 @@
       "sha256": "4e7843a49c1d60b837462c14549c152e77826c299755838e319a85f636394d42"
     }
   ],
-  "lastUpdatedAt": "2026-11-15T15:45:00+00:00",
-  "checkedAt": "2026-11-15T15:45:00+00:00",
+  "lastUpdatedAt": "2027-01-01T20:29:20+00:00",
+  "checkedAt": "2027-01-01T20:32:38+00:00",
   "previousCurrentWorkBeforeAutonomousRepair20261022": {
     "id": "E1.6",
     "title": "Zelf relevante bronveranderingen aansluiten op eigen aandacht",

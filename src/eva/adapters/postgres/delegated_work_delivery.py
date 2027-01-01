@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 from eva.application.task_runtime import engine as task_engine
@@ -119,7 +120,6 @@ class PostgresDelegatedWorkDeliveryStore:
         self._clock = clock or (lambda: datetime.now(UTC).replace(microsecond=0))
         self._state_lock = threading.Lock()
         self._summary_after: tuple[datetime, str] | None = None
-        self._artifact_absent: set[str] = set()
         self._rejection_counts: dict[str, int] = {}
 
     @staticmethod
@@ -254,7 +254,8 @@ class PostgresDelegatedWorkDeliveryStore:
     def load(self, work_id: str, *, owner_principal_id: UUID,
              principal_binding_id: UUID) -> PrivateWorkDestination | None:
         if self._documents is not None and work_id.startswith(("document-task:", "scheduled-work:")):
-            result = self._document_authorized(work_id, owner_principal_id, principal_binding_id)
+            result = self.authorize_delivery(work_id, owner_principal_id=owner_principal_id,
+                                             principal_binding_id=principal_binding_id)
             return None if result is None else result.destination
         return self._current(work_id, owner_principal_id=owner_principal_id,
                              principal_binding_id=principal_binding_id)[1]
@@ -265,18 +266,14 @@ class PostgresDelegatedWorkDeliveryStore:
                            _connection=None,
                            _now: datetime | None = None,
                            _prefetched_artifact=None) -> AuthorizedWorkDelivery | None:
+        now = _now if _now is not None else self._clock()
+        require_utc_second(now, "destination authority time")
         if artifact_sha256 is not None:
             if re.fullmatch(r'[0-9a-f]{64}', artifact_sha256) is None:
                 raise ValueError('saved result identity is invalid')
-            now = _now if _now is not None else self._clock()
-            require_utc_second(now, "destination authority time")
-            if _connection is not None:
-                return self._authorize_artifact_in_transaction(
-                    _connection, work_id, owner=owner_principal_id,
-                    binding=principal_binding_id, artifact_sha256=artifact_sha256,
-                    now=now, prefetched_artifact=_prefetched_artifact,
-                )
             if _prefetched_artifact is None:
+                # The document history belongs to a different source scope.
+                # Materialize it outside the work claim transaction.
                 with self._work.delivery_transaction() as connection:
                     work, _ = self._current_in_transaction(
                         connection, work_id, owner_principal_id=owner_principal_id,
@@ -284,29 +281,21 @@ class PostgresDelegatedWorkDeliveryStore:
                     )
                 from eva.adapters.postgres.saved_work_artifacts import saved_work_artifacts
                 _prefetched_artifact = saved_work_artifacts(self._work, work)
-            with self._work.delivery_transaction() as connection:
+                if _prefetched_artifact is None:
+                    raise ValueError('saved result delivery binding changed')
+        transaction = self._work.delivery_transaction() if _connection is None else nullcontext(_connection)
+        with transaction as connection:
+            if artifact_sha256 is not None:
                 return self._authorize_artifact_in_transaction(
                     connection, work_id, owner=owner_principal_id,
                     binding=principal_binding_id, artifact_sha256=artifact_sha256,
                     now=now, prefetched_artifact=_prefetched_artifact,
                 )
-        if self._documents is not None and work_id.startswith(("document-task:", "scheduled-work:")):
-            if _connection is not None:
-                eff_now = _now if _now is not None else self._clock()
-                require_utc_second(eff_now, "destination authority time")
+            if self._documents is not None and work_id.startswith(("document-task:", "scheduled-work:")):
                 return self._authorize_document_in_transaction(
-                    _connection, work_id, owner=owner_principal_id,
-                    binding=principal_binding_id, now=eff_now,
+                    connection, work_id, owner=owner_principal_id,
+                    binding=principal_binding_id, now=now,
                 )
-            return self._document_authorized(work_id, owner_principal_id, principal_binding_id, now=_now)
-        now = _now if _now is not None else self._clock()
-        require_utc_second(now, "destination authority time")
-        if _connection is not None:
-            return self._authorize_work_in_transaction(
-                _connection, work_id, owner=owner_principal_id,
-                binding=principal_binding_id, now=now,
-            )
-        with self._work.delivery_transaction() as connection:
             return self._authorize_work_in_transaction(
                 connection, work_id, owner=owner_principal_id,
                 binding=principal_binding_id, now=now,
@@ -320,14 +309,24 @@ class PostgresDelegatedWorkDeliveryStore:
             identity['artifact_sha256'] = artifact_sha256
         return "delegated-delivery:" + canonical_sha256(identity)
 
-    def _claim_authorized(self, connection, authorized, *, owner, binding,
-                          now, lease_seconds, reauthorize):
+    def _claim_candidate_in_transaction(self, connection, work_id, *, owner, binding,
+                                        now, lease_seconds, artifact=None):
         """Fence one immutable send across every completion representation.
 
         The scoped transaction lock serializes absent-checkpoint insertion as
         well as expiry. A lease expiring after a possible send is terminally
         ambiguous; it can never be reclaimed or replayed.
         """
+        def authorize():
+            return self.authorize_delivery(
+                work_id, owner_principal_id=owner, principal_binding_id=binding,
+                artifact_sha256=artifact.sha256 if artifact is not None else None,
+                _connection=connection, _now=now, _prefetched_artifact=artifact,
+            )
+
+        authorized = authorize()
+        if authorized is None:
+            raise ValueError("completion destination or result disappeared")
         thread = self._delivery_thread(authorized.work_id, authorized.artifact_sha256)
         lock_key = str(self._work.scope.tenant_id) + ":" + str(self._work.scope.installation_id) + ":" + thread
         connection.execute(sa.text('SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))'),
@@ -344,7 +343,7 @@ class PostgresDelegatedWorkDeliveryStore:
                     phase='delivery_ambiguous', status='needs_help', event_type='DELEGATED_DELIVERY_AMBIGUOUS',
                     occurred_at=now, data={'error_code': 'claim_expired'})
             return None
-        if reauthorize(connection) != authorized:
+        if authorize() != authorized:
             raise ValueError('delivery authority changed before claim')
         claim = PrivateWorkDeliveryClaim(authorized.work_id, owner, binding, str(uuid4()),
             authorized.operation_id, now + timedelta(seconds=lease_seconds),
@@ -367,24 +366,17 @@ class PostgresDelegatedWorkDeliveryStore:
             result.state if isinstance(result, WorkFailureNotice) else "completed")
 
     def _authorize_artifact_in_transaction(self, connection, work_id, *, owner, binding,
-                                           artifact_sha256, now, prefetched_artifact=None):
-        if re.fullmatch(r'[0-9a-f]{64}', artifact_sha256) is None:
-            raise ValueError('saved result identity is invalid')
+                                           artifact_sha256, now, prefetched_artifact):
         work, destination = self._current_in_transaction(connection, work_id,
             owner_principal_id=owner, principal_binding_id=binding, now=now)
         if (work.result is None or work.state not in {'succeeded', 'verified'}
                 or work.stop_requested_at is not None):
             raise ValueError('saved result delivery binding changed')
-        if prefetched_artifact is not None:
-            artifact = prefetched_artifact
-        else:
-            from eva.adapters.postgres.saved_work_artifacts import saved_work_artifacts
-            artifact = saved_work_artifacts(self._work, work)
-        if destination is None or artifact is None or artifact.sha256 != artifact_sha256:
+        if destination is None or prefetched_artifact.sha256 != artifact_sha256:
             raise ValueError('saved result delivery binding changed')
         return AuthorizedWorkDelivery(destination, work.spec.work_id, work.spec.sha256,
-            canonical_sha256(work.result.to_payload()), artifact.output,
-            artifact_sha256=artifact.sha256)
+            canonical_sha256(work.result.to_payload()), prefetched_artifact.output,
+            artifact_sha256=prefetched_artifact.sha256)
 
     def _authorize_document_in_transaction(self, connection, work_id, *, owner, binding, now):
         self._work.validate_delivery_authority(connection, owner_principal_id=owner,
@@ -404,29 +396,6 @@ class PostgresDelegatedWorkDeliveryStore:
         self._destination_authority.validate(destination, now=now)
         return AuthorizedWorkDelivery(destination, work_id, result.definition_sha256,
                                       result.result_sha256, result.output, result.outcome)
-
-    def _document_authorized(self, work_id, owner, binding, *, now: datetime | None = None):
-        effective_now = self._clock() if now is None else now
-        require_utc_second(effective_now, "destination authority time")
-        with self._work.delivery_transaction() as connection:
-            return self._authorize_document_in_transaction(
-                connection, work_id, owner=owner, binding=binding, now=effective_now
-            )
-
-    def _claim_candidate_in_transaction(self, connection, *, owner: UUID, binding: UUID,
-                                        now: datetime, lease_seconds: int,
-                                        reauthorize: Callable[[sa.Connection], AuthorizedWorkDelivery | None],
-                                        authorized: AuthorizedWorkDelivery | None = None,
-                                        require_authorized: bool = False) -> PrivateWorkDeliveryClaim | None:
-        target = reauthorize(connection) if authorized is None else authorized
-        if target is None:
-            if require_authorized:
-                raise ValueError("completion destination or result disappeared")
-            return None
-        return self._claim_authorized(
-            connection, target, owner=owner, binding=binding,
-            now=now, lease_seconds=lease_seconds, reauthorize=reauthorize,
-        )
 
     def _select_summary_candidate(self, connection, after: tuple[datetime, str] | None, *, now: datetime):
         cutoff = failure_notice_cutoff(connection, self._work, now)
@@ -488,8 +457,6 @@ class PostgresDelegatedWorkDeliveryStore:
             state.c.tenant_id == artifact.c.tenant_id, state.c.installation_id == artifact.c.installation_id,
             state.c.thread_id == artifact.c.thread_id,
         ))
-        with self._state_lock:
-            absent_snapshot = frozenset(self._artifact_absent)
         with self._work.delivery_transaction() as connection:
             return connection.execute(sa.select(runs).select_from(join).where(
                 runs.c.tenant_id == self._work.scope.tenant_id,
@@ -499,7 +466,6 @@ class PostgresDelegatedWorkDeliveryStore:
                 runs.c.spec_payload['audience'].astext == 'private',
                 runs.c.state.in_(('succeeded', 'verified')), runs.c.stop_requested_at.is_(None),
                 runs.c.retention_until > now,
-                runs.c.work_id.not_in(absent_snapshot),
                 ~sa.exists(sa.select(1).where(successor.c.tenant_id == runs.c.tenant_id,
                     successor.c.installation_id == runs.c.installation_id, successor.c.parent_task_id == runs.c.work_id)),
                 sa.or_(artifact.c.thread_id.is_(None), sa.and_(state.c.phase == 'delivery_claimed', state.c.deadline <= now)),
@@ -531,16 +497,10 @@ class PostgresDelegatedWorkDeliveryStore:
                         break
                     work_id = row['work_id']
                     after = (row['created_at'], work_id)
-                    owner, binding = row['owner_principal_id'], row['principal_binding_id']
-
-                    def reauthorize(conn, wid=work_id, own=owner, bnd=binding):
-                        return self._authorize_work_in_transaction(
-                            conn, wid, owner=own, binding=bnd, now=now
-                        )
                     claim = self._claim_candidate_in_transaction(
-                        connection, owner=owner, binding=binding,
+                        connection, work_id, owner=row['owner_principal_id'],
+                        binding=row['principal_binding_id'],
                         now=now, lease_seconds=lease_seconds,
-                        reauthorize=reauthorize, require_authorized=True,
                     )
                     if claim is not None:
                         return claim
@@ -552,6 +512,19 @@ class PostgresDelegatedWorkDeliveryStore:
             with self._state_lock:
                 self._summary_after = after
         return self._claim_document_next(now=now, lease_seconds=lease_seconds)
+
+    def _claim_completion(self, work_id, *, owner, binding, now, lease_seconds, artifact=None):
+        """Claim a result selected outside the summary queue's row lock."""
+        try:
+            with self._work.delivery_transaction() as connection:
+                return self._claim_candidate_in_transaction(
+                    connection, work_id, owner=owner, binding=binding,
+                    now=now, lease_seconds=lease_seconds, artifact=artifact,
+                )
+        except (ValueError, RuntimeError, OSError, ConversationConflict) as error:
+            stage = "artifact_claim" if artifact is not None else "document_claim"
+            self._record_rejection(stage, work_id, error)
+            return None
 
     def _claim_artifact_next(self, *, now, lease_seconds, requested_work_id):
         """Supplement an acknowledged summary without reopening its receipt."""
@@ -565,47 +538,48 @@ class PostgresDelegatedWorkDeliveryStore:
                         connection, work_id, owner_principal_id=owner,
                         principal_binding_id=binding, now=now,
                     )
-                from eva.adapters.postgres.saved_work_artifacts import saved_work_artifacts
-                saved = saved_work_artifacts(self._work, work)
-                if saved is None:
-                    with self._state_lock:
-                        if len(self._artifact_absent) < 512:
-                            self._artifact_absent.add(work_id)
-                    continue
                 if destination is None:
                     continue
-                authorized = self.authorize_delivery(
-                    work_id, owner_principal_id=owner, principal_binding_id=binding,
-                    artifact_sha256=saved.sha256, _now=now, _prefetched_artifact=saved,
-                )
+                from eva.adapters.postgres.saved_work_artifacts import saved_work_artifacts
+                saved = saved_work_artifacts(self._work, work)
             except (ValueError, RuntimeError, OSError, ConversationConflict) as error:
                 self._record_rejection("artifact_authority", work_id, error)
                 continue
-            if authorized is None:
+            if saved is None:
                 continue
-            try:
-                with self._work.delivery_transaction() as connection:
-                    def reauthorize(conn, wid=work_id, own=owner, bnd=binding, art=saved):
-                        return self.authorize_delivery(
-                            wid, owner_principal_id=own, principal_binding_id=bnd,
-                            artifact_sha256=art.sha256, _connection=conn, _now=now,
-                            _prefetched_artifact=art,
-                        )
-                    claim = self._claim_candidate_in_transaction(
-                        connection, owner=owner, binding=binding,
-                        now=now, lease_seconds=lease_seconds,
-                        reauthorize=reauthorize, authorized=authorized,
-                    )
-                    if claim is not None:
-                        return claim
-            except (ValueError, RuntimeError, OSError) as error:
-                self._record_rejection("artifact_claim", work_id, error)
+            claim = self._claim_completion(work_id, owner=owner, binding=binding,
+                now=now, lease_seconds=lease_seconds, artifact=saved)
+            if claim is not None:
+                return claim
         return None
 
-    def _claim_document_next(self, *, now, lease_seconds):
+    def _pending_documents(self, now):
+        """Skip closed and busy deliveries before reloading private source material.
+
+        A changed document or recipient cannot reopen the original work ID.
+        Expired leases still go through the locked ambiguity transition.
+        """
         if self._documents is None:
-            return None
-        for work_id in self._documents.candidates():
+            return ()
+        candidates = {self._delivery_thread(work_id): work_id
+                      for work_id in self._documents.candidates()}
+        if not candidates:
+            return ()
+        checkpoints = operational_checkpoints.c
+        with self._work.delivery_transaction() as connection:
+            closed = connection.scalars(sa.select(checkpoints.thread_id).where(
+                checkpoints.tenant_id == self._work.scope.tenant_id,
+                checkpoints.installation_id == self._work.scope.installation_id,
+                checkpoints.thread_id == sa.any_(sa.cast(list(candidates), sa.ARRAY(sa.Text))),
+                sa.or_(checkpoints.phase != "delivery_claimed", checkpoints.deadline > now,
+                       checkpoints.deadline.is_(None)),
+            ))
+            for thread in closed:
+                del candidates[thread]
+        return candidates.values()
+
+    def _claim_document_next(self, *, now, lease_seconds):
+        for work_id in self._pending_documents(now):
             # A stopped/revoked document cannot suppress unrelated eligible work.
             try:
                 result = self._documents.load(work_id)
@@ -613,27 +587,13 @@ class PostgresDelegatedWorkDeliveryStore:
                     continue
                 owner = UUID(result.binding['owner_principal_id'])
                 binding = UUID(result.binding['principal_binding_id'])
-                authorized = self._document_authorized(work_id, owner, binding, now=now)
             except (ValueError, RuntimeError, OSError) as error:
                 self._record_rejection("document_authority", work_id, error)
                 continue
-            if authorized is None:
-                continue
-            try:
-                with self._work.delivery_transaction() as connection:
-                    def reauthorize(conn, wid=work_id, own=owner, bnd=binding):
-                        return self._authorize_document_in_transaction(
-                            conn, wid, owner=own, binding=bnd, now=now,
-                        )
-                    claim = self._claim_candidate_in_transaction(
-                        connection, owner=owner, binding=binding,
-                        now=now, lease_seconds=lease_seconds,
-                        reauthorize=reauthorize, authorized=authorized,
-                    )
-                    if claim is not None:
-                        return claim
-            except (ValueError, RuntimeError, OSError) as error:
-                self._record_rejection("document_claim", work_id, error)
+            claim = self._claim_completion(work_id, owner=owner, binding=binding,
+                now=now, lease_seconds=lease_seconds)
+            if claim is not None:
+                return claim
         return None
 
     def _finish(self, claim: PrivateWorkDeliveryClaim, *, now: datetime,

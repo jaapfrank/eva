@@ -269,3 +269,77 @@ def test_rejected_page_cannot_permanently_hide_later_results(delegated_engine):
     blocked = False
     recovered = delivery.claim_next(now=now)
     assert recovered is not None and recovered.work_id == first.work_id + ':00'
+
+
+@pytest.mark.parametrize("kind", ["summary", "document"])
+@pytest.mark.parametrize("revoke", [False, True])
+def test_authority_read_recovers_before_dispatch_and_rechecks_binding(
+        delegated_engine, monkeypatch, kind, revoke):
+    from contextlib import contextmanager
+    from sqlalchemy.exc import OperationalError
+    from eva.adapters.connectors.telegram import TelegramProactiveDelivery
+    from eva.application.telegram_ingress import TelegramPrincipalBindings
+    from eva.operations.delegated_work_delivery import DelegatedWorkDeliveryWorker
+
+    label = f"read-recovery-{kind}-{revoke}"
+    if kind == "document":
+        from tests.postgres.test_saved_work_artifact_delivery import saved_chain
+        store, spec, delivery, bindings, owner, _ = saved_chain(delegated_engine, label)
+        requested = spec.work_id
+    else:
+        store, spec, destination, delivery, bindings, owner = setup(delegated_engine, label)
+        admit(store, spec, destination)
+        succeed(store, spec)
+        requested = None
+
+    claim_next = delivery.claim_next
+    transaction = store.delivery_transaction
+    losses, sent = [], []
+
+    @contextmanager
+    def interrupted():
+        if len(losses) < 2:
+            losses.append(1)
+            if revoke:
+                bindings[0] = TelegramPrincipalBindings(())
+            raise OperationalError(None, None, ConnectionError())
+        with transaction() as connection:
+            yield connection
+
+    def claim_then_interrupt(**kwargs):
+        claim = claim_next(**kwargs)
+        assert claim is not None
+        monkeypatch.setattr(store, "delivery_transaction", interrupted)
+        return claim
+
+    def send(text, *, expected_chat_id, reply_to_message_id):
+        sent.append((expected_chat_id, reply_to_message_id))
+        return "telegram:42:91"
+
+    monkeypatch.setattr(delivery, "claim_next", claim_then_interrupt)
+    transport = TelegramProactiveDelivery(bot_token="123456:fixture", chat_id="42")
+    monkeypatch.setattr(transport, "deliver_text", send)
+    monkeypatch.setattr(transport, "deliver_document", send)
+    now = NOW + timedelta(seconds=14)
+    worker = DelegatedWorkDeliveryWorker(delivery, transport, clock=lambda: now)
+    assert worker.run_once(saved_document_work_id=requested) == ("ambiguous" if revoke else "acknowledged")
+    assert len(losses) == 2
+    assert sent == ([] if revoke else [("42", 1)])
+    if not revoke:
+        assert delivery.status(spec.work_id, **owner) == "delivery_acknowledged"
+    assert claim_next(now=now + timedelta(seconds=180), saved_document_work_id=requested) is None
+
+
+def test_missing_document_is_rechecked_on_later_explicit_request(delegated_engine, monkeypatch):
+    from eva.adapters.postgres import saved_work_artifacts as artifacts
+    from tests.postgres.test_saved_work_artifact_delivery import saved_chain
+
+    _, spec, delivery, _, _, _ = saved_chain(delegated_engine, "late-document")
+    now = NOW + timedelta(seconds=14)
+    with monkeypatch.context() as missing:
+        missing.setattr(artifacts, "saved_work_artifacts", lambda *args: None)
+        assert delivery.claim_next(now=now, saved_document_work_id=spec.work_id) is None
+    assert delivery.claim_next(now=now) is None
+    claim = delivery.claim_next(now=now, saved_document_work_id=spec.work_id)
+    assert claim is not None and claim.artifact_sha256
+    assert delivery.claim_next(now=now, saved_document_work_id=spec.work_id) is None

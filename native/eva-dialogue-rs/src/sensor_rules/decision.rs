@@ -105,7 +105,13 @@ fn attention<'p>(store:&Obj<'p>,data:&Map<'p>,payload:&Obj<'p>,decision:&Obj<'p>
             && decision.getattr("disposition")?.eq("silence")? && !get(payload,"exchange_revisit")?.is_truthy()?{
             let family=get(payload,"private_family_source")?;
             let at=choice.call_method0("to_payload")?.get_item("at")?;
-            if family.is_none(){data.set_item("exchange_revisit_at",at)?;}
+            if family.is_none(){
+                data.set_item("exchange_revisit_at",at)?;
+                let source=get(payload,"private_exchange_source")?;
+                if !source.is_none() && source.contains("earlier_sha256")? {
+                    data.set_item("exchange_revisit_context",source.get_item("earlier_sha256")?)?;
+                }
+            }
             else if family.is_instance_of::<PyDict>(){
                 let until=get(&family,"until")?;
                 if until.is_instance_of::<PyString>() && at.lt(until)?{

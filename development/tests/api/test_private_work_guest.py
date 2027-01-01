@@ -76,23 +76,29 @@ def test_unreadable_privacy_source_is_not_owner_clearance(tmp_path, monkeypatch,
     client = client_for(callback)
     assert call(client, "list").status_code == 200
     calls.clear()
+    blocked = []
     if bad == "link":
         path.symlink_to(tmp_path / "missing")
     elif bad == "nested":
         path.write_text('{"guest_shield":[],"living":[]}')
     elif bad == "denied":
+        import os
+
         path.write_text("{}")
-        read = type(path).read_text
+        open_file = os.open
 
         def denied(p, *args, **kwargs):
             if p == path:
+                blocked.append(p)
                 raise PermissionError()
-            return read(p, *args, **kwargs)
+            return open_file(p, *args, **kwargs)
 
-        monkeypatch.setattr(type(path), "read_text", denied)
+        monkeypatch.setattr(os, "open", denied)
     else:
         path.write_text(bad)
     assert call(client, "list").status_code == 403
+    if bad == "denied":
+        assert blocked
     assert not calls
     assert call(client, "stop").json() == {"operation": "stop", "private_view": False}
     assert len(calls) == 1

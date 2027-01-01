@@ -85,11 +85,20 @@ impl<'py> Cycle<'py> {
             if !key.eq(self.voice_api.getattr(constant)?)? || !self.names.contains(&key)? {
                 continue;
             }
-            self.completed = self.voice.call_method1(method, (call,))?;
-            self.receipts.append(&self.completed)?;
-            if constant == "SPEAK_AND_CONTINUE" {
-                self.bridge = true;
+            let spoken = constant == "SPEAK_AND_CONTINUE";
+            let withhold = spoken && self.review.call_method1(
+                "interim_claim", (call.getattr("arguments")?.call_method1("get", ("text",))?,)
+            )?.is_truthy()?;
+            if !withhold {
+                self.completed = self.voice.call_method1(method, (call,))?;
+                self.receipts.append(&self.completed)?;
+                if spoken {
+                    self.spoken_index = Some(self.receipts.len() - 1);
+                }
             }
+            // A withheld draft consumes the single opportunity to speak, but
+            // never occupies an action slot or supplies a receipt.
+            self.bridge |= spoken;
             if constant != "STOP_VOICE_WORK" {
                 let mut keep = Vec::new();
                 for entry in self.names.try_iter()? {

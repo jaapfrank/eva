@@ -139,10 +139,9 @@ def _previous(runtime, member, now, turn, facts, openings, *, allow_resume=False
     else:
         source = payload["private_exchange_source"]
         replies = _day_replies(runtime, day["sources"], now)
-        for item, reply in zip(day["sources"], replies, strict=True):
-            if reply and exchange_hash(item, reply) == source["source_sha256"]:
-                break
-        else:
+        retained = {exchange_hash(item, reply) for item, reply in zip(day["sources"], replies, strict=True)
+                    if reply is not None}
+        if not {source["source_sha256"], *source.get("earlier_sha256", ())} <= retained:
             return None
     return RecentConversationMessage(_SENT, text, at.strftime("%Y-%m-%dT%H:%M:%SZ"))
 

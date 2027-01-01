@@ -310,6 +310,33 @@ def test_private_review_input_is_bounded_and_does_not_mutate_evidence(monkeypatc
     assert context == before
 
 
+def test_private_review_keeps_the_latest_constraint_and_only_earlier_dialogue():
+    from eva.adapters.model.private_conversation_followup import prepare_followup
+
+    def pair(hour, text, reply):
+        return {"occurred_at": f"2026-10-19T{hour}:00:00Z", "text": text, "truncated": False,
+                "reply_text": reply, "reply_truncated": False, "source_ref": "Hidden",
+                "reply_classification": "unconfirmed_model_output_not_delivery_proof"}
+
+    recent = pair(12, "Hou het rustig, voor het slapen.", "Een rustig verhaal dus.")
+    correction = pair(11, "Liever een muis.", "Een muis dan.")
+    first = pair(10, "Een verhaal over een draak.", "Een sprookje?")
+    context = {"as_of": "2026-10-19T13:00:00Z", "available": True,
+               "is_execution_permission": False, "sources": [recent, correction, first]}
+    before = deepcopy(context)
+    body = {}
+    prepare_followup(body, "Eva", "Huisgenoot", True, context)
+    data = json.loads(body["input"][0]["content"])
+    assert data["private_day_context"]["text"] == recent["text"]
+    assert [row["text"] for row in data["earlier"]] == [correction["text"], first["text"]]
+    assert "Hidden" not in repr(body) and "reply_classification" not in repr(body)
+    assert context == before
+    for changed in ([recent, first, correction], [recent, dict(correction, truncated=True)],
+                    [recent, dict(first, reply_text="")], [recent, recent]):
+        with pytest.raises(ValueError):
+            prepare_followup({}, "Eva", "Huisgenoot", True, dict(context, sources=changed))
+
+
 def test_private_review_uses_unicode_length_and_strict_time_limits(monkeypatch):
     from eva.adapters.model.private_conversation_followup import allowed_followup
 

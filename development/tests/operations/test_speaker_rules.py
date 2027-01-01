@@ -119,5 +119,7 @@ def test_live_dialogue_resolves_one_profile_and_does_not_repeat_the_identity(mon
     cue, full = voice.live_dialogue("Nederlands", "Keukenscherm.")
     assert reads == [{}]
     for part in (cue, full):
-        assert part.count(voice.VOICE_IDENTITY) == 1
-        assert "Keukenscherm." in part
+        assert part.count("Je bent Eva") == 1
+        assert part.count("Keukenscherm.") == 1
+    assert voice.VOICE_IDENTITY not in cue
+    assert full.count(voice.VOICE_IDENTITY) == 1

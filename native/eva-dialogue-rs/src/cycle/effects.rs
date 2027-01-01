@@ -155,7 +155,7 @@ impl<'py> Cycle<'py> {
         }
         if !self
             .review
-            .call_method1("allows", (&self.receipts, call))?
+            .call_method1("allows", (self.review_inputs()?.1, call))?
             .is_truthy()?
         {
             if self.review.call_method0("retry_source")?.is_truthy()? {

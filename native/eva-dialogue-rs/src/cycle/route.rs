@@ -86,9 +86,7 @@ impl<'py> Cycle<'py> {
         let pending = !self.completed.is_none() && !self.receipts.contains(&self.completed)?;
         let repairing = pending && self.repaired && status(&self.completed)?.eq("invalid_input")?;
         let prior = self.history(pending)?;
-        let guidance = self
-            .review
-            .call_method1("instructions", (&self.completed, &self.receipts))?;
+        let guidance = self.review.call_method1("instructions", self.review_inputs()?)?;
         let (advice, measurement) = self.advise(&guidance)?;
         let routing = self.py.import("eva.application.model_routing")?;
         let effort = routing.call_method1("contact_effort", (&contact, &self.turn, &self.completed, &prior))?;

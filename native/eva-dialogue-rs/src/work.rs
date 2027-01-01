@@ -180,7 +180,7 @@ fn service_fields<'p>(data: &Obj<'p>) -> PyResult<Option<Bound<'p, PyTuple>>> {
 }
 
 #[pyfunction]
-fn receipt_failures<'p>(receipt: &Obj<'p>) -> PyResult<Bound<'p, PyTuple>> {
+pub(super) fn receipt_failures<'p>(receipt: &Obj<'p>) -> PyResult<Bound<'p, PyTuple>> {
     let empty = PyTuple::empty(receipt.py());
     if receipt.is_none() {
         return Ok(empty);

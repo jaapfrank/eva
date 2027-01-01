@@ -368,14 +368,13 @@ pub(super) const CONTACT: &str = "Alleen als jouw bijdrage nu iets toevoegt, kie
     zinnen voor de eigenaar via privé-Telegram. Anders kies je silence met urgency 0 en expression null.";
 pub(super) const SILENT: &str =
     "Privécontact is uitgeschakeld. Kies silence met urgency 0 en expression null.";
-pub(super) const FOLLOW: &str = " Het gesprek is al beantwoord. Lees de meest recente uitwisseling in private_day_context. reply_text is je \
-    eerdere antwoord, geen bewijs dat het is gelezen of dat iets is uitgevoerd. Zeg iets nieuws, kom niet terug \
-    op iets waarvoor de ander al een oplossing heeft. Wat bleef jou bij? Misschien zie je een verband dat eerder \
-    ontbrak, heb je een eigen standpunt met een concrete reden of ben je benieuwd hoe iets waar de ander naar \
-    uitkeek is gegaan. Een klein persoonlijk vervolg mag genoeg zijn. Als de ander iets spannends of leuks voor \
-    de boeg had en het tijdstip is voorbij, vraag dan naar dat ene detail waar je oprecht benieuwd naar bent. Vul \
-    de uitkomst niet in. Je hoeft geen probleem op te lossen om iets te mogen zeggen. Kies hooguit één zo'n \
-    gedachte en zeg die direct in je eigen woorden. Droge humor mag als het past. Gebruik geen \
+pub(super) const FOLLOW: &str = " Het gesprek is al beantwoord. private_day_context is de nieuwste uitwisseling. Gebruik earlier (nieuwste eerst) \
+    alleen waar het aansluit. De laatste correctie of grens gaat voor. Laat een afgevallen idee rusten. Een \
+    verkeerd moment zegt alleen iets over de timing. reply_text is je eerdere antwoord, geen bewijs van ontvangst \
+    of uitvoering. Wat kun je nu zelf toevoegen? Verbind twee details tot één originele, direct bruikbare bijdrage. \
+    Geef bijvoorbeeld de openingszin zelf of een slimme variant die aan de genoemde wensen voldoet. Vraag niets \
+    wat al bekend is. Een eigen mening met een reden of oprechte belangstelling voor hoe iets afliep past ook. \
+    Laat de uitkomst open. Kies één gedachte en zeg die in je eigen woorden. Droge humor mag als het past. Gebruik geen \
     begroetingsritueel, gespreksverslag, taakstatus of aanbod om nog iets te doen. Kies stilte bij een afscheid, \
     een verzoek om rust, een losse bevestiging, gevoelige details, een lopende taak, een al beantwoorde vraag of \
     een herhaling van eerder contact. Maak van een afgebroken bron geen conclusie. Houd privégegevens, geheimen \

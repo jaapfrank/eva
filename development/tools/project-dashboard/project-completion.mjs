@@ -4,7 +4,7 @@ import {optionalOptions} from './scope-decisions.mjs';
 const groups = {
   'answer-stream': ['Antwoordvorming en volledig antwoord via Telegram', ['CO-001', 'CO-007']],
   conversation: ['Gewone gesprekken, eigenheid en gezinscontinuïteit', ['RT-001', 'CO-007', 'UP-001', 'CP-000', 'EV-001', 'EV-002', 'EV-003', 'CP-001', 'CP-002', 'CP-003']],
-  memory: ['Gekozen geheugenfuncties: onthouden, bijwerken, inzien en vergeten', ['CO-006', 'CO-008', 'CO-004', 'CO-005']],
+  memory: ['Geheugen, mensbegrip en leren van ervaringen', ['CO-006', 'CO-008', 'CO-004', 'CO-005', 'HUE6.1']],
   initiative: ['Zelf kiezen, uitvoeren en gewaardeerd bijdragen', ['AU-007', 'AU-008', 'AU-005']],
   tools: ['Onbekende diensten en combinatietaken afmaken', ['TL-001', 'TL-002', 'AU-001', 'TL-003']],
   voice: ['Doorlopend gesprek op laptop, telefoon en thuis', ['VB-001', 'VB-002']],
@@ -66,7 +66,9 @@ export function applyProductCompletion(project, board) {
       included.add(id);
       const outcome = row.outcomes?.find(item => item.subtitle?.includes(id));
       const accepted = outcome?.accepted === 'yes';
-      return { id, title:task.title, required:!optional.has(id), complete:task.status === 'done', status:stateLabel(task.status || 'queued'), detail:task.outcome, criteria:task.doneWhen || [], accepted, source:'execution-workboard-v1.json',
+      const completed = task.status === 'done' || task.status === 'completed';
+      const criteria = typeof task.doneWhen === 'string' ? [task.doneWhen] : task.doneWhen || [];
+      return { id, title:task.title, required:!optional.has(id), complete:completed, status:stateLabel(completed ? 'done' : task.status || 'queued'), detail:task.outcome, criteria, accepted, source:'execution-workboard-v1.json',
         ...(id === 'AU-002' ? { title:'Hulpagent starten, volgen, stoppen en hervatten', detail:`${row.visibleResult} ${row.gap}` } : {}),
         ...(id === 'AU-008' ? { detail:`${row.visibleResult} ${row.gap}`,
           ...(task.status === 'review' && board.audit?.initiativeDeliveryAU008?.technicalComplete === true

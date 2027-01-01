@@ -12,7 +12,6 @@ from eva.application.resident_attention import _inside_quiet_hours
 from eva.bootstrap.calm_escalation_runtime import is_guest_mode_active
 from eva.bootstrap.native_initiative_work import admit_initiative_review
 from eva.bootstrap.private_continuity import (
-    private_day_exchange_reply as private_day_exchange_reply,
     private_initiative_day_context,
     private_initiative_day_context_current,
 )
@@ -26,7 +25,7 @@ def _clock():
 
 
 class PrivateExchangeSource:
-    """Bind one newly completed owner exchange without persisting its text."""
+    """One new exchange triggers a review. Earlier context can never trigger one."""
 
     def __init__(self, runtime):
         self._runtime = runtime
@@ -62,9 +61,10 @@ class PrivateExchangeSource:
                     or stamp.astimezone(configured_timezone()).date().isoformat() != today
                     or not item["text"].strip()):
                 return None
+            return task_runtime.engine().initiative_exchange(runtime, view, now, stamp, today, after)
         except (TypeError, ValueError, KeyError):
+            self.unavailable = True
             return None
-        return task_runtime.engine().initiative_exchange(runtime, view, now, stamp, today)
 
 
 def guest_present():
