@@ -832,7 +832,6 @@ class PydanticConversationModel:
         scene = conversation_scene(turn, guest=guest, social=social, after_action=bool(receipts))
         knowledge = (native_text().prompt_knowledge(turn, prompt, window, identity, available_actions, sizes)
                      if compact and voice is None and scene == "ordinary" else None)
-        # Match the registered definitions before adding the per-session speech field.
         if compact:
             pydantic_catalog = brief_tools(self, pydantic_catalog, knowledge=bool(knowledge))
         if voice is not None and SPEAK_DESCRIPTOR.name in available_actions:
