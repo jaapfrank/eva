@@ -580,8 +580,11 @@ def negotiate_voice(service, payload: Mapping[str, Any]) -> tuple[bool, dict[str
                                       str(payload.get("client_id") or "")[:128], _reader_delivery())
                 response["display_audio"] = True
                 if payload.get("display_pcm") is True:
+                    from eva.application.direct_contact import wall_status_pattern
+
                     turns.server_pcm = True
                     response["display_pcm"] = True
+                    response["task_status_pattern"] = wall_status_pattern()
                     if task_audio:
                         turns.task_enabled = True
                         response["task_audio"] = True

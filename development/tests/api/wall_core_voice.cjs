@@ -110,7 +110,7 @@ function fixture(answer='Gelukt.',hold=false,opts={}) {
   window.evaStopRealtimeSession=()=>{};
   const pc={ontrack:e=>streams.push(e.streams[0]),addEventListener(){}};
   const dc={readyState:'open',send:raw=>acks.push(JSON.parse(raw)),addEventListener(){},onmessage:m=>ui.push(JSON.parse(m.data))};
-  window.evaBindCoreVoice(pc,dc,{protocol:'codex_v3',media:'input',session_id:'mic',turn_token:'opaque',task_audio:!!opts.firstTask,direct_dialogue:!!opts.direct,display_audio:!!opts.offload,display_pcm:!!opts.pcm,stream_preview:!!opts.early,prepare_voice:!!preview,prepare_audio:!!hint},null,()=>task ? task.sample : ({pcm:'synthetic-pcm',quiet:opts.quiet!==false}));
+  window.evaBindCoreVoice(pc,dc,{protocol:'codex_v3',media:'input',session_id:'mic',turn_token:'opaque',task_audio:!!opts.firstTask,task_status_pattern:opts.statusPattern,direct_dialogue:!!opts.direct,display_audio:!!opts.offload,display_pcm:!!opts.pcm,stream_preview:!!opts.early,prepare_voice:!!preview,prepare_audio:!!hint},null,()=>task ? task.sample : ({pcm:'synthetic-pcm',quiet:opts.quiet!==false}));
   const send=m=>dc.onmessage({data:JSON.stringify(m)});
   const raw={}, track={kind:'audio',enabled:true};
   pc.ontrack({streams:[raw],track});
@@ -1327,4 +1327,28 @@ for (const mode of ['matched', 'miss', 'provider first']) test('delegation durin
   await tick();
   assert.equal(f.jobs.length,1);
   assert.equal(f.pc.evaDelivery.played_replies,1);
+});
+
+for (const corrected of [false, true]) test('a provider answer cannot replace a checked task result, corrected='+corrected, async t=>{
+  const task={matched:false};
+  const f=fixture('De kaart is geplaatst.',false,{
+    direct:true,native:true,offload:true,early:true,pcm:true,task,firstTask:true,
+    statusPattern:String.raw`is (?:de )?\p{L}{4,80} (?:gelukt|klaar)`,
+    preview:()=>null
+  });
+  t.after(()=>f.pc.evaCloseCore());
+  const turn={id:'provider',role:'user',transcript:'Is de plattegrond gelukt?'};
+  f.send({type:'turn.created',turn});
+  f.send({type:'turn.created',turn:{id:'speculative',role:'assistant'}});
+  assert.equal(f.track.enabled,false);
+  const final=corrected ? {...turn,transcript:turn.transcript+' Controleer ook de verlichting.'} : turn;
+  f.send({type:'turn.done',turn:final});
+  await tick();
+  assert.equal(f.jobs.length,1);
+  assert.equal(f.jobs[0].transcript,final.transcript);
+  assert.equal(f.jobs[0].task_audio,undefined);
+  assert.equal(f.pc.evaDelivery.played_replies,1);
+  f.send({type:'turn.done',turn:{id:'speculative',role:'assistant',transcript:'Ik denk het.'}});
+  assert.equal(f.track.enabled,false);
+  assert.equal(f.jobs.length,1);
 });
