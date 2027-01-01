@@ -51,8 +51,16 @@ def _wall_model(vosk, path: Path):
         return vosk.Model(str(base))
 
 
-def _load(path: Path) -> None:
+def _load(path: Path, service) -> None:
     global _model, _loading, _failed, _last_use
+    # The first live speaker check should not have to load both ONNX models.
+    # This local preparation does not create a probe or retain any audio.
+    try:
+        from eva.application.holostage import HoloStageManager
+
+        HoloStageManager(service._model_providers_dir()).biometrics.speaker.prepare_models()
+    except Exception:
+        pass
     try:
         vosk = import_module("vosk")
         vosk.SetLogLevel(-1)
@@ -91,7 +99,7 @@ def warm(service) -> bool:
             return False
         _loading = path
         try:
-            threading.Thread(target=_load, args=(path,), daemon=True, name="eva-wall-stt").start()
+            threading.Thread(target=_load, args=(path, service), daemon=True, name="eva-wall-stt").start()
         except RuntimeError:
             _loading = None
             return False

@@ -460,6 +460,17 @@ def resolve_sherpa_vad_assets(biometric_dir: Path | None = None) -> tuple[Path, 
     return _sherpa_assets(biometric_dir, speaker=False)
 
 
+def prepare_speech_models(directory: Path, spaces: set[str]) -> None:
+    """Load only the installed detection and enrolled speaker models."""
+    if os.name == "nt":
+        return
+    if assets := resolve_sherpa_vad_assets(directory):
+        _model(assets, SherpaSileroVadGate, _VAD_CACHE)
+    if any(name.startswith("sherpa") for name in spaces):
+        if assets := resolve_sherpa_speaker_assets(directory):
+            _model(assets, SherpaSpeakerExtractor, _EXTRACTOR_CACHE)
+
+
 def extract_sherpa_vad_speech_pcm(
     pcm_bytes: bytes,
     *,

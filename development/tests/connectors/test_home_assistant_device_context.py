@@ -44,6 +44,34 @@ def connected(context=None):
     finally:stop.set();thread.join(2);assert not thread.is_alive()
 
 
+def test_room_read_waits_for_one_delayed_barrier_and_includes_queued_updates(monkeypatch):
+    with connected() as (context, socket, errors):
+        original = socket.send
+        probes = []
+
+        def send(raw):
+            request = json.loads(raw)
+            if request["type"] != "ping":
+                return original(raw)
+            probes.append(request["id"])
+            socket.delta({"c": {"light.yard": {"+": {"s": "on", "lu": 101.25}}}})
+            timer = threading.Timer(0.21, socket.push, args=({"id": request["id"], "type": "pong"},))
+            timer.start()
+
+        monkeypatch.setattr(socket, "send", send)
+        monkeypatch.setattr(context, "_sender", send)
+        from eva.adapters.connectors import home_assistant_context
+        from types import SimpleNamespace
+        def project(registries, states, room, humidity, allow_sensor):
+            assert states["light.yard"]["state"] == "on"
+            return 19.5
+
+        monkeypatch.setattr(home_assistant_context, "native_text", lambda: SimpleNamespace(ha_room_measurement=project))
+        assert context.room_measurement("Tuin", False, allow_sensor=True) == 19.5
+        assert len(probes) == 1
+    assert not errors
+
+
 def test_initial_external_floats_and_queued_deltas_are_fenced_before_read():
     with connected() as (context,socket,errors):
         first=context.snapshot();assert len(first["states"])==1

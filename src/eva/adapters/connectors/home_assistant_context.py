@@ -198,7 +198,7 @@ class HomeAssistantDeviceContext:
         """Fence queued HA updates and project only the requested measurement."""
         return self._read(lambda: native_text().ha_room_measurement(
             self._registries, self._states, room, humidity, allow_sensor,
-        ), timeout=0.15)
+        ), timeout=0.65)
 
     def read_entity(self, entity_id: str) -> dict | None:
         """Read one exact entity only, never for effect verification."""
