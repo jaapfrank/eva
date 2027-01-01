@@ -15,6 +15,38 @@ from tests.postgres.test_timeline_type_time_index import config, upgrade
 from tests.postgres.test_scheduled_failure_return import database  # noqa: F401
 
 
+@pytest.mark.parametrize("prior", ["empty", "pending", "unmeasured", "partial", "measured"])
+def test_direct_command_only_reports_zero_for_an_empty_journal(database, monkeypatch, prior):
+    from eva.application.conversation import ConversationModelUsage
+    from tests.application.test_spoken_house_lights import scenario, turn
+
+    flow, _, posts, _, model = scenario(monkeypatch)
+    message = turn(text="Zet alle lampen uit.", principal="tester")
+    journal = PostgresConversationJournal(database, TimelineScope(tenant_id=uuid4(), installation_id=uuid4()))
+    journal.admit(message)
+    if prior != "empty":
+        request = journal.begin_model_request(message)
+        if prior != "pending":
+            usage = (ConversationModelUsage.unmeasured() if prior == "unmeasured" else
+                     getattr(ConversationModelUsage, prior)(
+                         model_attempts=1, tool_calls=0, input_tokens=25, output_tokens=4))
+            journal.complete_model_request(message, request, usage)
+
+    before = journal.model_usage(message)
+    reply = flow.respond(message, model_journal=journal)
+    assert reply.provider == "eva:direct-command" and not model.calls and len(posts) == 1
+    assert journal.model_usage(message) == before
+    if prior == "empty":
+        assert before == ConversationModelUsage.unmeasured()
+        assert reply.model_usage == ConversationModelUsage.measured(
+            model_attempts=0, input_tokens=0, output_tokens=0, tool_calls=0)
+    else:
+        assert reply.model_usage == before
+        assert before.measurement == ("measured" if prior == "measured" else "partial")
+    journal.commit_reply(message, reply)
+    assert journal.committed_reply(message) == reply
+
+
 def test_forward_migration_and_long_common_prefix(database):  # noqa: F811
     scope = TimelineScope(tenant_id=uuid4(), installation_id=uuid4())
     journal = PostgresConversationJournal(database, scope, maximum_model_requests=1)

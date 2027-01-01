@@ -1,5 +1,6 @@
 //! Match only offered, retained observations. Never initiate external work.
 use super::*;
+use crate::delegation::{clipped, WORK_TITLE_LIMIT};
 use pyo3::types::{PySlice, PyTuple};
 const API: &str = "eva.adapters.postgres.initiative_attention";
 const LABEL: &str = "configured_coverage_not_live_access_or_action_permission";
@@ -61,7 +62,14 @@ fn snapshot<'p>(value: &Obj<'p>, now: &Obj<'p>) -> PyResult<Option<Dict<'p>>> {
                 }
             }
         }
-        jobs.append(item)?;
+        let title = get(&item, "title")?;
+        if title.is_instance_of::<PyString>() && title.len()? > WORK_TITLE_LIMIT {
+            let copy = item.cast::<PyDict>()?.copy()?;
+            copy.set_item("title", clipped(&title, WORK_TITLE_LIMIT)?)?;
+            jobs.append(copy)?;
+        } else {
+            jobs.append(item)?;
+        }
     }
     let out = fields!(py,"available"=>true,"source"=>get(value,"source")?,"as_of"=>time,"jobs"=>&jobs,
         "truncated"=>get(value,"truncated")?.is(PyBool::new(py,true))||rows.len()?>3,"is_execution_permission"=>false);

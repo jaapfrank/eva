@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from eva.adapters.postgres.initiative_context import read_private_initiative_context
+from eva.adapters.postgres.initiative_context import _ordinary_work_snapshot, read_private_initiative_context
 from eva.adapters.postgres.sensory_events import PostgresSensoryEventStore
 from eva.contracts.canonical_json import canonical_json_bytes, canonical_sha256
 from tests.postgres.test_household_observation_initiative import _binding
@@ -44,6 +44,27 @@ def _direct(store, value):
             "owner", NOW, ordinary_work=value)
         connection.rollback()
     return result
+
+
+@pytest.mark.parametrize("titles, truncated", [
+    (["é" * 2500, "🏠" * 2500, "Plan " * 500], False),
+    (["kort", "é" * 160, "界" * 161], True),
+])
+def test_review_bounds_only_long_titles_without_losing_work_or_changing_source(titles, truncated):
+    supplied = _snapshot()
+    supplied["truncated"] = truncated
+    supplied["is_execution_permission"] = True
+    for job, title in zip(supplied["jobs"], titles, strict=True):
+        job["title"] = title
+    original = deepcopy(supplied)
+
+    result = _ordinary_work_snapshot(supplied, NOW)
+
+    assert supplied == original
+    assert result["jobs"] == [dict(job, title=job["title"][:160]) for job in original["jobs"]]
+    assert result["available"] is True
+    assert result["truncated"] is truncated
+    assert result["is_execution_permission"] is False
 
 
 def test_three_current_records_are_captured_once_and_source_stays_immutable(postgres_engine):

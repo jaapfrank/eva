@@ -272,7 +272,7 @@ impl<'py> Cycle<'py> {
                     .api
                     .call_method1("ConversationModelResult", (direct, provider))?;
                 let usages = self.ports.getattr("usages")?;
-                if !usages.is_truthy()? {
+                if attempt.explicit && !usages.is_truthy()? {
                     let zero = PyDict::new(self.py);
                     for name in [
                         "model_attempts",
@@ -288,6 +288,7 @@ impl<'py> Cycle<'py> {
                         Some(&zero),
                     )?;
                     usages.call_method1("append", (measured,))?;
+                    self.ports.setattr("_direct_bypass", true)?;
                 }
                 return self.finish(&generated, &guard).map(Some);
             }

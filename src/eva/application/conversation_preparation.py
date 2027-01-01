@@ -66,6 +66,7 @@ class TurnPorts:
         "seen",
         "context",
         "usages",
+        "_direct_bypass",
         "_phase_usage",
         "_message_id_sha256",
         "_context_timings",
@@ -78,6 +79,7 @@ class TurnPorts:
         self.runtime, self.turn, self.recent = runtime, turn, recent
         self.before_step, self.model_journal = before_step, model_journal
         self.usages: list[ConversationModelUsage] = []
+        self._direct_bypass = False
         self._phase_usage = None
         self._context_timings: dict[str, int] = {}
         self._message_id_sha256 = hashlib.sha256(turn.message_id.encode()).hexdigest()
@@ -97,6 +99,16 @@ class TurnPorts:
         # replies and recovery always request the current durable measurement.
         if self.model_journal is None:
             return ConversationModelUsage.aggregate(tuple(self.usages))
+        if self._direct_bypass and len(self.usages) == 1:
+            # Empty and unmeasured are different. Only a journal that explicitly
+            # distinguishes them can certify that no earlier attempt exists.
+            lookup = getattr(type(self.model_journal), "model_usage_if_recorded", None)
+            if callable(lookup):
+                recorded = lookup(self.model_journal, self.turn)
+                if recorded is None:
+                    return self.usages[0]
+                if isinstance(recorded, ConversationModelUsage):
+                    return recorded
         return self.model_journal.model_usage(self.turn)
 
     def checkpoint(self) -> None:
