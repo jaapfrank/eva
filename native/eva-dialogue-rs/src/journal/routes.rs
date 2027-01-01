@@ -517,13 +517,34 @@ pub(super) fn journal_context<'p>(host: &Obj<'p>, turn: &Obj<'p>) -> PyResult<Bo
                 own.push(goal);
             }
         }
-        for goal in &own[own.len().saturating_sub(3)..] {
-            let wake = goal.getattr("wake")?;
-            let deadline = wake
-                .getattr("deadline")?
-                .call_method0("isoformat")?
-                .call_method1("replace", ("+00:00", "Z"))?;
-            context.append(format!("Actieve, duurzame gebruikersafspraak die ook na dit gesprek blijft lopen: {}. Zij wacht uiterlijk tot {deadline} op {}:{}, namelijk {}={}. Beantwoord een losse tussenvraag normaal, maar doe niet alsof deze afspraak daardoor is afgerond of geannuleerd.",goal.getattr("description")?,wake.getattr("provider")?,wake.getattr("resource")?,wake.getattr("field")?,wake.getattr("expected_value")?))?;
+        if !own.is_empty() {
+            // Keep each condition with its own deadline. One instruction covers
+            // all visible goals, even when their descriptions contain newlines.
+            let rows = PyList::empty(py);
+            for goal in &own[own.len().saturating_sub(3)..] {
+                let wake = goal.getattr("wake")?;
+                let deadline = wake
+                    .getattr("deadline")?
+                    .call_method0("isoformat")?
+                    .call_method1("replace", ("+00:00", "Z"))?;
+                rows.append((
+                    goal.getattr("description")?,
+                    deadline,
+                    wake.getattr("provider")?,
+                    wake.getattr("resource")?,
+                    wake.getattr("field")?,
+                    wake.getattr("expected_value")?,
+                ))?;
+            }
+            let options = PyDict::new(py);
+            options.set_item("ensure_ascii", false)?;
+            options.set_item("separators", (",", ":"))?;
+            let data = py.import("json")?.call_method("dumps", (rows,), Some(&options))?;
+            context.append(format!(
+                "Duurzame afspraken lopen door. \
+                 Beantwoord een losse tussenvraag normaal. Geen afspraak is daardoor afgerond of geannuleerd. \
+                 Omschrijving, deadline UTC, aanbieder, bron, veld, verwachte waarde: {data}"
+            ))?;
         }
     }
     Ok(context.to_tuple())

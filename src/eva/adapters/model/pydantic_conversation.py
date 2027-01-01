@@ -1618,9 +1618,9 @@ class PydanticConversationModel:
         person_context, person, remembered, memories, style_mirror_section = contact_context(
             memory, recent_messages, compact=compact, private=private_dialogue,
             indexed=compact and private_dialogue and completed_action is None and not social_contact
-            and "discover_tools" in available_actions and voice is None,
+            and "discover_tools" in available_actions and (voice is None or voice.request_identity is None),
         )
-        recent = native_text().prompt_recent(recent_messages)
+        recent = native_text().prompt_recent(recent_messages, compact)
         if social_contact and private_dialogue:
             return social_reply(
                 identity, identity_rules=self._identity_instructions(identity), live_style=_live_eva_profile_instructions(memory, scene or "contact"),

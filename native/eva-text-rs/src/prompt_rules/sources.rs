@@ -135,20 +135,35 @@ fn prompt_script(py: Python<'_>, value: &str) -> PyResult<bool> {
 
 #[pyfunction]
 pub(super) fn prompt_line(message: &Obj<'_>, source_label: Option<usize>) -> PyResult<String> {
+    history_line(message, source_label, false)
+}
+
+fn history_line(message: &Obj<'_>, source_label: Option<usize>, compact: bool) -> PyResult<String> {
     let label = source_label.map_or(String::new(), |n| format!(" [beurt {n}]"));
     let role = field(message, "role")?;
     let stamp = field(message, "occurred_at")?;
-    let mut prefix = format!("{role}{label} [berichttijd UTC: {stamp}]");
+    let mut prefix = if compact {
+        format!("{role}{label} [{stamp}]")
+    } else {
+        format!("{role}{label} [berichttijd UTC: {stamp}]")
+    };
     let status = message.getattr("playback_status")?;
     let mut content = message.getattr("text")?;
     if !status.is_none() {
         let description=match text(&status)?.as_str(){
+            "completed" if compact => "afspelen voltooid",
+            "interrupted" if compact => "afspelen onderbroken",
+            "unconfirmed" if compact => "afspelen niet bevestigd",
             "completed"=>"afspelen voltooid; dit bewijst niet dat iemand het hoorde",
             "interrupted"=>"afspelen onderbroken; neem niet aan dat de volledige tekst is gehoord; het gehoorde tekstdeel is onbekend",
             "unconfirmed"=>"afspelen niet bevestigd; neem niet aan dat deze tekst is gehoord",
             _=>return Err(pyo3::exceptions::PyKeyError::new_err(text(&status)?)),
         };
-        prefix += &format!(" [gegenereerd antwoord; {description}]");
+        if compact {
+            prefix += &format!(" [{description}]");
+        } else {
+            prefix += &format!(" [gegenereerd antwoord; {description}]");
+        }
     } else if matches!(role.as_str(), "Gebruiker" | "Onbekende spreker" | "user") {
         content = message
             .py()
@@ -171,11 +186,20 @@ pub(super) fn timeline<'p>(recent: &Obj<'p>) -> PyResult<Vec<(Obj<'p>, Option<us
     Ok(rows)
 }
 
-#[pyfunction]
-fn prompt_recent(recent: &Obj<'_>) -> PyResult<String> {
-    let mut lines = Vec::new();
-    for (row, label) in timeline(recent)? {
-        lines.push(prompt_line(&row, label)?);
+#[pyfunction(signature = (recent, compact=false))]
+fn prompt_recent(recent: &Obj<'_>, compact: bool) -> PyResult<String> {
+    let rows = timeline(recent)?;
+    let mut lines = Vec::with_capacity(rows.len() + 1);
+    if compact && !rows.is_empty() {
+        let audio = rows.iter().any(|(row, _)| row.getattr("playback_status").is_ok_and(|status| !status.is_none()));
+        lines.push(if audio {
+            "Berichttijd UTC. Afspeelstatus betreft gegenereerde antwoorden. Ook bij voltooid afspelen is onbekend wat iemand hoorde.".into()
+        } else {
+            "Berichttijd UTC.".into()
+        });
+    }
+    for (row, label) in rows {
+        lines.push(history_line(&row, label, compact)?);
     }
     Ok(if lines.is_empty() {
         "Geen eerdere berichten in deze actieve context.".into()

@@ -1,5 +1,6 @@
 """Data-only regression checks for native journal decisions, without provider I/O."""
 from datetime import UTC, datetime, timedelta
+import json
 from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import UUID, uuid5
@@ -52,6 +53,34 @@ def test_pending_indexed_action_probes_only_one_shared_thread():
     assert native.journal_pending(host, turn, 3) is None
     host._thread_id.assert_called_once_with(turn, "one", 3)
     timeline.events.assert_called_once_with("shared")
+
+
+def test_waiting_goals_share_one_instruction_and_keep_each_current_source():
+    turn = ConversationTurn.private("tenant", "home", "owner", "dashboard:one", "request", "Lees", "2026-04-04T06:00:00Z")
+    observed = datetime(2026, 4, 4, 6, tzinfo=UTC)
+    goals = [
+        SimpleNamespace(owner_id="owner", description=f"Afspraak {i}\n‘één’", wake=SimpleNamespace(
+            deadline=observed + timedelta(hours=i), provider="ha", resource=f"device:{i}",
+            field="status", expected_value=f"waarde {i}",
+        )) for i in range(1, 5)
+    ]
+    store = SimpleNamespace(waiting=Mock(return_value=(*goals, SimpleNamespace(owner_id="other"))))
+    host = SimpleNamespace(
+        _engine=None, _tool_scope=SimpleNamespace(get=lambda: None), _external_tools=(),
+        _timeline=lambda _: SimpleNamespace(events=lambda _: (), list_checkpoints=lambda **_: ()),
+        _document_episode_thread_id=lambda _: "thread", _current_document_task=lambda _: None,
+        _timestamp=lambda _: observed, _durable_goal_provider="ha", _durable_goal_store=lambda _: store,
+    )
+    line, = engine().journal_context(host, turn)
+    store.waiting.assert_called_once_with(observed_before=observed, limit=32)
+    assert line.count("Beantwoord een losse tussenvraag normaal") == 1
+    assert "afgerond of geannuleerd" in line
+    assert json.loads(line[line.index("["):]) == [
+        [f"Afspraak {i}\n‘één’", f"2026-04-04T{6 + i:02}:00:00Z", "ha", f"device:{i}", "status", f"waarde {i}"]
+        for i in (2, 3, 4)
+    ]
+    store.waiting.return_value = (SimpleNamespace(owner_id="other"),)
+    assert engine().journal_context(host, turn) == ()
 
 
 def test_chain_read_must_be_released_and_have_the_matching_proof():

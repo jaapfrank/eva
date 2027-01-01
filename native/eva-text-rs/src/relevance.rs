@@ -501,9 +501,8 @@ pub fn direct_tools(
     Ok(recent)
 }
 
-// These local tools have no individual gateway search result. Any discovery
-// receipt reopens the authorized catalog, including after an empty search.
-// Never defer cancellation, voice controls or unrecognized extensions here.
+// These local tools have no individual gateway search result. Keep controls
+// and unknown extensions visible. A search miss restores the whole catalog.
 const SECONDARY_TOOLS: &[&str] = &[
     "schedule_digital_work",
     "cronjob_manage",
@@ -550,8 +549,51 @@ const SECONDARY_TOOLS: &[&str] = &[
     "adopt_personal_interest",
 ];
 
+// Only names from a verified, well-formed result may select existing schemas.
+// A malformed or empty result leaves the full authorized catalog available.
+fn selected(receipt: &Any<'_>, names: &[String]) -> PyResult<HashSet<String>> {
+    let empty = HashSet::new();
+    let Some(output) = receipt.getattr("output").ok().and_then(|v| v.cast_into::<PyDict>().ok())
+    else {
+        return Ok(empty);
+    };
+    let module = receipt.py().import("eva.application.outcome_learning")?;
+    if !verified(&module, receipt)? {
+        return Ok(empty);
+    }
+    let result = output.get_item("result")?.unwrap_or_else(|| output.into_any());
+    let Ok(result) = result.cast::<PyDict>() else {
+        return Ok(empty);
+    };
+    let Some(rows) = result.get_item("tools")?.and_then(|v| v.cast_into::<PyList>().ok()) else {
+        return Ok(empty);
+    };
+    if let Some(count) = result.get_item("count")? {
+        if count.extract::<usize>().ok() != Some(rows.len()) {
+            return Ok(empty);
+        }
+    }
+    let mut found = HashSet::new();
+    for row in rows.iter() {
+        let Ok(row) = row.cast::<PyDict>() else {
+            return Ok(empty);
+        };
+        let Some(name) = row.get_item("name")?.and_then(|v| v.extract::<String>().ok()) else {
+            return Ok(empty);
+        };
+        if name.trim().is_empty() {
+            return Ok(empty);
+        }
+        if names.contains(&name) {
+            found.insert(name);
+        }
+    }
+    Ok(found)
+}
+
 /// The authorized set is the upper bound. Only presentation changes here.
-#[pyfunction(signature = (available, discoverable, receipts, preferred, *, background=false, question=None, model_choice=false))]
+#[pyfunction(signature = (available, discoverable, receipts, preferred, *, background=false, question=None, model_choice=false, scope_discovery=true))]
+#[allow(clippy::too_many_arguments)]
 pub fn compact_catalog<'p>(
     available: &Any<'p>,
     discoverable: HashSet<String>,
@@ -560,6 +602,7 @@ pub fn compact_catalog<'p>(
     background: bool,
     question: Option<&str>,
     model_choice: bool,
+    scope_discovery: bool,
 ) -> PyResult<(Any<'p>, String)> {
     let names = available.extract::<Vec<String>>()?;
     let has = |key: &str| names.iter().any(|n| n == key);
@@ -580,45 +623,56 @@ pub fn compact_catalog<'p>(
     let hidden: std::collections::BTreeSet<_> = names
         .iter()
         .filter(|n| !SEARCH.contains(&n.as_str()) && discoverable.contains(n.as_str()))
+        .filter(|n| !n.starts_with("stop_") && !n.starts_with("cancel_"))
         .filter(|n| !connector_job || !local_action(n))
         .map(String::as_str)
         .collect();
     if hidden.is_empty() {
         return unchanged();
     }
-    // A discovery unlocks the whole authorized catalog for selection. Once a
-    // worker switches back to execution, retain used tools, not every schema
-    // for the rest of the job. A new search always reopens the full list.
+    let private = !background && search && preferred.is_some();
     let mut expanded = false;
+    let mut found = HashSet::new();
     let mut used = HashSet::new();
     for receipt in receipts.try_iter()? {
         let receipt = receipt?;
         let name = receipt.getattr("call")?.getattr("name")?.extract::<String>()?;
         if SEARCH.contains(&name.as_str()) {
-            if !background {
+            if background {
+                expanded = name != "use_connector_tool";
+            } else if private && scope_discovery && name == "discover_tools" {
+                found = selected(&receipt, &names)?;
+                expanded = found.is_empty();
+            } else {
                 return unchanged();
             }
-            expanded = name != "use_connector_tool";
         } else if name != "save_work_progress" {
-            expanded = false;
-            if background && hidden.contains(name.as_str()) {
+            if background {
+                expanded = false;
+            }
+            let executed = (background || private && scope_discovery)
+                && hidden.contains(name.as_str());
+            if executed || !found.is_empty() {
                 let module = available.py().import("eva.application.outcome_learning")?;
-                if verified(&module, &receipt)? {
+                if (found.is_empty() || found.contains(&name))
+                    && receipt.hasattr("output")?
+                    && verified(&module, &receipt)?
+                {
                     used.insert(name);
                 } else {
                     used.remove(&name);
-                    expanded = true;
+                    expanded = background || !found.is_empty();
                 }
             }
         }
     }
-    if expanded || hidden.len() == used.len() {
+    if !background && found.is_empty() {
+        used.clear();
+    }
+    if expanded || (found.is_empty() && hidden.len() == used.len()) {
         return unchanged();
     }
-    // Only the first phase of a private turn can omit extra schemas. A
-    // connector-only lookup cannot stand in for general tool discovery.
-    let first = !background && search && preferred.is_some() && !receipts.is_truthy()?;
-    // Only change the first presentation. Never remove ranked, unknown or stop tools.
+    let first = private && !receipts.is_truthy()?;
     let choose = first && model_choice;
     let concise = first && (choose || question.is_some_and(question_opening));
     let standalone = choose || (concise && question.is_some_and(standalone_question));
@@ -652,11 +706,14 @@ pub fn compact_catalog<'p>(
     let mut local = Vec::new();
     let mut kept = Vec::with_capacity(names.len());
     for name in names.iter().map(String::as_str) {
-        if !preferred.as_ref().is_some_and(|p| p.contains(name)) {
-            if hidden.contains(name) && !used.contains(name) {
+        if !preferred.as_ref().is_some_and(|p| p.contains(name))
+            && !found.contains(name)
+            && !used.contains(name)
+        {
+            if hidden.contains(name) && (found.is_empty() || name != "control_or_read_smart_home") {
                 continue;
             }
-            if first && (SECONDARY_TOOLS.contains(&name) || extra(name)) {
+            if (first || !found.is_empty()) && (SECONDARY_TOOLS.contains(&name) || extra(name)) {
                 local.push(name);
                 continue;
             }
@@ -664,6 +721,12 @@ pub fn compact_catalog<'p>(
         kept.push(name);
     }
     let offered = pyo3::types::PyTuple::new(available.py(), kept)?;
+    if !found.is_empty() {
+        return Ok((offered.into_any(), concat!(
+            "\nUse the offered tools. For a missing action call discover_tools again by name or keywords. ",
+            "Check authorized alternatives before denying access. Results grant no rights."
+        ).to_owned()));
+    }
     if choose {
         return Ok((offered.into_any(), concat!(
             "\nAnswer directly when you have enough information. Choose only the tools and context needed. ",
