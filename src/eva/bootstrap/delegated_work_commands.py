@@ -11,22 +11,13 @@ from eva.adapters.postgres.delegated_work import (
     PostgresDelegatedWorkStore,
 )
 from eva.application.conversation import ConversationTurn, GroundedReply
-from eva.application.direct_contact import NAMED_STATUS
+from eva.adapters.local_tokenizer import native_text
 from eva.application.task_runtime import engine as task_engine
 from eva.bootstrap.delegated_work_owner_service import DelegatedWorkOwnerService
 
 _SPAWN = re.compile(
     r"^(?:laat|vraag)\s+(?:een\s+)?onderzoeker(?:\s+om)?\s+(.+)$",
     re.IGNORECASE | re.DOTALL,
-)
-
-
-# A bare status question has no subject of its own. Never bind a new
-# instruction, a quoted document or an unrelated topic to the last task.
-_STATUS = re.compile(
-    r"(?:is (?:het|dat|dit) (?:al )?(?:gelukt|klaar|af|gereed|uitgevoerd)|"
-    r"ben je (?:al )?(?:klaar|eruit)|hoe ver ben je|hoe staat het ermee)",
-    re.IGNORECASE,
 )
 
 
@@ -64,11 +55,9 @@ def wall_task_reply(runtime, turn: ConversationTurn) -> str | None:
     speaker = _SPEAKER.match(words)
     if not speaker:
         return None
-    question = " ".join(words[speaker.end():].split()).rstrip("?.!")
-    match = NAMED_STATUS.fullmatch(question)
-    if not match or require_initiative_context(turn) is not None:
+    subject = native_text().named_task_topic(words[speaker.end():])
+    if not subject or require_initiative_context(turn) is not None:
         return None
-    from eva.adapters.local_tokenizer import native_text
     from eva.adapters.postgres.work_reply import named_owner_work
     from eva.adapters.postgres.work_source_retention import WorkSourceUnavailable
     from eva.application.cancellation import WorkInterrupted
@@ -82,7 +71,6 @@ def wall_task_reply(runtime, turn: ConversationTurn) -> str | None:
         channels = reader._private_channels(turn)
         if turn.conversation_id not in channels:
             return None
-        subject = match[1] or match[2]
         work = named_owner_work(service, turn, subject, channels)
         if work is None:
             return None
@@ -145,7 +133,7 @@ class DelegatedWorkConversationCommands:
     def _status_question(self, turn, binding):
         return (binding == self._service.principal_binding_id and turn.conversation_id.startswith("telegram:")
                 and turn.project_id is None and turn.media_context is None and turn.observation_binding is None
-                and _STATUS.fullmatch(" ".join(turn.text.split()).rstrip("?.!")) is not None
+                and native_text().previous_task_status(turn.text)
                 and self._service.available_for(turn))
 
     def _followup(self, turn):

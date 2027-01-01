@@ -227,6 +227,40 @@ def test_bedtime_is_not_a_command(monkeypatch, text):
     assert house_lights.light_request(text) is None
 
 
+def test_light_command_preserves_accents_active_turn_and_binding():
+    from types import SimpleNamespace
+
+    text = "Hé, wil je de lampen in de logé uitzetten?\n[Eerder in dit lopende spraakgesprek: alles aan]"
+    t = turn(text=text, principal="tester")
+    assert house_lights.light_request(text) == house_lights.LightRequest("off", False, "logé")
+    call = house_lights.light_call(t, SMART_HOME_LIVE.name)
+    assert call is not None
+    assert call.arguments == {"state": "off", "target": "logé", "operation": "control_lights"}
+    assert call.call_id == "eva_lights_" + sha256((t.message_id + "\n" + text).encode()).hexdigest()[:32]
+    base = dict(audience=t.audience, conversation_id=t.conversation_id, text=text, message_id=t.message_id)
+    for field in ("media_context", "reply_context", "observation_binding", "project_id"):
+        scoped = SimpleNamespace(**base, **{field: "bound"})
+        assert house_lights.light_call(scoped, SMART_HOME_LIVE.name) is None
+    guest = SimpleNamespace(**{**base, "conversation_id": "household:guest:example"})
+    assert house_lights.light_call(guest, SMART_HOME_LIVE.name) is None
+
+
+def test_duplicate_ordinary_light_aborts_before_dispatch_and_excluded_groups_do_not_count():
+    call = ConversationActionCall("host", SMART_HOME_LIVE.name, {"state": "off"})
+    lamps = [_light("a", "off"), _light("b", "unavailable"), _light("c", "on", friendly_name="LED Ring"),
+             _light("group", "on", entity_id=["light.a"])]
+    registered = {"light.a", "light.b", "light.c", "light.group", "light.absent"}
+
+    def never(*args):
+        pytest.fail("unexpected write or readback")
+
+    result = house_lights.change_lights(call, registered, lamps, never, never, never)
+    assert result.output["status"] == "partial"
+    assert result.output["confirmed"] == 1 and result.output["unavailable"] == 2
+    with pytest.raises(ValueError, match="Duplicate light"):
+        house_lights.change_lights(call, registered, [*lamps, _light("a", "on")], never, never, never)
+
+
 def test_private_rules_and_unknown_guest_cause_are_not_invented():
     from eva.application.guest_conversation import guest_reply
     instructions = guest_reply(40)

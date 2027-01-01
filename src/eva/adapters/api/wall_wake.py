@@ -38,9 +38,13 @@ def notice_local_wake(request: Request) -> None:
         print(f"Eva UniFi local wake {mode} ready with input", flush=True)
 
 
-async def _read_local_wake(request: Request) -> tuple[str, str]:
+def _require_wall_origin(request: Request) -> None:
     if not request.headers.get("origin") or request.headers.get("sec-fetch-site", "same-origin") != "same-origin":
         raise HTTPException(403, "herkomst geweigerd")
+
+
+async def _read_local_wake(request: Request) -> tuple[str, str]:
+    _require_wall_origin(request)
     if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
         raise HTTPException(415, "JSON vereist")
     body = bytearray()
@@ -72,6 +76,13 @@ def install_wall_wake(app: FastAPI, service, require_session, same_origin, read_
         same_origin(request)
         body = await read_json(request, max_bytes=360_000)
         return await acall(service.check_wake_audio, body)
+
+    @app.post("/internal/v1/appliance/living/realtime/standby")
+    async def post_living_realtime_standby(request: Request) -> JSONResponse:
+        require_session(request)
+        same_origin(request)
+        _require_wall_origin(request)
+        return await acall(service.prepare_voice_standby)
 
     @app.post("/internal/v1/appliance/living/local-wake")
     async def post_living_local_wake(request: Request) -> JSONResponse:

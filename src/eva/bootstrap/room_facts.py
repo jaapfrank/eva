@@ -4,6 +4,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 import json
 from typing import Any
+from eva.adapters.local_tokenizer import native_text
 from eva.application.cron_schedule import configured_timezone
 
 from eva.application.cancellation import WorkInterrupted, check_cancellation
@@ -15,8 +16,6 @@ from eva.operations.spoken_fact_request import ReadPlan, read_plan
 
 def _thermostat(provider: Any, room: str, humidity: bool, inventory=None) -> float | None:
     """Legacy inventory and REST lack the live registry needed to admit sensors."""
-    from eva.adapters.local_tokenizer import native_text
-
     if callable(inventory):
         try:
             data = inventory()
@@ -46,17 +45,24 @@ def _thermostat(provider: Any, room: str, humidity: bool, inventory=None) -> flo
     )
 
 
-def _ambient(provider: Any, turn: ConversationTurn, question: dict[str, str | None]) -> str | None:
+class RoomMeasurement(str):
+    """Keep live home readings out of the public speech cache."""
+
+
+def _ambient(provider: Any, turn: ConversationTurn, question: dict[str, str | None], *,
+             followup: bool = False) -> str | None:
     """One current measurement only. Never return names, setpoints, modes or other state."""
     from eva.operations.spoken_facts import _degrees, _fmt
 
     room = question["room"] or ""
     humidity = bool(question["humidity"])
     measure = getattr(provider._device_context, "room_measurement", None)
+    allow_sensor = ((followup or callable(measure)) and turn.audience.kind == "private_person"
+                    and not turn.conversation_id.startswith("household:guest:")
+                    and provider._principal_in_allowlist(turn) and provider.available_for(turn))
+    if followup and not allow_sensor:
+        return None
     if callable(measure):
-        allow_sensor = (turn.audience.kind == "private_person"
-                        and not turn.conversation_id.startswith("household:guest:")
-                        and provider._principal_in_allowlist(turn) and provider.available_for(turn))
         try:
             value = measure(room, humidity, allow_sensor=allow_sensor)
         except (WorkInterrupted, ConversationConflict):
@@ -68,8 +74,8 @@ def _ambient(provider: Any, turn: ConversationTurn, question: dict[str, str | No
     if value is None:
         return None
     if humidity:
-        return f"De luchtvochtigheid is daar nu {_fmt(value)} procent."
-    return f"Daar is het nu {_degrees(value)}."
+        return RoomMeasurement(f"De luchtvochtigheid is daar nu {_fmt(value)} procent.")
+    return RoomMeasurement(f"Daar is het nu {_degrees(value)}.")
 
 
 def room_answer(runtime: Any, turn: ConversationTurn, words: str, recent=None, plan: ReadPlan | None = None) -> str | None:
@@ -80,8 +86,6 @@ def room_answer(runtime: Any, turn: ConversationTurn, words: str, recent=None, p
     if not words or "\n" in turn.text or require_initiative_context(turn) is not None:
         return None
     if recent is not None:
-        from eva.adapters.local_tokenizer import native_text
-
         if answer := native_text().public_knowledge_answer(turn, recent):
             return answer
     if len(words) > 240:
@@ -91,12 +95,15 @@ def room_answer(runtime: Any, turn: ConversationTurn, words: str, recent=None, p
         if plan is None or plan.text != words or plan.now.date() != now.date():
             plan = read_plan(words, now)
         req, indoor = plan.fact, plan.indoor
-        if not indoor and (not req or req.kind != "weather"):
+        if indoor and recent and native_text().prompt_needs_context(recent):
             return None
-        if indoor and recent:
-            from eva.adapters.local_tokenizer import native_text
-            if native_text().prompt_needs_context(recent):
+        reference = None
+        if not indoor and (not req or req.kind != "weather"):
+            reference = recent and native_text().room_reference(turn, recent, words)
+            if not reference:
                 return None
+            room, humidity = reference
+            indoor = {"room": room, "humidity": "luchtvochtigheid" if humidity else None}
         # Same public forecast as public_fact_reply. Never expose a station
         # label, coordinates, raw observations or any tool to a visitor.
         from eva.operations.spoken_facts import _weather
@@ -105,7 +112,8 @@ def room_answer(runtime: Any, turn: ConversationTurn, words: str, recent=None, p
         if station is None:
             return None
         check_cancellation()
-        result = _ambient(station, turn, indoor) if indoor else _weather(_Station(station), req, now)
+        result = (_ambient(station, turn, indoor, followup=bool(reference)) if indoor
+                  else _weather(_Station(station), req, now))
         check_cancellation()
         return result
     except (WorkInterrupted, ConversationConflict):

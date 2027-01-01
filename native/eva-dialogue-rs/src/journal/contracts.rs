@@ -399,6 +399,7 @@ pub(super) fn journal_validate(t: &Obj<'_>, contract: &str) -> PyResult<()> {
             )
         }
         "RecentConversationMessage" => {
+            value(attr("local_answer")?.is_instance_of::<pyo3::types::PyBool>(), "invalid local reply marker")?;
             let src = attr("source_turn_sha256")?;
             value(
                 src.is_none() || src.extract::<&str>().is_ok_and(sha),

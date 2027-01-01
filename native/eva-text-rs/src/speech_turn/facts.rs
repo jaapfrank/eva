@@ -16,6 +16,39 @@ fn full(pattern: &str) -> Regex {
     Regex::new(&format!(r"\A(?:{pattern})\z")).unwrap()
 }
 
+// Deliver the same pattern to the wall for muting a speculative provider
+// reply. Only the complete server transcript can select a task.
+const TOPIC: &str = r"(?:de |het |mijn |onze )?(\p{L}{4,80})";
+const COMPLETION: &str = r"(?:al )?(?:gelukt|klaar|af|gereed|uitgevoerd)";
+
+#[pyfunction]
+fn task_status_pattern() -> String {
+    format!("is (?:{TOPIC} {COMPLETION}|(?:het|dat|dit) {COMPLETION} met {TOPIC})")
+}
+
+fn status_words(text: &str) -> String {
+    text.split(crate::space).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
+#[pyfunction]
+fn named_task_topic(text: &str) -> Option<String> {
+    static NAMED: LazyLock<Regex> = LazyLock::new(|| full(&format!("(?i){}", task_status_pattern())));
+    if text.contains(['\n', '\r']) || text.chars().count() > 400 {
+        return None;
+    }
+    let words = status_words(text);
+    let captures = NAMED.captures(words.trim_end_matches(['?', '.', '!']))?;
+    captures.get(1).or_else(|| captures.get(2)).map(|m| m.as_str().to_owned())
+}
+
+#[pyfunction]
+fn previous_task_status(text: &str) -> bool {
+    static PREVIOUS: LazyLock<Regex> = LazyLock::new(|| {
+        full(&format!("(?i)(?:is (?:het|dat|dit) {COMPLETION}|ben je (?:al )?(?:klaar|eruit)|hoe ver ben je|hoe staat het ermee)"))
+    });
+    PREVIOUS.is_match(status_words(text).trim_end_matches(['?', '.', '!']))
+}
+
 static INTRO: LazyLock<fancy_regex::Regex> = LazyLock::new(|| {
     fancy_regex::Regex::new(r"^(?:(?:hé|he|hey|hoi|hallo|oké|oke) (?:eva )?|eva |en |nou |zeg |(?:bedankt|dank je(?: wel)?|dankjewel|gelukkig|prima|mooi|top|ok|uhm?|ehm?) |inderdaad |dus |ja dat (?:kan|klopt) |(?:geef|vertel) (?:me|mij|ons) (?:nu |even )?(?=(?:het weer|de weers))|ik ben (?:(?:eigenlijk|nu|even) )?(?:jou|je|eva) aan het (?:verbeteren|testen) |(?:mijn|de) vraag is (?:eigenlijk )?|ik (?:wil|wilde) (?:alleen maar |even )?weten |(?:kun|kan|wil|zou) (?:je|jij) (?:me |mij )?(?:even |eens )?(?:vertellen |zeggen )?|(?:vertel|zeg) (?:me|mij) (?:even )?|weet (?:je|jij) (?:misschien )?(?=hoe|wat|welk|de hoeveelste))").unwrap()
 });
@@ -27,10 +60,11 @@ static CLOCK: LazyLock<Regex> = LazyLock::new(|| {
         r"(?:hoe ?laat (?:is het|het is|is 't|hebben we)|welke tijd is het|(?:wat is (?:nu )?|geef (?:me )?)de (?:huidige |lokale |actuele )?tijd)(?: (?:nu|dan|al|hier|op dit moment|nou|precies|eigenlijk)){0,4}",
     )
 });
+const INDOOR_PREFIX: &str = r"(?:(?:hoe warm|hoe koud|hoe ?veel graden) (?:is het|het is)|(?:(?:wat|hoe hoog) is (?:nu )?)?(?:de )?(?:temperatuur|(?P<humidity>luchtvochtigheid))) (?:(?:nu|op dit moment|hier) )?(?:in|op) (?:de |het )?";
 static INDOOR: LazyLock<Regex> = LazyLock::new(|| {
-    full(
-        r"(?:(?:hoe warm|hoe koud|hoe ?veel graden) (?:is het|het is)|(?:(?:wat|hoe hoog) is (?:nu )?)?(?:de )?(?:temperatuur|(?P<humidity>luchtvochtigheid))) (?:(?:nu|op dit moment|hier) )?(?:in|op) (?:de |het )?(?P<room>[\p{L}\p{N}]+(?:[ -][\p{L}\p{N}]+){0,3}?)(?: nu| op dit moment)?",
-    )
+    full(&format!(
+        r"{INDOOR_PREFIX}(?P<room>[\p{{L}}\p{{N}}]+(?:[ -][\p{{L}}\p{{N}}]+){{0,3}}?)(?: nu| op dit moment)?"
+    ))
 });
 const WHEN_PATTERN: &str = r"\b(?:(?:voor|op) )?(maandag|dinsdag|woensdag|donderdag|vrijdag|zaterdag|zondag|gisteren|vandaag|morgen|overmorgen|nu|op dit moment|dan)\b";
 static WHEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(WHEN_PATTERN).unwrap());
@@ -109,7 +143,7 @@ fn question(mut text: &str) -> &str {
 }
 
 #[pyfunction]
-fn voice_room(text: &str) -> Option<Indoor> {
+pub(crate) fn voice_room(text: &str) -> Option<Indoor> {
     indoor(text, &words(text))
 }
 
@@ -123,10 +157,54 @@ fn indoor(text: &str, normalized: &str) -> Option<Indoor> {
     }
     let captures = INDOOR.captures(question(normalized))?;
     let room = captures.name("room")?.as_str();
-    if EXCLUDED.is_match(room) {
+    if EXCLUDED.is_match(room) || matches!(room, "die kamer" | "dezelfde kamer") {
         return None;
     }
     Some((room.to_owned(), captures.name("humidity").map(|m| m.as_str().to_owned())))
+}
+
+// This grammar supplies only the requested quantity. Resolution still needs
+// an adjacent, source-bound question from the same private conversation.
+pub(crate) fn room_quantity(text: &str) -> Option<bool> {
+    static REFERENCE: LazyLock<Regex> = LazyLock::new(|| full(concat!(
+        r"(?:en )?(?:(?:hoe warm|hoe koud|hoe ?veel graden) is het daar(?: nu)?|",
+        r"(?:(?:wat|hoe hoog) is )?(?:daar (?:nu )?(?:de )?(?:temperatuur|luchtvochtigheid)|",
+        r"(?:nu )?(?:de )?(?:temperatuur|luchtvochtigheid) (?:daar|in (?:die|dezelfde) kamer)(?: nu)?))"
+    )));
+    let normalized = text.trim().trim_end_matches(['?', '.', '!']).trim_end().to_lowercase();
+    REFERENCE.is_match(&normalized).then(|| normalized.contains("luchtvochtigheid"))
+}
+
+// Only complete, explicit subjects can establish a room.
+pub(crate) fn closed_room(text: &str) -> Option<bool> {
+    static PREFIX: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r"^{INDOOR_PREFIX}")).unwrap());
+    let normalized = words(text);
+    if !(normalized.contains(" in ") || normalized.contains(" op "))
+        || !PREFIX.is_match(question(&normalized))
+    {
+        return None;
+    }
+    if text.chars().count() > 240
+        || text.chars().any(char::is_control)
+        || normalized.split_whitespace().any(|word| matches!(word, "en" | "and"))
+    {
+        return Some(false);
+    }
+    let Some((room, _)) = indoor(text, &normalized) else {
+        return Some(false);
+    };
+    // A single named area, optionally numbered, can be dynamic. A deictic
+    // reference, a general location or an arbitrary phrase needs context.
+    let name = match room.split_once(' ') {
+        Some((name, number)) if number.bytes().all(|b| b.is_ascii_digit()) => name,
+        Some(_) => return Some(false),
+        None => room.as_str(),
+    };
+    Some(name.chars().any(char::is_alphabetic) && !matches!(name,
+        "hier" | "daar" | "elders" | "thuis" | "huis" | "binnen" | "buiten" | "kamer" |
+        "deze" | "die" | "dit" | "dat" | "andere" | "nu" | "dan" | "ons" | "mij" | "jou" |
+        "hem" | "haar" | "hen" | "jullie" | "de" | "het"
+    ))
 }
 
 fn request(kind: &str, day: Option<i32>, focus: &str) -> Option<Request> {
@@ -493,5 +571,8 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(voice_followup, m)?)?;
     m.add_function(wrap_pyfunction!(voice_room, m)?)?;
     m.add_function(wrap_pyfunction!(voice_read, m)?)?;
+    m.add_function(wrap_pyfunction!(task_status_pattern, m)?)?;
+    m.add_function(wrap_pyfunction!(named_task_topic, m)?)?;
+    m.add_function(wrap_pyfunction!(previous_task_status, m)?)?;
     Ok(())
 }

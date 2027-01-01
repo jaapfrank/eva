@@ -4,6 +4,10 @@ use super::*;
 use pyo3::types::PySlice;
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(retention_current_day, m)?)?;
+    m.add_function(wrap_pyfunction!(retention_selected_sources, m)?)?;
+    m.add_function(wrap_pyfunction!(retention_learning_source, m)?)?;
+    m.add_function(wrap_pyfunction!(retention_history_window, m)?)?;
     m.add_function(wrap_pyfunction!(retention_private_channels, m)?)?;
     m.add_function(wrap_pyfunction!(retention_reference_keys, m)?)?;
     m.add_function(wrap_pyfunction!(retention_source_row, m)?)?;
@@ -51,6 +55,180 @@ fn retention_private_channels<'p>(
     } else {
         (dashboard, alias).into_pyobject(py)
     }
+}
+
+#[pyfunction]
+fn retention_history_window<'p>(py: Python<'p>, query: &str) -> PyResult<(String, Bound<'p, PyDict>)> {
+    let mut words = Vec::new();
+    let bounds = PyDict::new(py);
+    let dates = py.import("datetime")?;
+    for token in query.split(|c: char| c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)) {
+        if token.is_empty() {
+            continue;
+        }
+        let Some((key @ ("since" | "before"), date)) = token.split_once(':') else {
+            words.push(token);
+            continue;
+        };
+        if bounds.contains(key)?
+            || date.len() != 10
+            || !date.bytes().enumerate().all(|(i, b)| {
+                if i == 4 || i == 7 {
+                    b == b'-'
+                } else {
+                    b.is_ascii_digit()
+                }
+            })
+        {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "Invalid history date filter",
+            ));
+        }
+        let zone = PyDict::new(py);
+        zone.set_item("tzinfo", py.import(PEOPLE)?.call_method0("configured_timezone")?)?;
+        let midnight = dates
+            .getattr("datetime")?
+            .call_method1("strptime", (date, "%Y-%m-%d"))?
+            .call_method("replace", (), Some(&zone))?;
+        let stamp = midnight
+            .call_method1("astimezone", (dates.getattr("UTC")?,))?
+            .call_method0("isoformat")?
+            .call_method1("replace", ("+00:00", "Z"))?;
+        bounds.set_item(key, stamp)?;
+    }
+    let invalid = match (bounds.get_item("since")?, bounds.get_item("before")?) {
+        (Some(start), Some(end)) => start.ge(end)?,
+        _ => false,
+    };
+    if words.is_empty() || invalid {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "Invalid history window or missing search text",
+        ));
+    }
+    Ok((words.join(" "), bounds))
+}
+
+// Preserve repeated requests and absent keys while querying only unique proofs.
+#[pyfunction]
+fn retention_current_day<'p>(
+    owner: &Obj<'p>,
+    references: &Obj<'p>,
+    now: &Obj<'p>,
+) -> PyResult<Bound<'p, PyTuple>> {
+    let py = owner.py();
+    valid(
+        references.is_instance_of::<PyTuple>() && (1..=3).contains(&references.len()?),
+        "recent private exchange limit is invalid",
+    )?;
+    let mut keys = Vec::new();
+    for reference in references.try_iter()? {
+        let reference = reference?;
+        owner.call_method1("_check_reference", (&reference,))?;
+        let key = reference.extract::<Ref>()?;
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+    let args = PyDict::new(py);
+    args.set_item("now", now)?;
+    args.set_item("limit", keys.len())?;
+    args.set_item("_day_references", PyTuple::new(py, keys)?)?;
+    args.set_item("_recent_private_exchanges", true)?;
+    let rows = owner.call_method("_read", (), Some(&args))?;
+    let api = py.import(PEOPLE)?;
+    check(
+        &api,
+        rows.is_instance_of::<PyTuple>(),
+        "private day source response is invalid",
+    )?;
+    let document = api.getattr("ConversationMemoryDocument")?;
+    let matching = PyDict::new(py);
+    for pair in rows.try_iter()? {
+        let pair = pair?;
+        check(
+            &api,
+            pair.is_instance_of::<PyTuple>()
+                && pair.len()? == 2
+                && pair.get_item(0)?.is_instance(&document)?,
+            "private day source document is invalid",
+        )?;
+        let doc = pair.get_item(0)?;
+        matching.set_item(
+            (
+                doc.getattr("principal_id")?,
+                doc.getattr("source_ref")?,
+                doc.getattr("evidence_ref")?,
+            ),
+            doc,
+        )?;
+    }
+    let mut result = Vec::new();
+    for reference in references.try_iter()? {
+        result.push(
+            matching
+                .get_item(reference?)?
+                .unwrap_or_else(|| py.None().into_bound(py)),
+        );
+    }
+    PyTuple::new(py, result)
+}
+
+fn source_key(item: &Obj<'_>) -> PyResult<Ref> {
+    Ok((
+        item.get_item("principal_id")?.extract()?,
+        item.get_item("source_ref")?.extract()?,
+        item.get_item("evidence_ref")?.extract()?,
+    ))
+}
+
+// Keep the first requested position per ingress. Recent corrections supplement
+// the original selection only if the exact evidence was not selected already.
+#[pyfunction]
+fn retention_selected_sources<'p>(
+    py: Python<'p>,
+    refs: Vec<Ref>,
+    selected: &Bound<'p, PyTuple>,
+    recent: &Bound<'p, PyTuple>,
+) -> PyResult<Bound<'p, PyTuple>> {
+    if selected.is_empty() {
+        return Ok(recent.clone());
+    }
+    let mut order = HashMap::new();
+    for (i, (person, source, _)) in refs.into_iter().enumerate() {
+        order.entry((person, source)).or_insert(i);
+    }
+    let mut seen = HashSet::new();
+    let mut items = Vec::new();
+    for item in selected.iter() {
+        let key = source_key(&item)?;
+        let index = order
+            .get(&(key.0.clone(), key.1.clone()))
+            .ok_or_else(|| pyo3::exceptions::PyKeyError::new_err("selected source outside request"))?;
+        seen.insert(key);
+        items.push((*index, item));
+    }
+    items.sort_by_key(|(index, _)| *index);
+    let mut output: Vec<_> = items.into_iter().map(|(_, item)| item).collect();
+    for item in recent.iter() {
+        if !seen.contains(&source_key(&item)?) {
+            output.push(item);
+        }
+    }
+    PyTuple::new(py, output)
+}
+
+#[pyfunction]
+fn retention_learning_source<'p>(sources: &Bound<'p, PyTuple>, target: Ref) -> PyResult<Option<Obj<'p>>> {
+    let mut found = None;
+    for item in sources.iter() {
+        if source_key(&item)? == target {
+            if found.is_some() {
+                return Ok(None);
+            }
+            found = Some(get(&item, "learning_context")?);
+        }
+    }
+    Ok(found)
 }
 
 // This is an optional index hint, never a proof of absence. Unknown keys

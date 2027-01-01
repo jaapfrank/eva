@@ -3727,9 +3727,13 @@ def test_spoken_turn_does_not_build_a_screen_before_calling_core(
         "core_alive": True, "core_ready": True, "dashboard_ready": True, "model_ready": True,
     })
     if speaker_status:
-        monkeypatch.setattr(svc, "_recent_live_speaker_match", lambda **_: {
+        from time import monotonic
+        from eva.operations.voice_speaker_routing import record_live_speaker_match
+
+        # Admission and the completion check must see the same measured sample.
+        assert record_live_speaker_match(svc, {
             "status": speaker_status, "member_id": "owner-jaap", "display_name": "Fixture-eigenaar",
-        })
+        }, started_at=monotonic())
     trace = []
     orig_health = svc._runtime_health
     orig_poll = svc.poll_telegram_magic_link

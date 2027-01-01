@@ -38,9 +38,10 @@ def compute_public(text: str, *, zone: str | None = None) -> str | None:
 
 def preview_public(text: str, *, zone: str | None = None) -> tuple[str | None, bool]:
     """A preview may warm speech. Only the admitted turn can authorize playback."""
-    if answer := native_text().public_knowledge(text):
-        return answer, True
     answer, plan = classify_public(text, zone)
+    if not answer:
+        # Match the final route when a conversion is also general knowledge.
+        answer = native_text().public_knowledge(text)
     return answer, bool(answer or (plan and (plan.fact or plan.indoor)))
 
 

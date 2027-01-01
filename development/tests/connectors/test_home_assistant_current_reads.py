@@ -59,7 +59,7 @@ def test_run_turn_uses_live_reading_before_model_and_checks_stop(home, channel):
     socket.delta({"c": {"sensor.t": {"+": {"s": "0"}}}})
     request = turn("Hoe warm is het op de werkplek?", channel=channel)
     reply = PostgresHindsightMemoryRuntime._respond_admitted(runtime, request)
-    assert reply.provider == "core:public-computation"
+    assert reply.provider == "core:room-measurement"
     assert reply.text == "Daar is het nu 0 graden."
     runtime.admit_turn_audience.assert_called_with(request)
     journal.ensure_running.assert_called_once_with(request)

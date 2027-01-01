@@ -48,6 +48,16 @@ class PostgresDevelopmentSelection:
             self.owner._authorize(connection, now)
             return self._latest(connection)
 
+    def load_for_memory(self, reader, query, *, now):
+        """Read the checkpoint under the current private memory authority."""
+        if (reader._engine is not self.engine or reader._owner != self.owner._owner
+                or reader._binding != self.owner._binding or reader._scope != self.scope
+                or reader._authority_scope != self.owner._authority):
+            raise RuntimeError("development memory authority differs")
+        reader._require_learning_scope(query)
+        with reader._source_snapshot(now) as (conn, _):
+            return self._latest(conn)
+
     def current_projects(self, references, *, now):
         """Read only the at-most-two selected projects, without artifact/review scans."""
         if not isinstance(references, list) or len(references) > 2:

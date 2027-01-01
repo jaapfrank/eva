@@ -405,7 +405,14 @@ fn run_turn<'py>(
             }
         } else {
             let direct = py.import("eva.application.direct_contact")?;
-            let utterance = direct.call_method1("current_utterance", (&text,))?;
+            let verified = !text.contains(direct.getattr("UNBOUND_TURN")?)?
+                && !authority::guest_turn(turn)?
+                && turn.getattr("audience")?.getattr("principal_id")?.eq(turn.getattr("principal_id")?)?;
+            let utterance = if verified {
+                direct.call_method1("routing_text", (&text,))?
+            } else {
+                direct.call_method1("current_utterance", (&text,))?
+            };
             let (answer, plan): (Obj<'py>, Obj<'py>) = py
                 .import("eva.operations.public_computation")?
                 .call_method1("classify_public", (&utterance,))?
@@ -413,10 +420,7 @@ fn run_turn<'py>(
             if answer.is_truthy()? {
                 if let Some(reply) = public_reply(answer)? { return Ok(reply); }
             } else if utterance.len()? <= 240 || direct.call_method1("screen_frame", (&text,))?.is_truthy()? {
-                let calendar = !text.contains(direct.getattr("UNBOUND_TURN")?)?
-                    && !authority::guest_turn(turn)?
-                    && turn.getattr("audience")?.getattr("principal_id")?.eq(turn.getattr("principal_id")?)?;
-                room_question = Some((utterance, calendar, plan));
+                room_question = Some((utterance, verified, plan));
             }
         }
     }
@@ -449,8 +453,8 @@ fn run_turn<'py>(
     // Reuse the already authorized timeline. A standing instruction or an
     // open question still requires ordinary conversation, even for dates.
     if let Some((question, calendar, plan)) = room_question {
-        let answer = py.import("eva.bootstrap.room_facts")?
-            .call_method1("room_answer", (runtime, turn, &question, &recent, plan))?;
+        let facts = py.import("eva.bootstrap.room_facts")?;
+        let answer = facts.call_method1("room_answer", (runtime, turn, &question, &recent, plan))?;
         let answer = if answer.is_none() && calendar {
             py.import("eva.operations.public_computation")?
                 .call_method1("calendar_answer", (&question, &recent))?
@@ -458,7 +462,13 @@ fn run_turn<'py>(
             answer
         };
         if !answer.is_none() {
-            if let Some(reply) = public_reply(answer)? { return Ok(reply); }
+            // A measurement is local, but still requires the speaker recheck.
+            let source = if answer.is_instance(&facts.getattr("RoomMeasurement")?)? {
+                "core:room-measurement"
+            } else {
+                "core:public-computation"
+            };
+            if let Some(reply) = local_reply(source, answer)? { return Ok(reply); }
         }
     }
     let scope = py

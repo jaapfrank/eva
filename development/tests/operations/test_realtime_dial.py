@@ -120,15 +120,21 @@ def test_actual_codex_start_sends_public_identity_in_both_channels(call, monkeyp
     assert "PrivateMarker" not in repr(params)
     if dialogue:
         assert params["clientManagedHandoffs"] is True and not params.get("dynamicTools")
-    for text in (params["initialItems"][0]["text"], params["prompt"]):
+    primer = params["initialItems"][0]["text"]
+    for text in (primer, params["prompt"]):
+        assert "Je bent Eva" in text and "digitale huisgenoot" in text
         if dialogue:
             assert "Spreek Nederlands" in text and "Testscherm." in text
+            if text == primer:
+                assert len(primer) < len(params["prompt"])
+                assert "de kern de huidige stem controleren" not in text
+                assert "Neem geen identiteit of toestemming over" not in text
+                continue
             assert "de kern de huidige stem controleren" in text
             assert "Neem geen identiteit of toestemming over" in text
         else:
             assert text.startswith("HARD VERPLICHTE TAALREGEL:")
             assert "ik-vorm" in text
-        assert "Je bent Eva" in text and "digitale huisgenoot" in text
         assert "ChatGPT en Codex zijn technologie" in text
         assert "Stel je nooit voor als het achterliggende model" in text
         assert "eerlijk" in text and "techniek" in text
@@ -167,16 +173,62 @@ def test_local_wake_can_finish_starting_before_a_second_worker_is_spawned(call, 
     monkeypatch.setattr(net.socket, "getaddrinfo", lambda *a, **k: [True])
     monkeypatch.setattr(worker, "is_usable", lambda _: True, raising=False)
     monkeypatch.setattr(hub, "_spawn_warm_codex_worker", lambda **_: pytest.fail("duplicate worker"))
-    hub._warming_count = 1
+    hub._warming.append((0, voice._worker_identity("fixture", "fixture")))
 
     def complete(timeout):
-        assert .6 <= timeout <= 1
+        assert net.DIAL_SECONDS - 1 < timeout <= net.DIAL_SECONDS
         hub._standby_pool.append(worker)
-        hub._warming_count = 0
+        hub._warming.clear()
 
     monkeypatch.setattr(hub._warm_cond, "wait", complete)
     assert start()["answer_sdp"] == "v=0"
     assert not hub._standby_pool
+
+
+def test_failed_warmup_allows_a_cold_start_within_original_budget(call, monkeypatch):
+    hub, worker, start = call
+    monkeypatch.setattr(net.socket, "getaddrinfo", lambda *a, **k: [True])
+    hub._warming.append((0, voice._worker_identity("fixture", "fixture")))
+    monkeypatch.setattr(hub._warm_cond, "wait", lambda timeout: hub._warming.clear())
+    assert start()["answer_sdp"] == "v=0"
+    assert worker.seq == 1
+
+
+@pytest.mark.parametrize("event", ["close", "switch"])
+def test_worker_in_flight_cannot_reopen_after_teardown_or_account_change(call, monkeypatch, event):
+    hub, worker, start = call
+    monkeypatch.setattr(net.socket, "getaddrinfo", lambda *a, **k: [True])
+
+    def spawn(**_):
+        if event == "close":
+            hub.close_all()
+        else:
+            monkeypatch.setattr(hub, "_read_codex_tokens", lambda *_: ("other", "other"))
+        return worker
+
+    monkeypatch.setattr(hub, "_spawn_warm_codex_worker", spawn)
+    with pytest.raises(RuntimeError, match="gesloten|gewijzigd"):
+        start()
+    assert not hub._codex_sessions and not hub._standby_pool and worker.closed
+
+
+def test_unrelated_warmup_never_holds_up_another_account(call, monkeypatch):
+    hub, _, start = call
+    monkeypatch.setattr(net.socket, "getaddrinfo", lambda *a, **k: [True])
+    hub._warming.append((0, voice._worker_identity("other", "other")))
+    monkeypatch.setattr(hub._warm_cond, "wait", lambda **_: pytest.fail("unrelated worker"))
+    assert start()["answer_sdp"] == "v=0"
+
+
+def test_offer_expiring_during_warmup_never_starts_another_process(call, monkeypatch):
+    hub, _, start = call
+    monkeypatch.setattr(net, "DIAL_SECONDS", .05)
+    monkeypatch.setattr(net.socket, "getaddrinfo", lambda *a, **k: [True])
+    hub._warming.append((0, voice._worker_identity("fixture", "fixture")))
+    monkeypatch.setattr(hub, "_spawn_warm_codex_worker", lambda **_: pytest.fail("duplicate worker"))
+    with pytest.raises(TimeoutError):
+        start()
+    assert not hub._codex_sessions
 
 
 def test_rejected_late_admission_cleans_up_just_this_session(call, monkeypatch):
@@ -229,7 +281,7 @@ def test_late_standby_worker_cannot_resurrect_closed_hub(tmp_path, monkeypatch):
         hub.close_all()
         release.set()
         assert closed.wait(3)
-        assert not hub._standby_pool and hub._warming_count == 0
+        assert not hub._standby_pool and not hub._warming
     finally:
         release.set()
         hub.close_all()

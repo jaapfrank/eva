@@ -235,6 +235,27 @@ def test_cached_public_audio_needs_no_reader_even_during_handoff(voice_call, mon
     assert turns.reader.text == "Dat is 25."
 
 
+def test_task_preview_defers_a_new_connection_until_the_current_answer_is_known(voice_call, monkeypatch):
+    import time
+    from eva.operations.voice_core_session import prepare_voice_turn
+
+    service, request, handler = voice_call
+    _, turns = microphone(service._realtime_hub, request)
+    turns.server_audio = turns.server_pcm = turns.bind_speaker_turn = True
+    turns.last_clip = (ds._digest("Oude stand."), time.monotonic() + 10, ("bXAz",), ("owner", ""))
+    body = dict(request, transcript="Is de kaart klaar?", stream_audio=True)
+    handler.return_value = "Nieuwe stand."
+    with monkeypatch.context() as blocked:
+        blocked.setattr(ds, "_reserve", lambda *_a, **_kw: pytest.fail("unnecessary reader"))
+        assert prepare_voice_turn(service, dict(body, handoff=True))["text"] is None
+        result = submit_voice_turn(service, body)
+    monkeypatch.setattr(ds._Output, "run", lambda *_: ds._CAPACITY.release())
+    stream = speak(service, dict(body, speech_for=body["turn_id"], text=result["text"]))
+    assert isinstance(stream, StreamingResponse)
+    assert stream.headers["X-Eva-Buffered-Audio"] == "0"
+    assert turns.reader.text == "Nieuwe stand."
+
+
 def test_pcm_keeps_soft_onset_without_queueing_a_silent_first_packet(monkeypatch, capsys):
     import base64
     from array import array

@@ -2507,8 +2507,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
   async function startWakeWordSentinel() {
     if (wallSuspended || wakeCtx || wakeStarting || wallLiveOpening || wallLiveSession || !wakeEnabled) return;
     if (window.evaNativeMic) return window.evaNativeMic.arm(() => handleWallWakeTrigger(''), ok => {
-      $('eva-orb-btn').classList.toggle('listening', ok);
-      $('wake-toggle-btn').classList.toggle('on', ok);
+      window.evaWallInputState?.(snapshot?.realtime_voice, ok);
       $('eva-voice-status').textContent = ok ? '👂 “Hé Eva” luistert via Android' : 'Microfoon niet beschikbaar. Ik probeer opnieuw.';
     });
     if (!window.evaNativeMic && (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia)) {
@@ -2589,8 +2588,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
         return;
       }
       wakeNodes = graph;
-      $('eva-orb-btn').classList.add('listening');
-      $('wake-toggle-btn').classList.add('on');
+      window.evaWallInputState?.(snapshot?.realtime_voice, true);
       updateWakeStatusLine();
     } catch (err) {
       if (generation !== wakeGeneration) return;

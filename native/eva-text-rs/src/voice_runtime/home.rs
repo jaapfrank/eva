@@ -169,6 +169,104 @@ fn voice_home_read<'p>(
     Ok(Some(out))
 }
 
+const OPENING: &[&str] = &[
+    "eva", "hey", "hè", "hé", "hoi", "hallo", "ja", "goed", "top", "prima", "mooi", "dank",
+    "dankje", "dankjewel", "bedankt", "wel", "uh", "eh", "uhm", "ehm", "ok", "oke", "oké",
+    "nou", "en", "dan", "graag", "alsjeblieft",
+];
+static GOODNIGHT: LazyLock<Regex> = LazyLock::new(|| Regex::new(concat!(
+    r" (?:want |omdat )?(?:(?:ik|we|wij) (?:ga|gaan)(?: nu)? (?:slapen|naar bed)|",
+    r"(?:ik|we|wij) (?:naar bed|slapen) (?:ga|gaan)|welterusten|slaap lekker)$"
+)).unwrap());
+static ROOM: LazyLock<Regex> = LazyLock::new(|| Regex::new(concat!(
+    r"\b(?:alle |de |het )?(?:lampen|lichten|verlichting|licht) (?:in|op|van) ",
+    r"(?:(?:de|het) )?([a-zà-ÿ][a-zà-ÿ0-9_-]*) (aan|uit)"
+)).unwrap());
+
+static COMMAND: LazyLock<Regex> = LazyLock::new(|| {
+    let noun = concat!(
+        r"(?:alle(?: de)? (?:lampen|lichten|verlichting)|",
+        r"(?:(?:de )?(?:lampen|lichten|verlichting)|het licht) (?:overal|in (?:het |heel |het hele )?huis))"
+    );
+    let fill = r"(?:(?:nu|dan|even|graag|eens|maar|alsjeblieft|ook|nog|toch|voor me) )*";
+    let home = r"(?: (?:in (?:het |heel |het hele )?huis|overal|thuis))?";
+    Regex::new(&format!(concat!(
+        r"\A(?:(?:zet|doe|schakel) {fill}{noun}{home} {fill}(?P<imperative>aan|uit)",
+        r"|(?:wil|wilt|kun|kan|zou) (?:je|jij|u) {fill}{noun}{home} {fill}(?P<modal>aan|uit)",
+        r"(?: ?(?:doen|zetten)|schakelen)|{noun}{home} (?P<brief>aan|uit))\z"
+    ), fill = fill, noun = noun, home = home)).unwrap()
+});
+
+// An explicit whole-house or room command needs a complete current utterance.
+// The broader voice intent detector must never grant a grouped light effect.
+#[pyfunction]
+fn voice_light_request(py: Python<'_>, text: &str) -> PyResult<Option<(&'static str, bool, String)>> {
+    let source = py.import("eva.application.direct_contact")?.call_method1("current_utterance", (text,))?;
+    let fresh = source.extract::<&str>()?;
+    let space = |c: char| c.is_whitespace() || ('\x1c'..='\x1f').contains(&c);
+    if fresh.is_empty() || fresh.chars().count() > 280
+        || fresh.chars().any(|c| !space(c) && !c.is_alphanumeric() && !"_.,!?".contains(c)
+            && !('À'..='ÿ').contains(&c))
+    {
+        return Ok(None);
+    }
+    let folded = crate::relevance::folded(py, fresh)?;
+    let mut clause = folded.split(|c| space(c) || "!.,".contains(c))
+        .filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
+    let question = clause.contains('?');
+    if question {
+        if !clause.ends_with('?') || clause.matches('?').count() != 1 {
+            return Ok(None);
+        }
+        clause.pop();
+    }
+    let polite = re!(r"\bdank je(?: wel)?\b").replace_all(clause.trim(), "bedankt");
+    let words = polite.split_whitespace().skip_while(|word| OPENING.contains(word))
+        .collect::<Vec<_>>().join(" ");
+    let clean = re!(r" (?:alsjeblieft|alstublieft|graag|bedankt|dank je(?: wel)?|wat rustiger|rustig aan)$")
+        .replace(&words, "");
+    let mut command = clean.as_ref();
+    let mut bedtime = false;
+    if let Some(opening) = re!(r"^(?:(?:welterusten|slaap lekker|truste|trusten)(?: eva)? (?:en )?)?(?P<plan>(?:ik ga|we gaan|wij gaan) (?:nu )?(?:slapen|naar bed) (?:en )?)?(?P<verb>wil|wilt|kun|kan|zou|zet|doe|schakel) ").captures(command) {
+        let Some(verb) = opening.name("verb") else { return Ok(None) };
+        let start = verb.start();
+        if start > 0 {
+            bedtime = true;
+            command = &command[start..];
+            // A speaker's own plan is never an instruction without a sentence break.
+            if opening.name("plan").is_some()
+                && matches!(verb.as_str(), "zet" | "doe" | "schakel")
+                && !re!(r"(?i)[.!]\s*(?:zet|doe|schakel)\s").is_match(fresh)
+            {
+                return Ok(None);
+            }
+        }
+    }
+    if let Some(closing) = GOODNIGHT.find(command) {
+        bedtime = true;
+        command = &command[..closing.start()];
+    }
+    let mut room = String::new();
+    let rewritten;
+    if let Some(scoped) = ROOM.captures(command) {
+        if !matches!(&scoped[1], "huis" | "thuis") {
+            room = scoped[1].to_owned();
+            let (Some(before), Some(after)) = (scoped.get(0), scoped.get(2)) else { return Ok(None) };
+            let start = before.start();
+            let end = after.start();
+            rewritten = format!("{}alle lampen {}", &command[..start], &command[end..]);
+            command = &rewritten;
+        }
+    }
+    let Some(matched) = COMMAND.captures(command) else { return Ok(None) };
+    if question && matched.name("modal").is_none() {
+        return Ok(None);
+    }
+    let Some(direction) = matched.name("imperative").or_else(|| matched.name("modal"))
+        .or_else(|| matched.name("brief")) else { return Ok(None) };
+    Ok(Some((if direction.as_str() == "uit" { "off" } else { "on" }, bedtime, room)))
+}
+
 #[pyfunction]
 fn voice_light_body<'p>(
     py: Python<'p>,
@@ -272,6 +370,7 @@ fn voice_light_reply<'p>(action: &str, value: &str, result: &Dict<'p>) -> PyResu
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(voice_read_plan, m)?)?;
     m.add_function(wrap_pyfunction!(voice_home_read, m)?)?;
+    m.add_function(wrap_pyfunction!(voice_light_request, m)?)?;
     m.add_function(wrap_pyfunction!(voice_light_body, m)?)?;
     m.add_function(wrap_pyfunction!(voice_light_proof, m)?)?;
     m.add_function(wrap_pyfunction!(voice_light_reply, m)?)?;

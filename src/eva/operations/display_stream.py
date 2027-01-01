@@ -239,8 +239,9 @@ def _reserve(service, call, turns, wait=0.0, *, local_only=False):
 def warm_reader(service, call, turns, tid):
     """Prepare a muted local offer, without a transcript or permission to speak."""
     with turns.lock:
-        if tid not in turns.seen and not turns.gemini_language:
-            _reserve(service, call, turns, local_only=True)
+        if tid in turns.seen or turns.gemini_language or (turns.reader and turns.reader.claimed):
+            return
+        _reserve(service, call, turns, local_only=True)
 
 
 def _fact_scope(turns) -> tuple[str, ...]:
@@ -257,6 +258,12 @@ def prepare(service, call, turns, tid, *, speculative=False, preview=None, words
                 return
         elif tid != turns.current:
             return
+        if words and turns.last_clip and turns.last_clip[1] > time.monotonic():
+            from eva.adapters.local_tokenizer import native_text
+            if native_text().named_task_topic(words):
+                # Defer the connection decision until the authorized result is known.
+                # A changed text, speaker or lease can never use the old recording.
+                return
         # An exact local prediction may skip a connection, never authorize
         # playback. Core still answers and response() rechecks the final text.
         if (scope := _fact_scope(turns)) and _FACTS:
@@ -398,8 +405,14 @@ def response(service, call, turns, tid, text, check, permitted):
                 if (completed and private_task and replay and clip and turns.current == tid
                         and turns.reader_identity == identity and time.monotonic() < clip[1]):
                     turns.last_clip = clip
-                if not completed and keep_reader and turns.reader is current and current:
-                    current.stop.set()
+                if replay and keep_reader and current and turns.reader is current and turns.current == tid:
+                    if completed:
+                        # The display queues a replay in one burst. Count idle
+                        # time after playout (80 ms per PCM packet, last partial).
+                        # The absolute transport and clip deadlines still apply.
+                        current.idle_since = time.monotonic() + ((len(replay) - 1) * .08 if turns.server_pcm else 0)
+                    else:
+                        current.stop.set()
                 if (completed and output.reusable and output.identity is not None
                         and turns.current == tid and turns.reader is output and not output.stop.is_set()):
                     output.key = output.tid = None

@@ -1,5 +1,6 @@
 //! One smart-home admission gate. Read projections are allowlisted.
 //! The caller reserves a write and performs independent provider readback.
+mod lights;
 use super::*;
 use pyo3::types::PyFloat;
 pub(super) fn rejected(py: Python<'_>, fields: &[&str], prompt: Option<&str>) -> PyErr {
@@ -670,6 +671,7 @@ fn ha_single_plan<'p>(
     Ok((commands, kind, kwargs).into_pyobject(py)?.into_any())
 }
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    lights::register(m)?;
     exports!(m, ha_route, ha_climate_target, ha_summary, ha_source_label, ha_presence, ha_admit_control)
 }
 

@@ -1,5 +1,6 @@
 //! Historical repair is never a successful retention by itself. Validate the
 //! original scope, immutable history, explicit isolation and every later event.
+mod overview;
 use super::*;
 use pyo3::types::{PyInt, PyTuple};
 const PEOPLE: &str = "eva.adapters.postgres.people_memory_overview";
@@ -13,6 +14,7 @@ const ZERO: &str = "MEMORY_RETAIN_NOT_SELECTED";
 const CLAIM: &str = "MEMORY_REFLECTION_CLAIMED";
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    overview::register(m)?;
     m.add_function(wrap_pyfunction!(retention_history, m)?)?;
     m.add_function(wrap_pyfunction!(retention_closed, m)?)?;
     m.add_function(wrap_pyfunction!(retention_isolated, m)?)?;

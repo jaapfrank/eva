@@ -918,7 +918,7 @@ class RealtimeVoiceHub:
         self._lock = threading.Lock()
         self._codex_sessions: dict[str, _CodexWebrtcProcessSession] = {}
         self._standby_pool: list[_WarmCodexWorker] = []
-        self._warming_count = 0
+        self._warming: list[tuple[int, str]] = []
         self._standby_generation = 0
         self._reaper_running = False
         self._warm_cond = threading.Condition(self._lock)
@@ -952,7 +952,7 @@ class RealtimeVoiceHub:
                             else:
                                 kept_pool.append(w)
                         self._standby_pool = kept_pool
-                        still_busy = bool(self._codex_sessions or self._standby_pool or self._warming_count > 0)
+                        still_busy = bool(self._codex_sessions or self._standby_pool or self._warming)
                         if not still_busy:
                             self._reaper_running = False
                     for s_obj in to_close_sess:
@@ -989,12 +989,14 @@ class RealtimeVoiceHub:
 
     def _register_codex_session(
         self, session_id: str, worker: _WarmCodexWorker | None, *, client_id: str | None = None, defer_close: bool = False,
-        media: str = "",
+        media: str = "", generation: int | None = None,
     ) -> None:
         clean_cid = self._clean_client_id(client_id)
         retired: list[_CodexWebrtcProcessSession] = []
         try:
             with self._lock:
+                if generation is not None and generation != self._standby_generation:
+                    raise RuntimeError("De spraaksessie is gesloten.")
                 retired = self._retire_unlocked("open", clean_cid, render=media == "render")
                 if media == "render":
                     parent_id = clean_cid[5:] if clean_cid.startswith(("read_", "tail_")) else ""
@@ -1033,8 +1035,9 @@ class RealtimeVoiceHub:
                     session.close()
 
     def _register_media(self, sid: str, worker: _WarmCodexWorker | None,
-                        client_id: str | None, media: str) -> dict[str, str]:
-        self._register_codex_session(sid, worker, client_id=client_id, defer_close=True, media=media)
+                        client_id: str | None, media: str, *, generation: int | None = None) -> dict[str, str]:
+        self._register_codex_session(sid, worker, client_id=client_id, defer_close=True,
+                                     media=media, generation=generation)
         if media != "input":
             return {"media": media} if media else {}
         with self._lock:
@@ -1050,6 +1053,7 @@ class RealtimeVoiceHub:
         workers_to_close: list[_WarmCodexWorker] = []
         with self._lock:
             self._standby_generation += 1
+            self._warm_cond.notify_all()
             sessions_to_close.extend(self._codex_sessions.values())
             for sess in sessions_to_close:
                 sess.revoke_delegation()
@@ -1088,13 +1092,20 @@ class RealtimeVoiceHub:
                 continue
         return "", ""
 
+    def _check_voice_identity(self, expected: str, lease: Path, fallback: Path | None) -> None:
+        token, account = self._read_codex_tokens(lease, fallback)
+        if expected != _worker_identity(account, token):
+            raise RuntimeError("De spraakaanmelding is gewijzigd.")
+
     def _spawn_warm_codex_worker(
         self,
         *,
         codex_lease_path: Path,
         codex_fallback_auth_path: Path | None = None,
         deadline: float | None = None,
+        expected: str | None = None,
     ) -> _WarmCodexWorker:
+        started = time.monotonic()
         codex_bin = shutil.which("codex") or "/usr/local/bin/codex"
         if not Path(codex_bin).is_file():
             raise RuntimeError("Codex CLI is niet geïnstalleerd voor ChatGPT Live WebRTC")
@@ -1102,6 +1113,8 @@ class RealtimeVoiceHub:
         if not access_token or not account_id:
             raise RuntimeError("ChatGPT/Codex sessie is verlopen; koppel opnieuw in Stap 1.")
         token_sha = _worker_identity(account_id, access_token)
+        if expected is not None and token_sha != expected:
+            raise RuntimeError("De spraakaanmelding is gewijzigd.")
         temp_dir = tempfile.TemporaryDirectory(prefix="eva-rt-webrtc-", ignore_cleanup_errors=True)
         # Write lean config.toml disabling extraneous MCP apps/plugins (~1s faster boot)
         # and wiring loopback Eva delegation bridge when attached.
@@ -1141,16 +1154,26 @@ class RealtimeVoiceHub:
             proc=proc, temp_dir=temp_dir, bridge_lease=bridge_lease,
             token_sha=token_sha, token_loader=reload_tokens,
         )
-        deadline = deadline or time.monotonic() + 20.
+        mode = "standby" if deadline is None else "dial"
+        deadline = deadline or started + 20.
+        steps = {"spawn": int((time.monotonic() - started) * 1000)}
+        phase = "bootstrap"
 
         def request(method, params):
+            nonlocal phase
+            phase = method
+            before = time.monotonic()
             worker.seq += 1
-            send(worker, deadline, {"id": worker.seq, "method": method, "params": params})
-            return worker.wait_for_rpc_id(worker.seq, timeout_s=remaining(deadline))
+            try:
+                send(worker, deadline, {"id": worker.seq, "method": method, "params": params})
+                return worker.wait_for_rpc_id(worker.seq, timeout_s=remaining(deadline))
+            finally:
+                steps[method] = int((time.monotonic() - before) * 1000)
 
         try:
             init, thread = engine().speaker_bootstrap(temp_dir.name, WARM_VOICE_ROLE, bridge is not None)
             request("initialize", init)
+            phase = "initialized"
             send(worker, deadline, {"method": "initialized"})
             request("account/login/start", {
                 "type": "chatgptAuthTokens", "accessToken": access_token, "chatgptAccountId": account_id,
@@ -1162,10 +1185,16 @@ class RealtimeVoiceHub:
             worker.thread_id = thread_id
             # Drain notifications while parked in standby (auth refresh stays live!)
             worker.set_capturing(False)
+            phase = "ready"
             return worker
         except Exception:
-            worker.close()
+            retire(worker)
             raise
+        finally:
+            # Only stage names and durations. Never log the RPC bodies or identity.
+            elapsed = int((time.monotonic() - started) * 1000)
+            timings = " ".join(f"{key}_ms={ms}" for key, ms in steps.items())
+            print(f"Eva realtime worker={mode} phase={phase} elapsed_ms={elapsed} {timings}", flush=True)
 
     def warm_standby_async(
         self,
@@ -1173,6 +1202,7 @@ class RealtimeVoiceHub:
         codex_fallback_auth_path: Path | None = None,
         *,
         target_count: int | None = None,
+        generation: int | None = None,
     ) -> None:
         """Warm at most `target_count` on-demand `codex app-server` workers (0 at cold boot; 1 after dial, reaped when idle)."""
         goal = max(0, min(2, int(target_count if target_count is not None else self._STANDBY_POOL_TARGET)))
@@ -1185,7 +1215,9 @@ class RealtimeVoiceHub:
         stale_to_close: list[_WarmCodexWorker] = []
         to_spawn = 0
         with self._lock:
-            generation = self._standby_generation
+            if generation is not None and generation != self._standby_generation:
+                return
+            key = (self._standby_generation, tok_sha)
             usable: list[_WarmCodexWorker] = []
             for w in self._standby_pool:
                 if w.is_usable(tok_sha):
@@ -1193,13 +1225,13 @@ class RealtimeVoiceHub:
                 else:
                     stale_to_close.append(w)
             self._standby_pool = usable
-            deficit = goal - (len(self._standby_pool) + self._warming_count)
-            if deficit > 0:
-                to_spawn = deficit
-                self._warming_count += to_spawn
+            deficit = goal - len(usable) - self._warming.count(key)
+            to_spawn = min(deficit, 2 - len(self._warming))
+            if to_spawn > 0:
+                self._warming.extend([key] * to_spawn)
                 self._ensure_reaper_unlocked()
         for sw in stale_to_close:
-            sw.close()
+            retire(sw)
 
         for slot_idx in range(to_spawn):
             def _bg() -> None:
@@ -1207,12 +1239,13 @@ class RealtimeVoiceHub:
                 try:
                     new_worker = self._spawn_warm_codex_worker(
                         codex_lease_path=codex_lease_path,
-                        codex_fallback_auth_path=codex_fallback_auth_path,
+                        codex_fallback_auth_path=codex_fallback_auth_path, expected=tok_sha,
                     )
+                    self._check_voice_identity(tok_sha, codex_lease_path, codex_fallback_auth_path)
                     with self._lock:
                         # Teardown can race the remote handshake. Never reinsert
                         # a late worker into an already closed standby pool.
-                        if generation == self._standby_generation and len(self._standby_pool) < goal:
+                        if key[0] == self._standby_generation and len(self._standby_pool) < goal:
                             self._ensure_reaper_unlocked()
                             self._standby_pool.append(new_worker)
                             new_worker = None
@@ -1220,7 +1253,7 @@ class RealtimeVoiceHub:
                     pass
                 finally:
                     with self._warm_cond:
-                        self._warming_count = max(0, self._warming_count - 1)
+                        self._warming.remove(key)
                         self._warm_cond.notify_all()
                     if new_worker is not None:
                         new_worker.close()
@@ -1229,7 +1262,8 @@ class RealtimeVoiceHub:
                 threading.Thread(target=_bg, daemon=True, name=f"eva-rt-standby-warm-{slot_idx}").start()
             except RuntimeError:
                 with self._warm_cond:
-                    self._warming_count -= to_spawn - slot_idx
+                    for _ in range(to_spawn - slot_idx):
+                        self._warming.remove(key)
                     self._warm_cond.notify_all()
                 break
 
@@ -1378,37 +1412,40 @@ class RealtimeVoiceHub:
 
         dial = dial or Dial()
         t_start = dial.started
-        # Claim a pre-warmed standby worker immediately (~0.0s boot!), or wait briefly if one is already mid-boot
+        # A wake and a WebRTC offer share the same in-flight startup. A second
+        # process after 900 ms used to compete with it on a cold machine.
         worker: _WarmCodexWorker | None = None
         stale_workers: list[_WarmCodexWorker] = []
-        with self._warm_cond:
-            # A local wake starts the same worker just before the offer.
-            # Allow one normal startup, still inside the original dial budget.
-            wait_deadline = min(dial.deadline, t_start + 0.9)
-            while True:
-                while self._standby_pool:
-                    cand = self._standby_pool.pop(0)
-                    if cand.is_usable(tok_sha):
-                        worker = cand
+        try:
+            with self._warm_cond:
+                generation = self._standby_generation
+                while generation == self._standby_generation:
+                    while self._standby_pool:
+                        cand = self._standby_pool.pop(0)
+                        if cand.is_usable(tok_sha):
+                            worker = cand
+                            break
+                        stale_workers.append(cand)
+                    if worker is not None or (generation, tok_sha) not in self._warming:
                         break
-                    stale_workers.append(cand)
-                if worker is not None or self._warming_count <= 0:
-                    break
-                rem = wait_deadline - time.monotonic()
-                if rem <= 0:
-                    break
-                self._warm_cond.wait(timeout=rem)
-        for sw in stale_workers:
-            retire(sw)
+                    dial.phase = "standby"
+                    self._warm_cond.wait(timeout=remaining(dial.deadline))
+                else:
+                    raise RuntimeError("De spraaksessie is gesloten.")
+        finally:
+            for sw in stale_workers:
+                retire(sw)
 
+        dial.phase = "worker"
         warm_hit = worker is not None
         if worker is None:
             remaining(dial.deadline)
             worker = self._spawn_warm_codex_worker(
-                codex_lease_path=codex_lease_path, deadline=dial.deadline,
+                codex_lease_path=codex_lease_path, deadline=dial.deadline, expected=tok_sha,
                 codex_fallback_auth_path=codex_fallback_auth_path,
             )
 
+        worker_ms = int((time.monotonic() - t_start) * 1000)
         thread_id = worker.thread_id
         worker.set_capturing(True)
         v3_voice = normalize_codex_v3_voice(voice)
@@ -1439,20 +1476,21 @@ class RealtimeVoiceHub:
             remaining(dial.deadline)
             worker.set_capturing(False)
 
-            media_fields = self._register_media(session_id, worker, client_id, media)
+            self._check_voice_identity(tok_sha, codex_lease_path, codex_fallback_auth_path)
+            media_fields = self._register_media(session_id, worker, client_id, media, generation=generation)
 
             # Replenish at most 1 warm standby worker AFTER SDP answer is ready (avoids CPU contention during handshake)
             self.warm_standby_async(
                 codex_lease_path,
                 codex_fallback_auth_path,
-                target_count=self._ACTIVE_STANDBY_TARGET,
+                target_count=self._ACTIVE_STANDBY_TARGET, generation=generation,
             )
 
             remaining(dial.deadline)
             elapsed_ms = int((time.monotonic() - t_start) * 1000)
             print(
                 f"Eva realtime codex_v3 started model={resolved_model} voice={v3_voice} "
-                f"warm_hit={warm_hit} elapsed_ms={elapsed_ms} "
+                f"warm_hit={warm_hit} elapsed_ms={elapsed_ms} worker_ms={worker_ms} "
                 f"instr_len={len(instructions)} initial_items={len(initial_items or ())}",
                 flush=True,
             )

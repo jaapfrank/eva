@@ -177,6 +177,11 @@ def test_mic_hint_only_prepares_a_local_offer(call, monkeypatch):
         prepare_voice_turn(service, hint)
         assert thread.call_count == 1
         assert not turns.reader.connect.is_set() and not turns.reader.submitted.is_set()
+        reader = turns.reader
+        reader.claimed = True
+        prepare_voice_turn(service, dict(hint, turn_id="local_2"))
+        assert turns.reader is reader and not reader.stop.is_set()
+        reader.claimed = False
         assert not turns.expected and not turns.seen
         handler.assert_not_called()
         prepare_voice_turn(service, dict(request, stream_audio=True, handoff=True))
@@ -340,6 +345,32 @@ def test_native_preview_budget_recovers_without_reopening_a_completed_input(call
     handler.assert_not_called()
 
 
+def test_one_native_task_grammar_for_all_transcript_sources():
+    from eva.adapters.local_tokenizer import native_text
+
+    route = native_text()
+    for words in ("Is de kaart al klaar?", "IS HET GELUKT MET MIJN KAART!", "Is  de   kaart af"):
+        assert route.named_task_topic(words).lower() == "kaart"
+        assert not route.previous_task_status(words)
+    assert route.previous_task_status("Hoe ver ben je?")
+    for words in ("Is het gelukt?", "Is de kaart af? Doe het nog eens.", "Is de kaart\nklaar?", "Nee, stop"):
+        assert route.named_task_topic(words) is None
+
+
+def test_local_task_checks_exact_quiet_suffix_across_pcm_chunks():
+    import base64
+    import struct
+    from eva.adapters.local_tokenizer import native_text
+
+    read = native_text().pcm_task_chunk
+    for level, count in ((-32768, 0), (34, 0), (33, 320), (-33, 320)):
+        data = bytes(640) + struct.pack("<h", level) * 320 + bytes(640 * 5)
+        assert read(base64.b64encode(data).decode(), 320) == (data, 5*320 + (count + 320 if count else 0))
+    for raw, offset in ((bytes(639), 0), (bytes(640), 1), (bytes(640), 64000)):
+        with pytest.raises(ValueError):
+            read(base64.b64encode(raw).decode(), offset)
+
+
 def test_first_spoken_task_read_only_miss_and_fresh_result(call, monkeypatch):
     from eva.operations import appliance_maintenance_status, display_stream, voice_speaker_routing, wall_dashboard, wall_task_audio
     from eva.operations.voice_core_session import microphone, prepare_voice_audio
@@ -441,8 +472,8 @@ def test_repeat_needs_local_match_and_a_fresh_owner_check(call, monkeypatch, rol
             assert stream.headers["X-Eva-Buffered-Audio"] == "1"
             assert len(asyncio.run(consume(stream))) == 228
             assert turns.last_clip and turns.last_clip[1] == 130.0
-            if tid == "local_1":
-                assert turns.reader is output and not output.stop.is_set()
+            assert turns.reader is output and not output.stop.is_set()
+            assert output.idle_since == pytest.approx(now + 226 * .08)
         assert not warmups
         clock.monotonic = lambda: 130.0
         assert prepare_voice_audio(service, dict(hint, turn_id="local_3", pcm="AA==", offset=0, final=True))["matched"]

@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import base64
-from array import array
 from dataclasses import dataclass
 from importlib import import_module
 import json
@@ -13,8 +11,9 @@ from tempfile import TemporaryDirectory
 import time
 from typing import Any
 
+from eva.adapters.local_tokenizer import native_text
+
 _RATE = 16000
-_LIMIT = 4 * _RATE
 _QUIET = 9 * 320
 _LOCK = threading.Condition()
 _model: tuple[Path, Any] | None = None
@@ -152,13 +151,6 @@ def _start(service, turns, turn_id: str) -> _Clip | None:
 
 
 def _decode(clip: _Clip, data: bytes, final: bool) -> str | None:
-    samples = array("h", data)
-    for i in range(0, len(samples), 320):
-        frame = samples[i:i + 320]
-        # The native monitor reports quiet frames after echo cancellation.
-        # Reject a final marker on an audible tail, even across a packet split.
-        quiet = sum(s * s for s in frame) <= 33**2 * len(frame)
-        clip.quiet = clip.quiet + len(frame) if quiet else 0
     if clip.recognizer.AcceptWaveform(data):
         # A completed internal segment is ambiguous. Never return only its tail.
         raise ValueError("multiple segments")
@@ -171,15 +163,12 @@ def _decode(clip: _Clip, data: bytes, final: bool) -> str | None:
 def process(service, turns, turn_id, pcm, offset, final) -> str | None:
     """Consume consecutive 20 ms frames at sample offsets. Only a final clip may yield text."""
     if (not isinstance(turn_id, str) or not turn_id or len(turn_id) > 128
-            or not isinstance(pcm, str) or not 0 < len(pcm) <= 170668
+            or not isinstance(pcm, str)
             or type(offset) is not int or offset < 0 or type(final) is not bool):
         discard(turns)
         return None
     try:
-        data = base64.b64decode(pcm, validate=True)
-        if not data or len(data) % 640 or offset + len(data) // 2 > _LIMIT:
-            discard(turns)
-            return None
+        data, quiet = native_text().pcm_task_chunk(pcm, offset)
         if offset == 0 and not warm(service):
             return None
         with _LOCK:
@@ -194,6 +183,7 @@ def process(service, turns, turn_id, pcm, offset, final) -> str | None:
                 return None
             clip.busy = True
             clip.samples += len(data) // 2
+            clip.quiet = clip.quiet + quiet if quiet * 2 == len(data) else quiet
         words = _decode(clip, data, final)
     except Exception:
         discard(turns)

@@ -36,6 +36,40 @@ def display(tmp_path):
         yield client, service
 
 
+def test_wall_standby_uses_the_selected_transport_only(display):
+    _, service = display
+    config: dict[str, object] = {"model": "gemini-live-1"}
+    service._load_state = Mock(return_value={"realtime_voice": config})
+    service.codex_auth_file.parent.mkdir(parents=True, exist_ok=True)
+    service.codex_auth_file.touch()
+    service.prepare_voice_standby()
+    config.update(model="gpt-realtime-2.1", allow_paid_audio_api=True)
+    service.prepare_voice_standby()
+    config.clear()
+    service.dry_run_apply = True
+    service.prepare_voice_standby()
+    service._realtime_hub.warm_standby_async.assert_not_called()
+    service.dry_run_apply = False
+    service.prepare_voice_standby()
+    service._realtime_hub.warm_standby_async.assert_called_once()
+
+
+def test_standby_is_paired_and_cannot_start_a_call_or_change_speaker(display):
+    client, service = display
+    path = "/internal/v1/appliance/living/realtime/standby"
+    with TestClient(client.app, client=("127.0.0.1", 50100)) as unpaired:
+        assert unpaired.post(path).status_code == 401
+    for headers in ({"origin": "https://other.invalid"}, {"origin": ""}, {"sec-fetch-site": "cross-site"}):
+        assert client.post(path, headers=headers).status_code == 403
+    service._realtime_hub.warm_standby_async.assert_not_called()
+    service.codex_auth_file.parent.mkdir(parents=True, exist_ok=True)
+    service.codex_auth_file.write_text("{}")
+    assert client.post(path).status_code == 200
+    service._realtime_hub.warm_standby_async.assert_called_once()
+    service._realtime_hub.negotiate_openai_or_codex_webrtc.assert_not_called()
+    assert not service._get_active_voice_client()
+
+
 def test_local_wake_only_verifies_on_server_without_waiting_for_identity(display, capsys):
     client, service = display
     started, release = threading.Event(), threading.Event()

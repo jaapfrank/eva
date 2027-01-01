@@ -38,36 +38,43 @@ def recent_tool_context(actions, turn) -> tuple[str, ...]:
     now = datetime.now(UTC)
     boundary = min(now, datetime.fromisoformat(turn.occurred_at.replace("Z", "+00:00")))
     data = events.c.payload["data"]
+    scope = (
+        events.c.tenant_id == timeline._scope_value.tenant_id,
+        events.c.installation_id == timeline._scope_value.installation_id,
+        events.c.occurred_at <= boundary,
+        data["conversation_id"].astext == turn.conversation_id,
+        data["principal_id"].astext == turn.principal_id,
+    )
+    order = (events.c.occurred_at.desc(), events.c.thread_id.desc())
+    # One snapshot for the retained turns and their admissions. The CTE is
+    # bounded before joining, so a busy conversation cannot widen the window.
+    ingress = sa.select(events).where(
+        *scope, events.c.event_type == "INGRESS_COMMITTED", events.c.sequence == 1,
+        events.c.occurred_at >= boundary - timedelta(minutes=30),
+        data["project_id"].astext == turn.project_id,
+        data["message_id"].astext != turn.message_id,
+        sa.not_(data.has_key("content_erasure")),
+        sa.not_(data.has_key("content_compaction")),
+    ).order_by(*order).limit(6).cte("retained_turns")
+    message_ids = sa.select(ingress.c.payload["data"]["message_id"].astext)
+    admissions = sa.select(events).where(
+        *scope, events.c.event_type == "TOOL_REQUEST_ADMITTED",
+        data["source_message_id"].astext.in_(message_ids),
+        data["execution_namespace"].astext.is_(None),
+        data["action_name"].astext.in_(routes),
+    ).order_by(*order).limit(8)
+    query = sa.union_all(sa.select(ingress), admissions).subquery()
     with actions._engine.begin() as connection:
         journal._scope(connection)
-        ingress = connection.execute(sa.select(events).where(
-            events.c.tenant_id == timeline._scope_value.tenant_id,
-            events.c.installation_id == timeline._scope_value.installation_id,
-            events.c.event_type == "INGRESS_COMMITTED", events.c.sequence == 1,
-            events.c.occurred_at >= boundary - timedelta(minutes=30),
-            events.c.occurred_at <= boundary,
-            data["conversation_id"].astext == turn.conversation_id,
-            data["principal_id"].astext == turn.principal_id,
-            data["project_id"].astext == turn.project_id,
-            data["message_id"].astext != turn.message_id,
-            sa.not_(data.has_key("content_erasure")),
-            sa.not_(data.has_key("content_compaction")),
-        ).order_by(events.c.occurred_at.desc(), events.c.thread_id.desc()).limit(6)).mappings().all()
-        by_message = {row["payload"]["data"]["message_id"]: row for row in ingress
-                      if canonical_sha256(row["payload"]) == bytes(row["payload_sha256"]).hex()}
-        if not by_message:
-            return ()
-        admitted = connection.execute(sa.select(events).where(
-            events.c.tenant_id == timeline._scope_value.tenant_id,
-            events.c.installation_id == timeline._scope_value.installation_id,
-            events.c.event_type == "TOOL_REQUEST_ADMITTED",
-            events.c.occurred_at <= boundary,
-            data["conversation_id"].astext == turn.conversation_id,
-            data["principal_id"].astext == turn.principal_id,
-            data["source_message_id"].astext.in_(by_message),
-            data["execution_namespace"].astext.is_(None),
-            data["action_name"].astext.in_(routes),
-        ).order_by(events.c.occurred_at.desc(), events.c.thread_id.desc()).limit(8)).mappings().all()
+        rows = connection.execute(sa.select(query).order_by(
+            query.c.occurred_at.desc(), query.c.thread_id.desc())).mappings().all()
+    by_message = {row["payload"]["data"]["message_id"]: row for row in rows
+                  if row["event_type"] == "INGRESS_COMMITTED"
+                  and canonical_sha256(row["payload"]) == bytes(row["payload_sha256"]).hex()}
+    admitted = [row for row in rows if row["event_type"] == "TOOL_REQUEST_ADMITTED"
+                and row["payload"]["data"]["source_message_id"] in by_message]
+    if not admitted:
+        return ()
     native = engine()
     candidate = native.conversation_repeat(turn, by_message, admitted)
     hint = None

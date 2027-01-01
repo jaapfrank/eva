@@ -4,7 +4,7 @@ use std::collections::{HashSet, VecDeque};
 
 mod context;
 mod facts;
-pub(crate) use facts::calendar::closed_calendar;
+pub(crate) use facts::{calendar::closed_calendar, closed_room, room_quantity, voice_room};
 const INPUTS: usize = 512;
 
 fn valid_id(id: &str, client: bool) -> bool {

@@ -363,6 +363,40 @@ def _document(label: str) -> ConversationMemoryDocument:
     )
 
 
+def test_private_day_documents_preserve_repeated_and_absent_references(monkeypatch):
+    from eva.adapters.postgres.people_memory_overview import PostgresOwnerMemorySources
+
+    reader = object.__new__(PostgresOwnerMemorySources)
+    doc = _document("one-day")
+    key = (doc.principal_id, doc.source_ref, doc.evidence_ref)
+    foreign = ("other", doc.source_ref, doc.evidence_ref)
+    calls = []
+
+    def read(**kwargs):
+        calls.append(kwargs)
+        return ((doc, "pending"),)
+
+    monkeypatch.setattr(reader, "_read", read)
+    assert reader.current_day_documents((key, foreign, key), now=NOW) == (doc, None, doc)
+    assert calls == [{"now": NOW, "limit": 2, "_day_references": (key, foreign),
+                      "_recent_private_exchanges": True}]
+    with pytest.raises(ValueError, match="memory reference is invalid"):
+        reader.current_day_documents(((doc.principal_id, "", doc.evidence_ref),), now=NOW)
+    assert len(calls) == 1
+
+
+def test_private_history_window_rejects_repeated_or_empty_ranges(monkeypatch):
+    import eva.adapters.postgres.people_memory_overview as module
+
+    monkeypatch.setattr(module, "configured_timezone", lambda: UTC)
+    assert module.private_history_window("boek since:2026-03-01  deel:3 before:2026-03-02") == (
+        "boek deel:3", {"since": "2026-03-01T00:00:00Z", "before": "2026-03-02T00:00:00Z"})
+    for query in ("boek since:2026-03-01 since:2026-03-02", "boek before:2026-02-29",
+                  "boek since:2026-03-01 before:2026-03-01", "since:2026-03-01"):
+        with pytest.raises(ValueError):
+            module.private_history_window(query)
+
+
 def _complete_pairing(engine: Engine) -> None:
     store = PostgresTelegramPairingStore(
         engine,
@@ -800,6 +834,37 @@ def selected_private_case(people_memory_engine, request):
     return SimpleNamespace(reader=reader, query=query, seed=seed, outbox=outbox,
         engine=people_memory_engine, owner=owner, binding=binding, authority=authority,
         timeline=timeline)
+
+
+def test_private_sources_and_development_each_recheck_once_per_snapshot(selected_private_case, monkeypatch):
+    from dataclasses import replace
+    import eva.adapters.postgres.people_memory_overview as module
+    from eva.adapters.postgres.owner_initiatives import PostgresOwnerInitiatives
+    from eva.bootstrap.housemate_development import HousemateDevelopment
+
+    case = selected_private_case
+    _, ref = case.seed("one-snapshot")
+    owner = PostgresOwnerInitiatives(
+        case.engine, tenant_id=case.query.tenant_id, installation_id=case.query.installation_id,
+        owner=case.owner, binding=case.binding, authority_scope=case.authority,
+    )
+    development = HousemateDevelopment(owner=owner, source_reader=lambda: case.reader, clock=lambda: NOW)
+    checked = []
+    authorize = module.require_private_owner_binding
+
+    def counted(conn, **kwargs):
+        checked.append(conn)
+        return authorize(conn, **kwargs)
+
+    monkeypatch.setattr(module, "require_private_owner_binding", counted)
+    assert case.reader.selected_private_sources(case.query, (ref,), now=NOW)
+    assert len(checked) == 1
+    assert development.read_current(replace(case.query, project_id=None)) is None
+    assert len(checked) == 2 and checked[0] is not checked[1]
+    assert development.last_error is None
+    with pytest.raises(RuntimeError, match="binding is not current"):
+        case.reader.selected_private_sources(case.query, (ref,), now=NOW + timedelta(days=8))
+    assert len(checked) == 3
 
 
 def test_selected_private_sources_preserve_original_project_text_time_and_dedup(selected_private_case):
