@@ -534,13 +534,18 @@ def negotiate_voice(service, payload: Mapping[str, Any]) -> tuple[bool, dict[str
     if live and rt_cfg:
         req_model, req_voice = choice["model"], choice["voice"]
     snap = voice_session_snapshot(service, state, None)
-    display = False
+    display = task_audio = False
     surface = ""
     if dialogue:
         wall = payload.get("bind_speaker_turn") is True
         if wall and payload.get("display_audio") is True:
             from eva.operations.display_speech import configured
             display = configured()
+            if display and payload.get("display_pcm") is True:
+                # The local recognizers can load while the input peer negotiates.
+                from eva.operations.wall_task_audio import warm
+
+                task_audio = warm(service)
         surface = voice_surface(state, display=display, wall=wall)
         snap = {**snap, "direct_dialogue": True, "voice_surface": surface}
     mode = "input" if live else "script"
@@ -577,12 +582,9 @@ def negotiate_voice(service, payload: Mapping[str, Any]) -> tuple[bool, dict[str
                 if payload.get("display_pcm") is True:
                     turns.server_pcm = True
                     response["display_pcm"] = True
-                    if turns.bind_speaker_turn:
-                        from eva.operations.wall_task_audio import warm
-
-                        turns.task_enabled = warm(service)
-                        if turns.task_enabled:
-                            response["task_audio"] = True
+                    if task_audio:
+                        turns.task_enabled = True
+                        response["task_audio"] = True
                 response["stream_preview"] = True
             return live, response
         response["prepare_voice"] = True

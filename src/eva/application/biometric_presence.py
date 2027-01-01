@@ -322,20 +322,28 @@ class LocalSpeakerBiometrics:
             self._write_unlocked(state)
             return True
 
-    def match_pcm(self, pcm_bytes: bytes, *, now: datetime | None = None) -> dict[str, Any]:
-        ts = _utc_now(now)
-        _validate_pcm(pcm_bytes)
+    def _active_spaces(self, ts: datetime) -> set[str] | None:
         allowed = self._active_household_map(ts)
         if not self.state_file.is_file():
-            return {"status": "unconfigured", "evidence_kind": VOICE_EVIDENCE_KIND}
-
+            return set()
         with self._locked():
             snapshot = self._snapshot_unlocked()
         names = _biometrics().speaker_spaces(snapshot, json.dumps(tuple(allowed)).encode("ascii"))
-        del snapshot
-        if names is None:
+        return set(names) if names is not None else None
+
+    def prepare_models(self) -> None:
+        spaces = self._active_spaces(_utc_now(None))
+        if spaces:
+            from eva.operations.sherpa_speaker_bridge import prepare_speech_models
+
+            prepare_speech_models(self.directory, spaces)
+
+    def match_pcm(self, pcm_bytes: bytes, *, now: datetime | None = None) -> dict[str, Any]:
+        ts = _utc_now(now)
+        _validate_pcm(pcm_bytes)
+        spaces = self._active_spaces(ts)
+        if spaces is None:
             return {"status": "unknown_voice", "evidence_kind": VOICE_EVIDENCE_KIND}
-        spaces = set(names)
         if not spaces:
             return {"status": "unconfigured", "evidence_kind": VOICE_EVIDENCE_KIND}
 
