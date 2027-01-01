@@ -253,6 +253,9 @@ test('the opening catches up during queued silence without dropping soft speech 
   const values=[...Array(20).fill(0),16,280,-18,...Array(30).fill(0),33,312];
   for (const v of values) port.onmessage({data:':'+Buffer.from(new Int16Array(960).fill(v).buffer).toString('base64')});
   mic.start({feed:f=>heard.push(f[0])});
+  assert.equal(heard.at(-1),312);
+  assert.ok(sent.length<heard.length/3);
+  mic.start({feed:()=>assert.fail('duplicate startup')});
   for(let i=0;i<values.length;i++){ctx.currentTime+=.06;pending?.();}
   assert.deepEqual(sent.filter(Boolean),values.filter(Boolean));
   assert.deepEqual(heard,sent.flatMap(x=>[x,x,x]));

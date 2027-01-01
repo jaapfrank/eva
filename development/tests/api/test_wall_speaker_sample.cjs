@@ -43,6 +43,17 @@ test('native task preview starts on the sixteenth voiced frame after a quiet lea
   assert.equal(previews, 1);
   f.feed(1, () => 0);
   assert.equal(previews, 1);
+  f.feed(1, () => 0);
+  assert.equal(previews, 2);
+  const part=f.mon.previewPcm();
+  f.feed(7, () => 0);
+  assert.equal(previews, 3);
+  const final=f.mon.previewPcm();
+  assert.equal(part.quiet,false);
+  assert.equal(final.quiet,true);
+  assert.equal(part.voiceEnd,final.voiceEnd);
+  assert.deepEqual(Buffer.concat([Buffer.from(part.pcm,'base64'),Buffer.from(final.from(part.samples),'base64')]),
+    Buffer.from(final.pcm,'base64'));
 });
 
 test('wall forwards soft speech above its measured room floor for speaker verification', async () => {
