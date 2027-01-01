@@ -72,6 +72,7 @@ function fixture(answer='Gelukt.',hold=false,opts={}) {
         const msg=JSON.parse(opts.body);
         if (msg.task_audio) {
           chunks.push(msg);
+          if (msg.final && task.wait) await task.wait;
           return {ok:true,json:async()=>({turn_id:msg.turn_id,matched:msg.final && task.matched,utterance:msg.final ? 'is de kaart klaar':null})};
         }
         assert.equal(msg.pcm,'synthetic-pcm');
@@ -1290,4 +1291,40 @@ for (const mode of ['first','repeat','different','correction','miss']) test('loc
     assert.equal(f.jobs[prior].transcript,corrected);
     assert.equal(f.jobs[prior].task_audio,undefined);
   }
+});
+
+for (const mode of ['matched', 'miss', 'provider first']) test('delegation during final local recognition preserves one speaker check, '+mode, async t=>{
+  const matched=mode==='matched';
+  let finish;
+  const task={matched:mode!=='miss',wait:new Promise(resolve=>{finish=resolve;})};
+  const f=fixture('De kaart is geplaatst.',false,
+    {direct:true,native:true,offload:true,early:true,pcm:true,task,firstTask:true,preview:()=>null});
+  t.after(()=>f.pc.evaCloseCore());
+  const probes=[];
+  f.pc.evaHoldSpeaker=(id,recognition)=>{
+    if (recognition) recognition.then(()=>{if (!probes.length) probes.push(id);});
+    else probes.push(id);
+  };
+  f.pc.evaTaskSpeaker=id=>{
+    if (probes.length) return null;
+    probes.push(id);
+    return {id,check:Promise.resolve(),reason:'submitted'};
+  };
+  task.sample={pcm:Buffer.alloc(32000).toString('base64'),samples:16000,quiet:true,captureId:1};
+  f.pc.evaPreviewReady();
+  await tick();
+  const turn={id:'provider',role:'user',transcript:'Is de kaart klaar?'};
+  f.send({type:'turn.created',turn});
+  f.send({type:'delegation.created',item:{type:'delegation',target:'client',handoff_id:'h',user_bidi_turn_id:turn.id}});
+  await tick();
+  assert.deepEqual(probes,[]);
+  if (mode==='provider first') f.send({type:'turn.done',turn});
+  finish();
+  await tick();
+  assert.deepEqual(probes,[matched ? f.chunks[0].turn_id : turn.id]);
+  assert.equal(f.jobs.length,mode==='miss'?0:1);
+  if (mode!=='provider first') f.send({type:'turn.done',turn});
+  await tick();
+  assert.equal(f.jobs.length,1);
+  assert.equal(f.pc.evaDelivery.played_replies,1);
 });

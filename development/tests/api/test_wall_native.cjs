@@ -189,6 +189,8 @@ test('native RTP keeps the microphone open through playback and the opening back
   push(100);
   assert.equal(starts[1],starts[0]+.06);
   for(let i=0;i<10;i++)push(100);
+  assert.equal(heard.length, 36);
+  assert.ok(sent.length < 12);
   const player=window.evaBrowserPcm({context:ctx});
   player.append(new Uint8Array(3840));
   ctx.currentTime=.12;push(200);
