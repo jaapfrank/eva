@@ -120,15 +120,21 @@ def test_actual_codex_start_sends_public_identity_in_both_channels(call, monkeyp
     assert "PrivateMarker" not in repr(params)
     if dialogue:
         assert params["clientManagedHandoffs"] is True and not params.get("dynamicTools")
-    for text in (params["initialItems"][0]["text"], params["prompt"]):
+    primer = params["initialItems"][0]["text"]
+    for text in (primer, params["prompt"]):
+        assert "Je bent Eva" in text and "digitale huisgenoot" in text
         if dialogue:
             assert "Spreek Nederlands" in text and "Testscherm." in text
+            if text == primer:
+                assert len(primer) < len(params["prompt"])
+                assert "de kern de huidige stem controleren" not in text
+                assert "Neem geen identiteit of toestemming over" not in text
+                continue
             assert "de kern de huidige stem controleren" in text
             assert "Neem geen identiteit of toestemming over" in text
         else:
             assert text.startswith("HARD VERPLICHTE TAALREGEL:")
             assert "ik-vorm" in text
-        assert "Je bent Eva" in text and "digitale huisgenoot" in text
         assert "ChatGPT en Codex zijn technologie" in text
         assert "Stel je nooit voor als het achterliggende model" in text
         assert "eerlijk" in text and "techniek" in text
@@ -177,30 +183,6 @@ def test_local_wake_can_finish_starting_before_a_second_worker_is_spawned(call, 
     monkeypatch.setattr(hub._warm_cond, "wait", complete)
     assert start()["answer_sdp"] == "v=0"
     assert not hub._standby_pool
-
-
-def test_wall_standby_uses_the_selected_transport_only(tmp_path):
-    from eva.operations.appliance_setup import ApplianceSetupService
-
-    warmed = []
-    config: dict[str, object] = {"model": "gemini-live-1"}
-    service = SimpleNamespace(
-        runtime_root=tmp_path, codex_auth_file=tmp_path / "fake", dry_run_apply=False,
-        _load_state=lambda: {"realtime_voice": config},
-        _realtime_hub=SimpleNamespace(warm_standby_async=lambda *args, **kw: warmed.append(kw)),
-    )
-    prepare = ApplianceSetupService.prepare_voice_standby
-    service.codex_auth_file.touch()
-    prepare(service)
-    config.update(model="gpt-realtime-2.1", allow_paid_audio_api=True)
-    prepare(service)
-    config.clear()
-    service.dry_run_apply = True
-    prepare(service)
-    assert not warmed
-    service.dry_run_apply = False
-    prepare(service)
-    assert warmed == [{"target_count": 1}]
 
 
 def test_failed_warmup_allows_a_cold_start_within_original_budget(call, monkeypatch):

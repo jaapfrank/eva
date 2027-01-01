@@ -251,6 +251,7 @@ def test_task_preview_defers_a_new_connection_until_the_current_answer_is_known(
         result = submit_voice_turn(service, body)
     monkeypatch.setattr(ds._Output, "run", lambda *_: ds._CAPACITY.release())
     stream = speak(service, dict(body, speech_for=body["turn_id"], text=result["text"]))
+    assert isinstance(stream, StreamingResponse)
     assert stream.headers["X-Eva-Buffered-Audio"] == "0"
     assert turns.reader.text == "Nieuwe stand."
 

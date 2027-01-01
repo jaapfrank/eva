@@ -194,7 +194,11 @@ def test_verified_light_turns(database, device, tmp_path, empty_first, caplog):
         ]
         assert len(failures) == int(empty_first)
         if empty_first:
-            assert "UnexpectedModelBehavior" in failures[0]
+            from pydantic_ai import exceptions
+            chain = json.loads(failures[0].split(" ", 1)[1])["exception_chain"]
+            # Recent versions report the specific OutputRetriesExceeded subclass.
+            assert chain[0] == "ConversationModelError"
+            assert issubclass(getattr(exceptions, chain[1]), exceptions.UnexpectedModelBehavior)
     print(
         "verified turns",
         len(times),

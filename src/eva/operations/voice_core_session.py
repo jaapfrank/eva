@@ -241,7 +241,7 @@ def _validated_input(service, payload: Mapping[str, Any]):
     call, turns = microphone(service._realtime_hub, payload)
     turn_id = payload.get("turn_id")
     words = payload.get("transcript")
-    if not native_text().voice_input_valid(turn_id, words):
+    if not isinstance(words, str) or not native_text().voice_input_valid(turn_id, words):
         raise InactiveTurn()
     require_live_microphone(service, call)
     return call, turns, turn_id, words

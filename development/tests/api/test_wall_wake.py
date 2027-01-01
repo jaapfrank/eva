@@ -36,6 +36,24 @@ def display(tmp_path):
         yield client, service
 
 
+def test_wall_standby_uses_the_selected_transport_only(display):
+    _, service = display
+    config: dict[str, object] = {"model": "gemini-live-1"}
+    service._load_state = Mock(return_value={"realtime_voice": config})
+    service.codex_auth_file.parent.mkdir(parents=True, exist_ok=True)
+    service.codex_auth_file.touch()
+    service.prepare_voice_standby()
+    config.update(model="gpt-realtime-2.1", allow_paid_audio_api=True)
+    service.prepare_voice_standby()
+    config.clear()
+    service.dry_run_apply = True
+    service.prepare_voice_standby()
+    service._realtime_hub.warm_standby_async.assert_not_called()
+    service.dry_run_apply = False
+    service.prepare_voice_standby()
+    service._realtime_hub.warm_standby_async.assert_called_once()
+
+
 def test_standby_is_paired_and_cannot_start_a_call_or_change_speaker(display):
     client, service = display
     path = "/internal/v1/appliance/living/realtime/standby"

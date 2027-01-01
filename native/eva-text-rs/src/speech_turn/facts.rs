@@ -63,7 +63,7 @@ static CLOCK: LazyLock<Regex> = LazyLock::new(|| {
 const INDOOR_PREFIX: &str = r"(?:(?:hoe warm|hoe koud|hoe ?veel graden) (?:is het|het is)|(?:(?:wat|hoe hoog) is (?:nu )?)?(?:de )?(?:temperatuur|(?P<humidity>luchtvochtigheid))) (?:(?:nu|op dit moment|hier) )?(?:in|op) (?:de |het )?";
 static INDOOR: LazyLock<Regex> = LazyLock::new(|| {
     full(&format!(
-        r"{INDOOR_PREFIX}(?P<room>[\p{L}\p{N}]+(?:[ -][\p{L}\p{N}]+){{0,3}}?)(?: nu| op dit moment)?"
+        r"{INDOOR_PREFIX}(?P<room>[\p{{L}}\p{{N}}]+(?:[ -][\p{{L}}\p{{N}}]+){{0,3}}?)(?: nu| op dit moment)?"
     ))
 });
 const WHEN_PATTERN: &str = r"\b(?:(?:voor|op) )?(maandag|dinsdag|woensdag|donderdag|vrijdag|zaterdag|zondag|gisteren|vandaag|morgen|overmorgen|nu|op dit moment|dan)\b";

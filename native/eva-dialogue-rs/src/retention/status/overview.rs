@@ -89,7 +89,7 @@ fn retention_timeline<'p>(
         &first,
         "memory_queued",
         "active",
-        &0.into_pyobject(py)?.into_any(),
+        &0_i32.into_pyobject(py)?.into_any(),
         &none,
     )?;
     let records = if closed.is_empty() {

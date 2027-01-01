@@ -234,6 +234,7 @@ def test_light_command_preserves_accents_active_turn_and_binding():
     t = turn(text=text, principal="tester")
     assert house_lights.light_request(text) == house_lights.LightRequest("off", False, "logé")
     call = house_lights.light_call(t, SMART_HOME_LIVE.name)
+    assert call is not None
     assert call.arguments == {"state": "off", "target": "logé", "operation": "control_lights"}
     assert call.call_id == "eva_lights_" + sha256((t.message_id + "\n" + text).encode()).hexdigest()[:32]
     base = dict(audience=t.audience, conversation_id=t.conversation_id, text=text, message_id=t.message_id)

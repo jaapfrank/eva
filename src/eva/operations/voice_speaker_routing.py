@@ -700,7 +700,8 @@ def live_codex_reply(service, call, clean, prepare, *, timeout):
             reply = None
             if gated and audience == "owner" and on_device and not visual:
                 # A local task miss resubmits the same ID with the final transcript.
-                named = (getattr(turns, "server_pcm", False) and not speaker_turn.startswith(f"{sid}:local_")
+                named = (getattr(turns, "server_pcm", False) and speaker_turn
+                         and not speaker_turn.startswith(f"{sid}:local_")
                          and native_text().named_task_topic(heard))
                 verify()
                 try:
