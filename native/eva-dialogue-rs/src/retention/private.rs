@@ -102,7 +102,7 @@ fn resolve<'p>(
     query: &Obj<'p>,
     refs: &[Ref],
     learning: &Learning<'p>,
-) -> PyResult<(Sources<'p>, Obj<'p>)> {
+) -> PyResult<(Sources<'p>, Obj<'p>, Obj<'p>)> {
     let py = query.py();
     let api = py.import(HS)?;
     let feedback = py.import("eva.application.preference_feedback")?;
@@ -150,11 +150,11 @@ fn resolve<'p>(
         available.insert(key, row);
     }
     let hint = if bundled {
-        feedback.call_method1("preference_hint", (query, resolved.getattr("exchanges")?, principals))?
+        feedback.call_method1("preference_hint", (query, resolved.getattr("exchanges")?, &principals))?
     } else {
         py.None().into_bound(py)
     };
-    Ok((available, hint))
+    Ok((available, hint, principals))
 }
 fn updated<'p>(item: &Obj<'p>, fields: &Bound<'p, PyDict>) -> PyResult<Obj<'p>> {
     let kwargs = PyDict::new(item.py());
@@ -166,6 +166,7 @@ pub(super) fn current_sources<'p>(
     owner: &Obj<'p>,
     query: &Obj<'p>,
     memory: &Obj<'p>,
+    checked: &mut Option<Obj<'p>>,
 ) -> PyResult<(Obj<'p>, Bound<'p, PyTuple>, Obj<'p>)> {
     let api = py.import(HS)?;
     let human = py.import(HUMAN)?;
@@ -224,8 +225,10 @@ pub(super) fn current_sources<'p>(
     let mut hint = py.None().into_bound(py);
     if private && !owner.getattr("_private_source_resolver")?.is_none() {
         match resolve(owner, query, &refs, &learning) {
-            Ok(found) => {
-                (sources, hint) = found;
+            Ok((rows, preference, principals)) => {
+                sources = rows;
+                hint = preference;
+                *checked = Some(principals);
                 resolved = true;
             }
             Err(e) if e.is_instance_of::<pyo3::exceptions::PyException>(py) => {
