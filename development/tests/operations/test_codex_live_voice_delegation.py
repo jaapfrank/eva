@@ -802,3 +802,64 @@ def test_home_read_needs_the_current_bound_owner(service, monkeypatch, guest):
         assert answer == "Meetwaarde"
         read.assert_called_once_with("Hoe warm is het in huis?")
         service._try_core_conversation_turn.assert_not_called()
+
+
+@pytest.mark.parametrize("event", [
+    "hit", "miss", "guest", "visual", "no_pcm", "compound", "local_miss", "shield", "shield_on_miss", "new_probe", "lease_lost",
+])
+def test_named_task_only_uses_the_current_owner_and_rechecks_before_delivery(service, monkeypatch, event):
+    from dataclasses import replace
+    from threading import Lock
+    from types import SimpleNamespace
+    from eva.operations import voice_core_session
+    from eva.operations.appliance_core_reply import PrivateTask
+
+    revoked = Event()
+
+    def lease():
+        if revoked.is_set():
+            raise RuntimeError("lease lost")
+
+    call = start(service)
+    tid = "local_1" if event == "local_miss" else "v3_1"
+    call = replace(call, speaker_turn=f"{call.session_id}:{tid}", show_on_wall=event == "visual", _check_live=lease)
+    turns = SimpleNamespace(server_audio=True, server_pcm=event != "no_pcm", surface="", current=tid, lock=Lock())
+    call.extensions["core_turns"] = turns
+    service.shield = event == "guest"
+    assert routing.record_live_speaker_match(service, {
+        "status": "household_voice_candidate", "member_id": "owner-test", "display_name": "Test",
+        "similarity_pct": 89,
+    }, client_id="wall", started_at=monotonic(), speaker_turn=call.speaker_turn)
+    build = Mock(wraps=routing.sanitize_speaker_display_name)
+    monkeypatch.setattr(routing, "sanitize_speaker_display_name", build)
+    monkeypatch.setattr(routing._SPEAKER_CHANGED, "wait", lambda *_: pytest.fail("unexpected speaker wait"))
+    home = Mock(return_value=None)
+    monkeypatch.setattr(service._fastpath, "verified_home_read", home)
+
+    def read(owner, prompt):
+        assert owner is service and prompt.endswith(question)
+        if event in {"shield", "shield_on_miss"}:
+            service.shield = True
+        if event == "new_probe":
+            routing.begin_speaker_probe(service)
+        if event == "lease_lost":
+            revoked.set()
+        return None if event in {"miss", "shield_on_miss"} else PrivateTask("Taakresultaat.")
+
+    lookup = Mock(side_effect=read)
+    monkeypatch.setattr(voice_core_session, "read_spoken_task", lookup)
+    question = "Is de plattegrond gelukt?"
+    if event == "compound":
+        question += " En zet de lamp aan."
+    answer = delegate(service, call, question)
+    assert build.call_count == (0 if event == "guest" else 1)
+    assert lookup.call_count == int(event not in {"guest", "visual", "no_pcm", "compound", "local_miss"})
+    assert home.call_count == int(event in {"no_pcm", "compound", "local_miss"})
+    if event == "hit":
+        assert isinstance(answer, PrivateTask) and answer == "Taakresultaat."
+    else:
+        assert "Taakresultaat" not in answer
+    if event in {"miss", "guest", "visual", "no_pcm", "compound", "local_miss"}:
+        service._try_core_conversation_turn.assert_called_once()
+    else:
+        service._try_core_conversation_turn.assert_not_called()

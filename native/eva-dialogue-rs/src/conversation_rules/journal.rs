@@ -291,6 +291,9 @@ pub(super) fn conversation_recent<'p>(
             "occurred_at",
             row.getattr("occurred_at")?.call_method1("strftime", ("%Y-%m-%dT%H:%M:%SZ",))?,
         )?;
+        if reply && matches!(get(&d, "provider")?.extract::<&str>(), Ok("core:public-computation" | "eva:direct-command")) {
+            kw.set_item("local_answer", true)?;
+        }
         kw.set_item("playback_status", py.None())?;
         if household && reply {
             kw.set_item("playback_status", "unconfirmed")?;

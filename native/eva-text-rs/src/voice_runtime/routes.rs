@@ -269,6 +269,16 @@ fn voice_similarity(data: &Dict<'_>) -> i32 {
 }
 
 #[pyfunction]
+fn voice_audience_valid(speaker: &str, mode: &str, member: bool) -> bool {
+    !speaker.is_empty()
+        && match mode {
+            "owner" => speaker == "owner" || speaker.starts_with("owner-"),
+            "household_member" => member,
+            _ => false,
+        }
+}
+
+#[pyfunction]
 fn voice_prompt(
     fresh: &str,
     speaker: &str,
@@ -277,13 +287,7 @@ fn voice_prompt(
     name: &str,
     score: i32,
 ) -> Option<String> {
-    if speaker.is_empty()
-        || !match mode {
-            "owner" => speaker == "owner" || speaker.starts_with("owner-"),
-            "household_member" => member,
-            _ => false,
-        }
-    {
+    if !voice_audience_valid(speaker, mode, member) {
         return None;
     }
     Some(if name.is_empty() {
@@ -305,6 +309,7 @@ fn voice_surface_prompt(prompt: &str, heard: &str, surface: &str, visual: bool) 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(voice_monitor, m)?)?;
     m.add_function(wrap_pyfunction!(voice_similarity, m)?)?;
+    m.add_function(wrap_pyfunction!(voice_audience_valid, m)?)?;
     m.add_function(wrap_pyfunction!(voice_prompt, m)?)?;
     m.add_function(wrap_pyfunction!(voice_surface_prompt, m)?)?;
 

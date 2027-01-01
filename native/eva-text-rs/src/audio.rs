@@ -102,6 +102,7 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("WYOMING_VERSION", 1)?;
     m.add("SPEECH_PCM_VERSION", 1)?;
     m.add_function(wrap_pyfunction!(pcm_peak, m)?)?;
+    m.add_function(wrap_pyfunction!(pcm_task_chunk, m)?)?;
     m.add_function(wrap_pyfunction!(pcm_wake, m)?)?;
     m.add_function(wrap_pyfunction!(pcm_edges, m)?)?;
     m.add_function(wrap_pyfunction!(pcm_level, m)?)?;
@@ -117,6 +118,27 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
 mod speech_pcm;
 use pyo3::types::PyByteArray;
 type Bytes<'py> = Bound<'py, PyBytes>;
+
+// The local recognizer only needs the length of the final quiet suffix.
+// Earlier frames cannot affect it once the first voiced frame is reached.
+#[pyfunction]
+fn pcm_task_chunk<'p>(py: Python<'p>, encoded: &str, offset: usize) -> PyResult<(Bytes<'p>, usize)> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    const FRAME: usize = 640;
+    if encoded.is_empty() || encoded.len() > 170668 || offset > 64000 || offset % 320 != 0 {
+        return Err(audio_format_error());
+    }
+    let raw = STANDARD.decode(encoded).map_err(|_| audio_format_error())?;
+    if raw.is_empty() || raw.len() % FRAME != 0 || offset + raw.len() / 2 > 64000 {
+        return Err(audio_format_error());
+    }
+    let quiet = raw.rchunks_exact(FRAME).take_while(|frame| {
+        let energy: i64 = frame.chunks_exact(2)
+            .map(|pair| i64::from(i16::from_le_bytes([pair[0], pair[1]])).pow(2)).sum();
+        energy <= 33 * 33 * 320
+    }).count() * 320;
+    Ok((PyBytes::new(py, &raw), quiet))
+}
 
 #[pyfunction]
 pub(super) fn pcm_peak(py: Python<'_>, raw: &[u8]) -> u16 {

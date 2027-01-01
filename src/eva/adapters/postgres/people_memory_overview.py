@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-import hashlib
 import re
-from uuid import NAMESPACE_URL, UUID, uuid5
+from uuid import UUID
 
 import sqlalchemy as sa
 from sqlalchemy.dialects.postgresql import distinct_on
@@ -16,7 +15,7 @@ from sqlalchemy.dialects.postgresql import distinct_on
 from sqlalchemy.engine import Engine
 
 from eva.adapters.postgres.memory_outbox import (
-    PostgresMemoryOutbox, memory_event_parts, memory_retain_records,
+    memory_event_parts, _parse_utc_second_text,
     conversation_memory_document_from_outbox_data,
 )
 from eva.adapters.postgres.operational_timeline import (
@@ -58,20 +57,7 @@ from eva.contracts.canonical_json import canonical_sha256
 
 def private_history_window(query: str) -> tuple[str, dict[str, str]]:
     """Parse local calendar bounds without changing ordinary lexical searches."""
-    words, bounds = [], {}
-    for token in query.split():
-        key, _, date = token.partition(":")
-        if key not in {"since", "before"} or ":" not in token:
-            words.append(token)
-            continue
-        if key in bounds or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", date):
-            raise ValueError("Invalid history date filter")
-        zone = configured_timezone()
-        midnight = datetime.strptime(date, "%Y-%m-%d").replace(tzinfo=zone)
-        bounds[key] = midnight.astimezone(UTC).isoformat().replace("+00:00", "Z")
-    if not words or ("since" in bounds and "before" in bounds and bounds["since"] >= bounds["before"]):
-        raise ValueError("Invalid history window or missing search text")
-    return " ".join(words), bounds
+    return memory_engine().retention_history_window(query)
 
 
 def require_private_owner_binding(
@@ -141,21 +127,7 @@ class PostgresOwnerMemorySources:
 
     def current_day_documents(self, references, *, now):
         """Recheck up to three exact sources together, in the caller's order."""
-        if not isinstance(references, tuple) or not 1 <= len(references) <= 3:
-            raise ValueError("recent private exchange limit is invalid")
-        for ref in references:
-            self._check_reference(ref)
-        keys = tuple(dict.fromkeys(references))
-        rows = self._read(now=now, limit=len(keys), _day_references=keys, _recent_private_exchanges=True)
-        if not isinstance(rows, tuple):
-            raise PeopleMemoryOverviewError("private day source response is invalid")
-        matching = {}
-        for pair in rows:
-            if not isinstance(pair, tuple) or len(pair) != 2 or not isinstance(pair[0], ConversationMemoryDocument):
-                raise PeopleMemoryOverviewError("private day source document is invalid")
-            doc = pair[0]
-            matching[(doc.principal_id, doc.source_ref, doc.evidence_ref)] = doc
-        return tuple(matching.get(ref) for ref in references)
+        return memory_engine().retention_current_day(self, references, now)
 
     def owner_identity(self, *, now):
         """Only the configured person; never enumerate another person's profile."""
@@ -226,6 +198,33 @@ class PostgresOwnerMemorySources:
         return self._read(now=now, limit=limit, context_conversations=channels,
                           context_voice=True, history_query=query_text)
 
+    def _authorize_sources(self, conn, now: datetime, *, scope_only: bool = False):
+        # The canonical dashboard authority and the conversation store have
+        # distinct namespaces. Both scopes must be installed on this connection.
+        if now.tzinfo is None or now.utcoffset() != timedelta(0) or now.microsecond:
+            raise ValueError("memory source time must be whole-second UTC")
+        PostgresOperationalTimeline(self._engine, self._authority_scope)._scope(conn)
+        authority = require_private_owner_binding(
+            conn, scope=self._authority_scope, owner=self._owner, binding=self._binding, now=now,
+        )
+        if (authority.provider_id, authority.channel_id) not in {
+            ("telegram", "private"), ("eva-dashboard", "owner-local"),
+        }:
+            raise PeopleMemoryOverviewError("owner bridge provider is not verified")
+        alias = None if self._bindings is None else self._bindings.private_bridge_principal(
+            principal_id=str(self._owner), principal_binding_id=self._binding)
+        if not scope_only:
+            PostgresOperationalTimeline(self._engine, self._scope)._scope(conn)
+        owners = [str(self._owner)] + ([alias] if alias else [])
+        return authority, alias, owners, None, {}
+
+    @contextmanager
+    def _source_snapshot(self, now: datetime):
+        # The proof and compacted-source lookups die with this read transaction.
+        with self._engine.connect().execution_options(isolation_level="REPEATABLE READ") as conn, conn.begin():
+            conn.exec_driver_sql("SET TRANSACTION READ ONLY")
+            yield conn, self._authorize_sources(conn, now)
+
     def selected_private_sources(
         self, query: RecallCurrentFacts,
         selected_refs: tuple[tuple[str, str, str], ...], *, now: datetime,
@@ -244,28 +243,34 @@ class PostgresOwnerMemorySources:
         if refs is None:
             return ()
         binding = query.scope.get("observation_binding_sha256")
-        selected = (() if not refs else self._read(now=now, limit=3, selected_refs=refs,
-            selected_query=query, _follow_learning_revisions=follow_revisions))
-        if not follow_revisions or binding is not None:
-            return selected
-        # Typed learning is already retained in this scoped outbox. It must not
-        # depend on Hindsight selecting an extracted or consolidated fact first.
-        recent = self._read(now=now, limit=MAX_LEARNING_RECORDS, selected_refs=(),
-            selected_query=query, _recent_learning=True)
-        seen = {(item["principal_id"], item["source_ref"], item["evidence_ref"]) for item in selected}
-        return selected + tuple(item for item in recent if
-            (item["principal_id"], item["source_ref"], item["evidence_ref"]) not in seen)
+        include_learning = follow_revisions and binding is None
+        if not refs and not include_learning:
+            return ()
+        # Resolve selected ingresses and their corrections from the same
+        # database state, with one owner proof and one erasure boundary.
+        with self._source_snapshot(now) as (conn, auth):
+            selected = (() if not refs else self._read(
+                now=now, limit=3, selected_refs=refs, selected_query=query,
+                _follow_learning_revisions=follow_revisions, _connection=conn, _verified_auth=auth))
+            # Typed learning must not depend on semantic recall selecting a fact.
+            recent = ()
+            if include_learning:
+                recent = self._read(now=now, limit=MAX_LEARNING_RECORDS, selected_refs=(),
+                    selected_query=query, _recent_learning=True, _connection=conn, _verified_auth=auth)
+        return memory_engine().retention_selected_sources(refs, selected, recent)
 
     def require_learning_query(self, query: RecallCurrentFacts, *, now: datetime) -> None:
         """Authorize a current private learning write without inventing a source."""
+        self._require_learning_scope(query)
+        # Recheck the current owner and bridge without selecting an ingress.
+        self._read(now=now, limit=1, selected_refs=(), selected_query=query)
+
+    def _require_learning_scope(self, query: RecallCurrentFacts) -> None:
         owner = str(self._owner)
         alias = None if self._bindings is None else self._bindings.private_bridge_principal(
             principal_id=owner, principal_binding_id=self._binding)
         if memory_engine().retention_references(self, query, (), owner, alias, True) is None:
             raise PeopleMemoryOverviewError("learning private source scope differs")
-        # An empty selection still performs the same current owner/bridge checks
-        # in the read-only snapshot; it never adopts a nearby memory source.
-        self._read(now=now, limit=1, selected_refs=(), selected_query=query)
 
     def learning_source(self, query: RecallCurrentFacts, source_ref: str,
                         evidence_ref: str, *, now: datetime,
@@ -276,10 +281,7 @@ class PostgresOwnerMemorySources:
         sources = self.selected_private_sources(
             query, ((query.principal_id, source_ref, evidence_ref),), now=now,
             follow_revisions=follow_revisions)
-        matching = [item for item in sources if
-            (item["principal_id"], item["source_ref"], item["evidence_ref"])
-            == (query.principal_id, source_ref, evidence_ref)]
-        return None if len(matching) != 1 else matching[0].get("learning_context")
+        return memory_engine().retention_learning_source(sources, (query.principal_id, source_ref, evidence_ref))
 
     def _learning_context(self, connection, query: RecallCurrentFacts, *,
                           principal_id: str, source_ref: str, evidence_ref: str,
@@ -442,30 +444,11 @@ class PostgresOwnerMemorySources:
             with (conn.begin() if _connection is None else nullcontext()):
                 if _connection is None:
                     conn.exec_driver_sql("SET TRANSACTION READ ONLY")
-                if _connection is not None and _verified_auth is not None:
-                    authority, alias, owners, reference_ids, compacted_sources = _verified_auth
-                else:
-                    # Local dashboard authority and conversation storage have distinct
-                    # namespaces on an existing installation. Never infer one from the other.
-                    PostgresOperationalTimeline(self._engine, self._authority_scope)._scope(conn)
-                    authority = require_private_owner_binding(
-                        conn, scope=self._authority_scope, owner=self._owner,
-                        binding=self._binding, now=now,
-                    )
-                    alias = None if self._bindings is None else self._bindings.private_bridge_principal(
-                        principal_id=str(self._owner), principal_binding_id=self._binding
-                    )
-                    if (authority.provider_id, authority.channel_id) not in {
-                        ("telegram", "private"), ("eva-dashboard", "owner-local"),
-                    }:
-                        raise PeopleMemoryOverviewError("owner bridge provider is not verified")
-                    owners = [str(self._owner)] + ([alias] if alias else [])
-                    reference_ids = None
-                    compacted_sources = {}
-                    _verified_auth = (authority, alias, owners, reference_ids, compacted_sources)
-                # A scope-only learning check has verified the current owner,
-                # channel and bridge. There is no source or ingress to fetch.
-                if selected_refs == () and selected_query is not None and not _recent_learning:
+                scope_only = selected_refs == () and selected_query is not None and not _recent_learning
+                if _connection is None or _verified_auth is None:
+                    _verified_auth = self._authorize_sources(conn, now, scope_only=scope_only)
+                authority, alias, owners, reference_ids, compacted_sources = _verified_auth
+                if scope_only:
                     return ()
                 private = sa.or_(
                     sa.and_(audience["kind"].astext == "private_person",
@@ -666,8 +649,6 @@ class PostgresOwnerMemorySources:
                     query = query.where(e.event_id == UUID(source_id))
                 if cursor:
                     query = query.where(sa.tuple_(e.occurred_at, e.event_id) < cursor)
-                if _connection is None or _verified_auth is None:
-                    PostgresOperationalTimeline(self._engine, self._scope)._scope(conn)
                 if _recent_learning:
                     from eva.application.human_understanding import CONTENT_PREFIX
 
@@ -803,12 +784,8 @@ class PostgresOwnerMemorySources:
                          if compacted else doc.content[:2048]),
                         not compacted and len(doc.content) > 2048,
                         state, "compacted" if compacted else "available"))
-                if _recent_learning:
-                    return tuple(sources)
                 if selected_refs is not None:
-                    order = {key: index for index, key in enumerate(dict.fromkeys(
-                        (ref[0], ref[1]) for ref in selected_refs))}
-                    return tuple(sorted(sources, key=lambda item: order[(item["principal_id"], item["source_ref"])]))
+                    return tuple(sources)
                 if _recent_private_exchanges and _reference_lookup is not None:
                     return None
                 if history_query is not None or _recent_private_exchanges:
@@ -840,12 +817,10 @@ class _ErasedMemoryStatusSource:
 
 
 def _memory_status_timestamp(value: object) -> datetime:
-    if not isinstance(value, str):
-        raise PeopleMemoryOverviewError("memory status timestamp is malformed")
     try:
-        result = datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
-    except ValueError as error:
-        raise PeopleMemoryOverviewError("memory status timestamp is malformed") from error
+        result = _parse_utc_second_text(value, "memory status timestamp is malformed")
+    except RuntimeError as error:
+        raise PeopleMemoryOverviewError(str(error)) from error
     if result.strftime("%Y-%m-%dT%H:%M:%SZ") != value:
         raise PeopleMemoryOverviewError("memory status timestamp is not canonical")
     return result
@@ -939,27 +914,6 @@ class PostgresPeopleMemoryOverview:
     def _event_data(event: TimelineEvent) -> dict[str, object]:
         return memory_event_parts(event, PeopleMemoryOverviewError, "people and memory")[1]
 
-    @staticmethod
-    def _require_event_state(
-        event: TimelineEvent,
-        *,
-        phase: str,
-        status: str,
-        retry_count: int,
-        last_error_fingerprint: str | None = None,
-    ) -> None:
-        checkpoint = event.payload["checkpoint"]
-        if not isinstance(checkpoint, dict) or (
-            checkpoint.get("phase") != phase
-            or checkpoint.get("status") != status
-            or checkpoint.get("retry_count") != retry_count
-            or checkpoint.get("last_error_fingerprint")
-            != last_error_fingerprint
-        ):
-            raise PeopleMemoryOverviewError(
-                "people and memory event state is malformed"
-            )
-
     def _safe_dynamic_account(self) -> DynamicAccountState:
         try:
             return memory_engine().retention_dynamic(
@@ -1042,55 +996,10 @@ class PostgresPeopleMemoryOverview:
             ):
                 return self.__dict__["_last_memory_flow_result"]
             threads = self._timeline.iter_threads(thread_prefix="memory-retain:")
-            observed: set[MemoryFlowState] = set()
-            # Retain only the newest proof for each thread. A large archive must
-            # never create an unbounded cache during the first overview scan.
-            cache: dict[str, tuple[object, MemoryFlowState]] = self.__dict__.setdefault(
-                "_validated_retain_cache", {}
-            )
-            for state, events in threads:
-                cached = cache.get(state.thread_id)
-                cache_key = None
-                if len(events) <= 32 and (cached is not None or len(cache) < 8192):
-                    cache_key = (state, tuple(
-                        (item.event_id, item.sequence, item.checkpoint_id, item.operation_id,
-                         item.event_type, item.payload_sha256, item.occurred_at)
-                        for item in events
-                    ))
-                    if cached is not None and cached[0] == cache_key:
-                        observed.add(cached[1])
-                        continue
-                try:
-                    flow = self._validate_memory_timeline(state, events)
-                except PeopleMemoryOverviewError as error:
-                    isolated = self._isolated_historical_chronology(state, events)
-                    if isolated is None:
-                        if self._bound_reconciled_history(state, events):
-                            return "unavailable", "historical_reconciled_attention"
-                        if str(error) in {
-                            "memory retention attempt is out of order",
-                            "memory retention success is out of order",
-                            "memory retention terminal state is out of order",
-                            "erased memory source is not terminal",
-                        }:
-                            return "unavailable", "historical_protocol_attention"
-                        raise
-                    flow = isolated
-                if cache_key is not None:
-                    cache[state.thread_id] = (cache_key, flow)
-                observed.add(flow)
-            priorities: tuple[MemoryFlowState, ...] = (
-                "needs_help",
-                "retrying",
-                "processing",
-                "up_to_date",
-            )
-            primary: MemoryFlowState = "no_signals"
-            for priority in priorities:
-                if priority in observed:
-                    primary = priority
-                    break
-            result = (primary, None)
+            cache = self.__dict__.setdefault("_validated_retain_cache", {})
+            result = memory_engine().retention_flow(self, threads, cache)
+            if result[1] is not None:
+                return result
             if storage_digest is not None:
                 self.__dict__["_last_memory_flow_digest"] = storage_digest
                 self.__dict__["_last_memory_flow_result"] = result
@@ -1101,9 +1010,6 @@ class PostgresPeopleMemoryOverview:
             return "unavailable", None
         except Exception:
             return "unavailable", None
-
-    def _validate_closed_reconciliation(self, document, source_hash, events) -> None:
-        memory_engine().retention_closed(self, document, source_hash, events)
 
     def _isolated_historical_chronology(
         self, state: CheckpointState, events: tuple[TimelineEvent, ...]
@@ -1119,18 +1025,7 @@ class PostgresPeopleMemoryOverview:
         if len(events) < 2 or events[-1].event_type != "MEMORY_RETAIN_RESULT_RECONCILED":
             return False
         try:
-            for event in events:
-                self._event_data(event)
-            document = conversation_memory_document_from_outbox_data(self._event_data(events[0]))
-            digest = (document.content_compaction.content_sha256 if isinstance(document, CompactedPrivateMemorySource)
-                      else hashlib.sha256(document.content.encode()).hexdigest())
-            operation_id = str(uuid5(NAMESPACE_URL, document.document_id))
-            if (events[0].event_type != "MEMORY_RETAIN_QUEUED"
-                    or document.tenant_id != self._tenant_id or document.installation_id != self._installation_id
-                    or state.thread_id != PostgresMemoryOutbox._thread_id(document.document_id)
-                    or any(event.operation_id != operation_id for event in events)):
-                return False
-            self._validate_closed_reconciliation(document, digest, events)
+            memory_engine().retention_timeline(self, state, events, True)
             return True
         except Exception:
             return False
@@ -1138,84 +1033,14 @@ class PostgresPeopleMemoryOverview:
     def _validate_memory_timeline(
         self, state: CheckpointState, events: tuple[TimelineEvent, ...]
     ) -> MemoryFlowState:
-        first = events[0]
-        queued_data = self._event_data(first)
-        erasure = queued_data.get("content_erasure")
-        if erasure is not None and not isinstance(erasure, dict):
-            raise PeopleMemoryOverviewError("erased memory source proof differs")
-        document = (_erased_memory_status_source(queued_data) if erasure is not None
-                    else conversation_memory_document_from_outbox_data(queued_data))
-        source_content_sha256 = (None if isinstance(document, _ErasedMemoryStatusSource) else
-            document.content_compaction.content_sha256
-            if isinstance(document, CompactedPrivateMemorySource)
-            else hashlib.sha256(document.content.encode()).hexdigest())
-        source_payload_sha256 = (None if isinstance(document, _ErasedMemoryStatusSource) else
-            document.content_compaction.source_payload_sha256
-            if isinstance(document, CompactedPrivateMemorySource) else canonical_sha256(queued_data))
-        operation_id = str(uuid5(NAMESPACE_URL, document.document_id))
-        if (
-            first.event_type != "MEMORY_RETAIN_QUEUED"
-            or document.tenant_id != self._tenant_id
-            or document.installation_id != self._installation_id
-            or state.thread_id
-            != f"memory-retain:{hashlib.sha256(document.document_id.encode()).hexdigest()}"
-            or any(event.operation_id != operation_id for event in events)
-        ):
-            raise PeopleMemoryOverviewError("memory retention admission is malformed")
-        self._require_event_state(
-            first, phase="memory_queued", status="active", retry_count=0
-        )
-
-        # Reuse the outbox proof validator. Unlike the repair tool, the live
-        # overview may never accept an ordering defect as evidence of success.
-        has_closed = any(event.event_type == "MEMORY_RETAIN_RESULT_RECONCILED" for event in events)
-        records = memory_retain_records(events, queued_data) if has_closed else []
-        erased_at = _memory_status_timestamp(erasure["erased_at"]) if erasure is not None else None
-        try:
-            proof = memory_engine().memory_prefix(
-                self._timeline, events, first.payload["checkpoint"], records,
-                document.document_id, document.principal_id, document.audience, document.retention_mode,
-                source_content_sha256, source_payload_sha256, erased_at, erasure,
-                status_view=True,
-            )
-        except RuntimeError as error:
-            raise PeopleMemoryOverviewError(str(error)) from error
-        if proof["defect_code"] is not None:
-            detail = {
-                "attempt_out_of_order": "memory retention attempt is out of order",
-                "success_out_of_order": "memory retention success is out of order",
-                "terminal_state_out_of_order": "memory retention terminal state is out of order",
-                "erased_not_terminal": "erased memory source is not terminal",
-            }.get(proof["defect_code"], "people and memory timeline time moved backwards")
-            raise PeopleMemoryOverviewError(detail)
-        if erasure is not None:
-            if state.status != "completed":
-                raise PeopleMemoryOverviewError("erased memory source is not terminal")
-            if has_closed and isinstance(document, CompactedPrivateMemorySource):
-                # The original queue hash is still verifiable for a compacted source.
-                for index, event in enumerate(events):
-                    if event.event_type == "MEMORY_RETAIN_RESULT_RECONCILED":
-                        self._validate_closed_reconciliation(document, source_content_sha256, events[:index + 1])
-            return "no_signals"
-        if proof["terminal_disposition"] in {"retained", "not_selected"}:
-            return "up_to_date"
-        if proof["terminal_disposition"] == "needs_help":
-            return "needs_help"
-        return "retrying" if events[-1].event_type == "MEMORY_RETAIN_RETRY_SCHEDULED" else "processing"
+        return memory_engine().retention_timeline(self, state, events, False)
 
     @staticmethod
     def _parse_timestamp(value: object) -> datetime:
-        if not isinstance(value, str):
-            raise PeopleMemoryOverviewError("group consent expiry is malformed")
         try:
-            parsed = datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(
-                tzinfo=UTC
-            )
-        except ValueError as error:
-            raise PeopleMemoryOverviewError(
-                "group consent expiry is malformed"
-            ) from error
-        return parsed
+            return _parse_utc_second_text(value, "group consent expiry is malformed")
+        except RuntimeError as error:
+            raise PeopleMemoryOverviewError(str(error)) from error
 
 
 __all__ = ["PostgresPeopleMemoryOverview"]

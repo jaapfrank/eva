@@ -2707,7 +2707,7 @@
         question.visual=visual;
       }
       if (d.previewComplete) return;
-      if (earlyWall && acknowledged!==id && !question?.visual) {
+      if (earlyWall && acknowledged!==id && !question?.visual && !question?.task) {
         // Start a bounded batch after the opening words. A short
         // command still flushes immediately on handoff.
         if (!d.batch && /\S\s+\S+\s+\S/u.test(d.words)) d.batch=setTimeout(()=>{
@@ -2763,7 +2763,7 @@
       const words=d.words;
       if (words.length>240 || !(earlyWall ? meaningful(words) : /\S\s+\S/u.test(words))) return;
       const current=()=>draft===d && inputId===d.id && !closed && !seen.has(d.id);
-      const handoff=earlyWall && (acknowledged===d.id || !!question?.visual);
+      const handoff=earlyWall && (acknowledged===d.id || !!question?.visual || !!question?.task);
       // Leave one of the twelve previews available for a late handoff.
       if (!current() || d.count>=(earlyWall && !handoff ? 11 : 12)) return;
       // The confirmed handoff must not wait for an outstanding draft.

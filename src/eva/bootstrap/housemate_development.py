@@ -105,8 +105,12 @@ class HousemateDevelopment:
             # Preserve the original query principal/conversation. A bridge must
             # pass the same exact-chat source rule as ordinary private memory.
             private = replace(query, scope={"kind":"private"})
-            reader.require_learning_query(private, now=now)
-            current = self.selections.load(now=now)
+            if (type(self.selections) is PostgresDevelopmentSelection
+                    and type(reader) is PostgresOwnerMemorySources):
+                current = self.selections.load_for_memory(reader, private, now=now)
+            else:
+                reader.require_learning_query(private, now=now)
+                current = self.selections.load(now=now)
             if current is None:
                 return None
             selection = current["selection"]

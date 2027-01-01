@@ -405,7 +405,14 @@ fn run_turn<'py>(
             }
         } else {
             let direct = py.import("eva.application.direct_contact")?;
-            let utterance = direct.call_method1("current_utterance", (&text,))?;
+            let verified = !text.contains(direct.getattr("UNBOUND_TURN")?)?
+                && !authority::guest_turn(turn)?
+                && turn.getattr("audience")?.getattr("principal_id")?.eq(turn.getattr("principal_id")?)?;
+            let utterance = if verified {
+                direct.call_method1("routing_text", (&text,))?
+            } else {
+                direct.call_method1("current_utterance", (&text,))?
+            };
             let (answer, plan): (Obj<'py>, Obj<'py>) = py
                 .import("eva.operations.public_computation")?
                 .call_method1("classify_public", (&utterance,))?
@@ -413,10 +420,7 @@ fn run_turn<'py>(
             if answer.is_truthy()? {
                 if let Some(reply) = public_reply(answer)? { return Ok(reply); }
             } else if utterance.len()? <= 240 || direct.call_method1("screen_frame", (&text,))?.is_truthy()? {
-                let calendar = !text.contains(direct.getattr("UNBOUND_TURN")?)?
-                    && !authority::guest_turn(turn)?
-                    && turn.getattr("audience")?.getattr("principal_id")?.eq(turn.getattr("principal_id")?)?;
-                room_question = Some((utterance, calendar, plan));
+                room_question = Some((utterance, verified, plan));
             }
         }
     }

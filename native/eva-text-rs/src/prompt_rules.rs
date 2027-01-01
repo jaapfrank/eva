@@ -57,6 +57,7 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(knowledge::local::public_knowledge_answer, m)?)?;
     m.add_function(wrap_pyfunction!(knowledge::prompt_knowledge, m)?)?;
     m.add_function(wrap_pyfunction!(knowledge::knowledge_reference, m)?)?;
+    m.add_function(wrap_pyfunction!(knowledge::room_reference, m)?)?;
     m.add_function(wrap_pyfunction!(prompt_context, m)?)?;
     m.add_function(wrap_pyfunction!(memory::prompt_memory, m)?)?;
     m.add_function(wrap_pyfunction!(memory::prompt_recall, m)?)?;
@@ -167,39 +168,45 @@ fn prompt_context(
     let skills = py.import("eva.application.skill_guidance")?;
     let mut lines = Vec::new();
     let mut emitted = HashSet::new();
+    let mut snapshots = HashSet::new();
     let mut devices = Vec::new();
     let mut work = Vec::new();
     for item in context.try_iter()? {
         let line = item?;
         let s = line.extract::<String>()?;
+        let plain = line.is_exact_instance_of::<PyString>();
         let house = s.starts_with(
             "Kies uit actuele Home Assistant-acties op basis van de betekenis van de vraag. ",
         ) && s
             .ends_with("alleen leeg bij aankomende afspraken zonder specifieke periode.");
         let camera = s.starts_with("Je hebt directe live cameratoegang via `send_camera_photo`")
             && s.ends_with("eerst `send_camera_photo` aan te roepen.");
-        if compact {
+        if compact && plain {
             // Provider instructions were assembled before schema selection.
             // Their full text returns on discovery, never discard task state.
-            if (line.is_exact_instance_of::<PyString>() && original.contains("manage_holostage")?
+            if (original.contains("manage_holostage")?
                 && s == "Gebruik voor tv-weergave direct manage_holostage(operation='cast_stage'). Voor actuele standen of andere live gegevens eerst search_public_info(answer_directly=false), daarna in dezelfde beurt cast_stage met animation_effect='cinema_spotlight', title, body_nl en items."
                 && !available.contains("manage_holostage")?)
-                || (s.starts_with(
-                "When ONE outcome requires SEVERAL parallel tasks and schedule_digital_work is available, ",
-            ) && s.ends_with("Never guess IDs.")
-                && !available.contains("schedule_digital_work")?)
-                || (house && !available.contains("control_or_read_smart_home")?)
-                || (camera && !available.contains("send_camera_photo")?)
+                || (s == concat!(
+                    "When ONE outcome requires SEVERAL parallel tasks and schedule_digital_work is available, ",
+                    "use it throughout. Schedule each new input separately with run_at='now', then one ",
+                    "combined task with after_schedule_id set to the returned schedule IDs and run_at null. ",
+                    "For several existing tasks pass their actual work IDs in after_work_id. Never guess IDs."
+                ) && !available.contains("schedule_digital_work")?)
+                // Exact owner and shared forms from smart_home_fast_actions.
+                // Changed provider rules must remain visible, even with the same opening.
+                || (house && !available.contains("control_or_read_smart_home")?
+                    && matches!(sha256_hex(s.as_bytes()).as_str(),
+                        "4e1fae24ceccbbfe8a0251f2abb350c5f496007007200a73fe3fca04b66171b7"
+                        | "5e204715b1466b378662a213fd0f5b5bc7195ca701a6974afdc2f3d6b7d48921"))
             {
                 continue;
             }
         }
-        let summary = if compact
-            && line.is_exact_instance_of::<PyString>()
-            && s.starts_with("Actief Gezinshoofd-profiel voor ")
-        {
+        let summary = if compact && plain && s.starts_with("Actief Gezinshoofd-profiel voor ") {
             digest::family(&s, profile)
         } else if compact
+            && plain
             && s.starts_with(digest::WORK)
             && !available.contains("list_delegated_work")?
             && !available.contains("get_delegated_work")?
@@ -208,6 +215,7 @@ fn prompt_context(
         {
             digest::work(&s)
         } else if compact
+            && plain
             && s.starts_with(digest::OWN)
             && !available.contains("list_own_initiatives")?
             && !available.contains("get_own_initiative_result")?
@@ -215,9 +223,22 @@ fn prompt_context(
             && original.contains("get_own_initiative_result")?
         {
             digest::initiatives(&s)
+        } else if compact
+            && s.starts_with(digest::HISTORY)
+            && (plain || line.get_type().is(
+                &py.import("eva.application.tool_vocabulary")?.getattr("RecentToolHint")?,
+            ))
+        {
+            digest::history(&s)
         } else {
             None
         };
+        if summary.is_some()
+            && (s.starts_with(digest::WORK) || s.starts_with(digest::OWN))
+            && !snapshots.insert(s.clone())
+        {
+            continue;
+        }
         let value = if let Some(ref v) = summary {
             v.as_str()
         } else if compact {

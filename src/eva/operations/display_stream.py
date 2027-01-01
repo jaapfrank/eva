@@ -257,6 +257,12 @@ def prepare(service, call, turns, tid, *, speculative=False, preview=None, words
                 return
         elif tid != turns.current:
             return
+        if words and turns.last_clip and turns.last_clip[1] > time.monotonic():
+            from eva.adapters.local_tokenizer import native_text
+            if native_text().named_task_topic(words):
+                # Defer the connection decision until the authorized result is known.
+                # A changed text, speaker or lease can never use the old recording.
+                return
         # An exact local prediction may skip a connection, never authorize
         # playback. Core still answers and response() rechecks the final text.
         if (scope := _fact_scope(turns)) and _FACTS:

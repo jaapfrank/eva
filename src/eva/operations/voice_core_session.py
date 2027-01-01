@@ -259,7 +259,6 @@ def prepare_voice_audio(service, payload: Mapping[str, Any]) -> dict[str, Any]:
         raise InactiveTurn()
     require_live_microphone(service, call)
     if payload.get("task_audio") is True:
-        from eva.application.direct_contact import NAMED_STATUS
         from eva.operations.wall_task_audio import process
 
         with turns.lock:
@@ -271,7 +270,7 @@ def prepare_voice_audio(service, payload: Mapping[str, Any]) -> dict[str, Any]:
         words = process(service, turns, turn_id, sample, payload.get("offset"), payload.get("final"))
         require_live_microphone(service, call)
         with turns.lock:
-            matched = bool(words and turns.current == previous and NAMED_STATUS.fullmatch(words))
+            matched = bool(words and turns.current == previous and native_text().named_task_topic(words))
             if matched and words:
                 turns.task_match = (turn_id, words, time.monotonic() + 4)
             if turns.last_clip and turns.last_clip[1] <= time.monotonic():
@@ -294,7 +293,7 @@ def prepare_voice_audio(service, payload: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def prepare_voice_turn(service, payload: Mapping[str, Any]) -> dict[str, Any]:
-    """Tentative words can only request a transient public calculation."""
+    """Prepare a silent connection or a public calculation without authorizing playback."""
     from eva.operations.public_computation import preview_public
 
     if payload.get("warm_reader") is True:
@@ -320,7 +319,7 @@ def prepare_voice_turn(service, payload: Mapping[str, Any]) -> dict[str, Any]:
         # Ordinary Realtime dialogue needs no renderer. A handoff is a
         # transport hint only, never permission to speak or run an action.
         if recognized or payload.get("handoff") is True:
-            prepare(service, call, turns, turn_id, speculative=True, preview=text)
+            prepare(service, call, turns, turn_id, speculative=True, preview=text, words=words)
             # No more fragments are needed. A different final answer still
             # replaces any prediction during the independently checked turn.
             return {"turn_id": turn_id, "text": None, "preview_complete": True}
@@ -328,9 +327,21 @@ def prepare_voice_turn(service, payload: Mapping[str, Any]) -> dict[str, Any]:
     return {"turn_id": turn_id, "text": text}
 
 
+def read_spoken_task(service, prompt: str) -> str | None:
+    """One read-only owner lookup for both local and provider transcripts."""
+    from eva.operations.appliance_core_reply import PrivateTask
+    from eva.operations.appliance_maintenance_status import local_work_read
+
+    result = local_work_read(
+        service.core_base_url, service._secrets_dir() / "dashboard-token",
+        "POST", "/internal/v1/dashboard/work/spoken", payload={"text": prompt}, limit=32768,
+    )
+    text = result.get("text") if result else None
+    return PrivateTask(text) if isinstance(text, str) and text.strip() else None
+
+
 def _spoken_task(service, payload):
     """Use a fresh speaker claim and current owner grant for every spoken question."""
-    from eva.operations.appliance_maintenance_status import local_work_read
     from eva.operations.display_speech import authorize
     from eva.operations.voice_speaker_routing import prepare_shared_voice_core_turn, require_live_microphone
     from eva.operations.wall_dashboard import wall_guest
@@ -355,12 +366,8 @@ def _spoken_task(service, payload):
     )
     if audience != "owner" or wall_guest(service, service._load_state()):
         raise InactiveTurn()
-    result = local_work_read(
-        service.core_base_url, service._secrets_dir() / "dashboard-token",
-        "POST", "/internal/v1/dashboard/work/spoken", payload={"text": prompt}, limit=32768,
-    )
-    text = result.get("text") if result else None
-    if not isinstance(text, str) or not text.strip():
+    text = read_spoken_task(service, prompt)
+    if not text:
         # Leave this fresh speaker sample available for the final provider transcript.
         return {"turn_id": tid, "text": None, "task_miss": True}
     require_live_microphone(service, call)
@@ -580,11 +587,9 @@ def negotiate_voice(service, payload: Mapping[str, Any]) -> tuple[bool, dict[str
                                       str(payload.get("client_id") or "")[:128], _reader_delivery())
                 response["display_audio"] = True
                 if payload.get("display_pcm") is True:
-                    from eva.application.direct_contact import wall_status_pattern
-
                     turns.server_pcm = True
                     response["display_pcm"] = True
-                    response["task_status_pattern"] = wall_status_pattern()
+                    response["task_status_pattern"] = native_text().task_status_pattern()
                     if task_audio:
                         turns.task_enabled = True
                         response["task_audio"] = True

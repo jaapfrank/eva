@@ -290,7 +290,9 @@ def finish_speaker_turn(service: Any, session_id: str | None, *, input_id: str |
             _SPEAKER_CHANGED.notify_all()
 
 
-def _sample_unavailable(service: Any, session_id: str | None, *, claim: bool = False, speaker_turn=None) -> str | float | None:
+def _sample_unavailable(
+    service: Any, session_id: str | None, *, claim: bool = False, speaker_turn=None, recheck=False,
+) -> str | float | None:
     """Bound each delegation's wait for input and for verification independently."""
 
     with _SPEAKER_CHANGED:
@@ -326,6 +328,9 @@ def _sample_unavailable(service: Any, session_id: str | None, *, claim: bool = F
                 return latest
             if decision != "wait":
                 return decision
+            if recheck:
+                # A continuation must never wait for a different speaker sample.
+                return "changed_during_lookup"
             # Legacy probes may set their events outside our condition.
             legacy = probe is not None and not hasattr(probe, "probe_started_at")
             _SPEAKER_CHANGED.wait(min(remaining, 0.04) if legacy else remaining)
@@ -394,6 +399,57 @@ def _speaker_access(service, match, *, session: str = "", preview: str | None = 
         )
 
 
+def _speaker_route(service, session_id, speaker_turn, *, claim=False, recheck=False):
+    """Resolve the current participant without rebuilding the spoken prompt."""
+    def guest(reason):
+        if session_id:
+            print(f"Eva voice-routing guest reason={reason}", flush=True)
+        return None, "", "guest", None
+
+    sample = _sample_unavailable(service, session_id, claim=claim, speaker_turn=speaker_turn, recheck=recheck)
+    if isinstance(sample, str):
+        return guest(sample)
+    recorded = getattr(service, "_latest_live_speaker_match", None)
+    from eva.operations.personal_calendar_routes import guest_state_blocks_private_view
+
+    state = service._load_state()
+    guest_shield = guest_state_blocks_private_view(state)
+    if not guest_shield:
+        try:
+            guest_shield = is_guest_mode_active_in_mp_dir(service._model_providers_dir())
+        except Exception:
+            guest_shield = True
+    if guest_shield:
+        return guest("guest_mode")
+    if _is_biometric_shield_active(service):
+        return guest("privacy_shield")
+
+    if recheck:
+        # A fresh wait would attach a new probe to an already admitted turn.
+        speaker_match = task_runtime.engine().speaker_observation(
+            recorded, time.monotonic(), _DEFAULT_SHARED_VOICE_TTL_S,
+        )
+    else:
+        speaker_match = service._recent_live_speaker_match(max_age_s=_DEFAULT_SHARED_VOICE_TTL_S)
+    reason, speaker_id = _speaker_access(service, speaker_match, session=session_id or "")
+    if reason:
+        return guest(reason)
+
+    aud_mode, aud_member_id = service._resolve_living_turn_audience(
+        speaker_match,
+        guest_mode_active=False,
+        shared_wall=True,
+    )
+    with _SPEAKER_STATE_LOCK:
+        gate = getattr(service, "_voice_sample_gates", {}).get(session_id)
+        changed = sample is not None and (
+            gate is None or not gate.current(sample, speaker_turn) or sample != service._latest_live_speaker_started_at
+        )
+    if changed or _unresolved_probe(service) or recorded is not getattr(service, "_latest_live_speaker_match", None):
+        return guest("changed_during_lookup")
+    return speaker_match, speaker_id, aud_mode, aud_member_id
+
+
 def prepare_shared_voice_core_turn(
     service: Any,
     clean_text: str,
@@ -412,52 +468,19 @@ def prepare_shared_voice_core_turn(
     if not fresh:
         return "", "guest", None
 
-    def guest(reason):
-        if session_id:
-            print(f"Eva voice-routing guest reason={reason}", flush=True)
-        return fresh, "guest", None
-
-    sample = _sample_unavailable(service, session_id, claim=claim, speaker_turn=speaker_turn)
-    if isinstance(sample, str):
-        return guest(sample)
-    recorded = getattr(service, "_latest_live_speaker_match", None)
-    from eva.operations.personal_calendar_routes import guest_state_blocks_private_view
-
-    state = service._load_state()
-    guest_shield = guest_state_blocks_private_view(state)
-    if not guest_shield:
-        try:
-            guest_shield = is_guest_mode_active_in_mp_dir(service._model_providers_dir())
-        except Exception:
-            guest_shield = True
-    if guest_shield:
-        return guest("guest_mode")
-    if _is_biometric_shield_active(service):
-        return guest("privacy_shield")
-
-    speaker_match = service._recent_live_speaker_match(max_age_s=_DEFAULT_SHARED_VOICE_TTL_S)
-    reason, speaker_id = _speaker_access(service, speaker_match, session=session_id or "")
-    if reason:
-        return guest(reason)
-
-    aud_mode, aud_member_id = service._resolve_living_turn_audience(
-        speaker_match,
-        guest_mode_active=False,
-        shared_wall=True,
+    speaker_match, speaker_id, aud_mode, aud_member_id = _speaker_route(
+        service, session_id, speaker_turn, claim=claim,
     )
-    with _SPEAKER_STATE_LOCK:
-        gate = getattr(service, "_voice_sample_gates", {}).get(session_id)
-        changed = sample is not None and (
-            gate is None or not gate.current(sample, speaker_turn) or sample != service._latest_live_speaker_started_at
-        )
-    if changed or _unresolved_probe(service) or recorded is not getattr(service, "_latest_live_speaker_match", None):
-        return guest("changed_during_lookup")
+    if speaker_match is None:
+        return fresh, "guest", None
     prompt = native_text().voice_prompt(
         fresh, speaker_id, aud_mode or "", bool(aud_member_id),
         sanitize_speaker_display_name(speaker_match.get("display_name")), _safe_similarity_pct(speaker_match),
     )
     if prompt is None:
-        return guest("unverified_audience")
+        if session_id:
+            print("Eva voice-routing guest reason=unverified_audience", flush=True)
+        return fresh, "guest", None
     return prompt, aud_mode, aud_member_id
 
 
@@ -564,6 +587,7 @@ def live_codex_reply(service, call, clean, prepare, *, timeout):
             return "Ik kan niet bevestigen wat er met je privéopdracht is gebeurd."
 
     # Never enqueue or broadcast a late result after the SSE caller disconnects.
+    shared_route = prepare is prepare_shared_voice_core_turn
     if speaker_turn := getattr(call, "speaker_turn", None):
         from functools import partial
         prepare = partial(prepare, speaker_turn=speaker_turn)
@@ -575,6 +599,10 @@ def live_codex_reply(service, call, clean, prepare, *, timeout):
     target = destination.get()
     expired = "Ik kreeg niet op tijd antwoord. Ik kan niet bevestigen wat er is gelukt."
     result = expired
+
+    def current():
+        return time.monotonic() < deadline and (closed is None or not closed.is_set())
+
     def work():
         nonlocal result
         handle = service._foreground_work.begin()
@@ -584,7 +612,7 @@ def live_codex_reply(service, call, clean, prepare, *, timeout):
             gated = sid in getattr(service, "_voice_sample_gates", {})
             prompt, audience, member = prepare(service, clean, session_id=sid, **({"claim": True} if gated else {}))
             # A closed SSE request cannot start an action after a slow speaker probe.
-            if time.monotonic() >= deadline or (closed is not None and closed.is_set()):
+            if not current():
                 return
             if audience == "guest":
                 note_guest_turn(call)
@@ -599,22 +627,35 @@ def live_codex_reply(service, call, clean, prepare, *, timeout):
             if not prompt or len(prompt.encode("utf-8")) > 4096:
                 result = too_long if prompt else "Ik verstond je vraag niet. Kun je die herhalen?"
                 return
-            require_live_microphone(service, call)
+
             def verify():
                 require_live_microphone(service, call)
-                if _unresolved_probe(service) or prepare(service, clean, session_id=sid)[1:] != (audience, member):
+                if not current():
+                    raise RuntimeError("Continuation was disconnected")
+                if _unresolved_probe(service):
+                    valid = False
+                elif shared_route:
+                    _, speaker_id, mode, participant = _speaker_route(service, sid, speaker_turn, recheck=True)
+                    valid = (mode, participant) == (audience, member) and native_text().voice_audience_valid(
+                        speaker_id, mode or "", bool(participant),
+                    )
+                else:
+                    valid = prepare(service, clean, session_id=sid)[1:] == (audience, member)
+                if not valid:
                     note_guest_turn(call)
                     raise RuntimeError("Speaker changed during continuation")
                 require_live_microphone(service, call)
-                if closed is not None and closed.is_set():
+                if not current():
                     raise RuntimeError("Continuation was disconnected")
+
+            require_live_microphone(service, call)
             if gated and audience == "guest" and _private_replay(service, sid, heard):
                 result = Superseded()
                 return
-            visual = bool(getattr(call, "speaker_turn", None) and
-                          getattr(call.extensions.get("core_turns"), "server_audio", False) and
-                          getattr(call, "show_on_wall", False))
-            surface = getattr(call.extensions.get("core_turns"), "surface", "")
+            turns = call.extensions.get("core_turns")
+            on_device = bool(speaker_turn and getattr(turns, "server_audio", False))
+            visual = bool(on_device and getattr(call, "show_on_wall", False))
+            surface = getattr(turns, "surface", "")
             if isinstance(surface, str) and surface:
                 prompt = native_text().voice_surface_prompt(prompt, heard, surface, visual)
             if visual:
@@ -623,14 +664,16 @@ def live_codex_reply(service, call, clean, prepare, *, timeout):
                     result = "Ik herkende je stem bij deze vraag niet. Wil je de vraag nog eens stellen?"
                     return
                 from eva.operations.wall_request import camera_view
+
                 def check_wall():
                     verify()
                     if not target:
                         raise RuntimeError("No current display")
                     source = target()
-                    if time.monotonic() >= deadline:
+                    if not current():
                         raise RuntimeError("Display request expired")
                     return source
+
                 if target and audience == "owner" and (view := camera_view(service, heard, check_wall)):
                     result = view
                     return
@@ -642,7 +685,7 @@ def live_codex_reply(service, call, clean, prepare, *, timeout):
 
             def accept(answer):
                 nonlocal refused
-                if time.monotonic() >= deadline or (closed is not None and closed.is_set()):
+                if not current():
                     return False
                 try:
                     if audience != "guest" and (visual or not isinstance(answer, PublicFact)):
@@ -652,21 +695,28 @@ def live_codex_reply(service, call, clean, prepare, *, timeout):
                 except Exception:
                     refused = True
                     return False
-                return time.monotonic() < deadline and (closed is None or not closed.is_set())
+                return current()
 
             reply = None
-            if (gated and audience == "owner" and not visual and getattr(call, "speaker_turn", None)
-                    and getattr(call.extensions.get("core_turns"), "server_audio", False)):
-                # The same verified, complete request may use a read-only projection.
-                # All ambiguous or multi-step requests still go through the full turn.
+            if gated and audience == "owner" and on_device and not visual:
+                # A local task miss resubmits the same ID with the final transcript.
+                named = (getattr(turns, "server_pcm", False) and not speaker_turn.startswith(f"{sid}:local_")
+                         and native_text().named_task_topic(heard))
                 verify()
                 try:
-                    reply = service._fastpath.verified_home_read(heard)
+                    if named:
+                        from eva.operations.voice_core_session import read_spoken_task
+                        reply = read_spoken_task(service, prompt)
+                    else:
+                        reply = service._fastpath.verified_home_read(heard)
                 except (OSError, ValueError, RuntimeError):
                     reply = None
                 if reply and not accept(reply):
                     result = Superseded()
                     return
+                if named and not reply:
+                    # Even a miss may have waited on Core. Recheck before ordinary dispatch.
+                    verify()
             if not reply:
                 reply, error = deliver_once(service, call, prompt, audience, member, heard, deadline,
                                             verify, run_deduped_voice_core_turn, accept=accept)
@@ -688,8 +738,7 @@ def live_codex_reply(service, call, clean, prepare, *, timeout):
                     from eva.operations.display_speech import GuestReply
                     result = GuestReply(result)
                 if (not public and not error and reply and gated and audience in {"owner", "household_member"}
-                        and speaker_turn and (turns := call.extensions.get("core_turns")) is not None
-                        and getattr(turns, "server_pcm", False)):
+                        and speaker_turn and getattr(turns, "server_pcm", False)):
                     # Reuse belongs to the verified participant, never a browser hint.
                     with turns.lock:
                         if speaker_turn == f"{sid}:{turns.current}":
