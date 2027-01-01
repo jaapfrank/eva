@@ -145,3 +145,29 @@ def test_trace_needs_local_proof_for_this_route_and_no_browser_scope(monkeypatch
     response = client.post(url, json={}, headers=headers)
     assert response.json() == {"traces": ["fixture"]} and response.headers["cache-control"] == "no-store"
     assert calls == [True]
+
+
+def test_spoken_work_requires_local_proof_and_rechecks_private_view(monkeypatch):
+    from eva.adapters.api import dashboard_work
+    from eva.bootstrap import dashboard_work_context, delegated_work_commands
+
+    runtime = object()
+    app = FastAPI()
+    install_dashboard_work(app, access=DashboardAccess(FIXTURE_TOKEN), runtime=runtime)
+    client = TestClient(app, client=("127.0.0.1", 51000))
+    path = "/internal/v1/dashboard/work/spoken"
+    data = {"text": "Is de kaart klaar?"}
+    assert client.post(path, headers={"Authorization": f"Bearer {FIXTURE_TOKEN}"}, json=data).status_code == 403
+    headers = owner_work_headers("POST", path)
+    assert client.post(path, headers=headers, json={**data, "owner": "other"}).status_code == 422
+    monkeypatch.setattr(dashboard_work_context, "owner_turn", lambda rt, text: (rt, text))
+    monkeypatch.setattr(dashboard_work_context, "_validate_current", lambda *a: None)
+    monkeypatch.setattr(delegated_work_commands, "wall_task_reply", lambda rt, turn: turn)
+    monkeypatch.setattr(dashboard_work, "require_private_view", lambda: None)
+    assert client.post(path, headers=headers, json=data).json() == data
+    checks = iter([True, False])
+    def privacy():
+        if not next(checks):
+            raise HTTPException(403)
+    monkeypatch.setattr(dashboard_work, "require_private_view", privacy)
+    assert client.post(path, headers=headers, json=data).status_code == 403

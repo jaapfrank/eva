@@ -1577,7 +1577,7 @@
   // A wall answer uses the same device clock, limiter and speaker as direct
   // dialogue. Keep decoded samples out of the microphone's WebRTC sender.
   window.evaBrowserPcm = output => wallPcm(output.context,output,()=>{});
-  function wallPcm(ctx,level,release) {
+  function wallPcm(ctx,level,release,buffered=false) {
     const active=new Set();
     let next=0, stopped=false, sealed=false, finish, heard=false;
     const drained=new Promise(resolve=>finish=resolve);
@@ -1615,7 +1615,7 @@
         // Buffer the opening once. A late packet resumes at the next audio
         // quantum without adding another full startup delay to the sentence.
         const now=ctx.currentTime;
-        if (!next) next=now+0.085;
+        if (!next) next=now+(buffered ? 128/ctx.sampleRate : 0.085);
         else if (next<now) next=now+128/(ctx.sampleRate || 24000);
         node.start(next);
         next+=buf.duration;
@@ -1704,12 +1704,12 @@
           if (!open) clearTimeout(poll);
           direct.gain.value=open && !file && !signal.aborted ? 1 : 0;
         },
-        pcm(timing) {
+        pcm(timing,buffered) {
           if (signal.aborted || ctx.state!=='running') return null;
           measure(timing);
           direct.gain.value=0;
           file?.disconnect();
-          const player=wallPcm(ctx,level,()=>{ if (file===player) file=null; });
+          const player=wallPcm(ctx,level,()=>{ if (file===player) file=null; },buffered);
           file=player;
           return player;
         },
@@ -2516,7 +2516,7 @@
       speaker ||= window.evaNativeMic?.speaker?.(element?.srcObject,signal);
       return speaker?.wake?.();
     };
-    gate.readPcm=()=>speaker?.pcm?.(pc.evaTiming) || (!window.evaNativeMic && pc.geminiContext
+    gate.readPcm=buffered=>speaker?.pcm?.(pc.evaTiming,buffered) || (!window.evaNativeMic && pc.geminiContext
       ? window.evaBrowserPcm(pc.geminiContext.destination) : null);
     gate.reader=output=>{
       gate(false);
@@ -2796,7 +2796,7 @@
     }
     function dispose() {
       if (closed) return;
-      closed=true; clearTask(); cancel(); clearClip(); stop.abort();
+      closed=true; pc.evaTaskCapture?.(false); cancel(); clearClip(); stop.abort();
       output?.stream.getAudioTracks().forEach(t=>t.stop?.());
       if (!shared) ctx?.close().catch(()=>{});
     }
@@ -2906,7 +2906,7 @@
           let media, buffer, pcm;
           if (pcmAudio) {
             stage(2);
-            pcm=speak.readPcm();
+            pcm=speak.readPcm(res.headers.get('X-Eva-Buffered-Audio')==='1');
             if (!pcm) return cancelFile();
             detach=()=>pcm.disconnect();
             stage(3);
@@ -2972,12 +2972,8 @@
       const {first_onset_ms,first_uplink_ms}=pc.evaTiming || {};
       return pc.evaTiming=first_onset_ms===undefined ? {} : {first_onset_ms,first_uplink_ms};
     }
-    let busy=0, lastTask, repeat, taskTimer;
-    function clearTask() {
-      clearTimeout(taskTimer);
-      lastTask=null;
-      pc.evaTaskCapture?.(false);
-    }
+    let busy=0, repeat;
+    let taskCapture=data.task_audio===true;
     const taskWords = text => clean(text).toLowerCase().replace(/[.?!]+$/u,'').trim();
     async function submit(id, transcript, script=false, task=null) {
       if (closed || !id || seen.has(id) || (!task && !clean(transcript))) {
@@ -3015,7 +3011,12 @@
           });
           if (!res.ok || !active()) return;
           const result = await res.json();
-          if (!active() || result.turn_id !== id || typeof result.text !== 'string') return;
+          if (!active() || result.turn_id !== id) return;
+          if (task && result.task_miss===true && result.text===null) {
+            task.miss=true;
+            return;
+          }
+          if (typeof result.text !== 'string') return;
           if (result.screen_text && (!visual || !showDocument(result.text,result.screen_text))) {
             onFailure?.('Het document kon niet worden getoond.'); return;
           }
@@ -3028,7 +3029,6 @@
           timing.core_ms=elapsed();
           if (text) counts.core_replies++;
           if (task) task.resolve(!!text);
-          clearTask();
         }
         if (!text) return;
         if (offload) speak(false);
@@ -3044,9 +3044,8 @@
             interrupted=false;
             counts.played_replies++;
             if (!task && taskAudio && pcmAudio && earlyWall && data.protocol==='codex_v3') {
-              lastTask=taskWords(transcript);
-              taskTimer=setTimeout(clearTask,30000);
-              pc.evaTaskCapture?.(!!lastTask);
+              taskCapture=true;
+              pc.evaTaskCapture?.(true);
             }
           }
           return;
@@ -3184,8 +3183,8 @@
     }
     function previewTask(d) {
       const frame=pcmSource?.();
-      if (!frame || frame.samples>64000 || frame.samples<5120 || !lastTask) return;
-      const task=d.task ||= {id:'local_'+(++hints),offset:0,chain:Promise.resolve(),phrase:lastTask,captureId:frame.captureId};
+      if (!frame || frame.samples>64000 || frame.samples<5120) return;
+      const task=d.task ||= {id:'local_'+(++hints),offset:0,chain:Promise.resolve(),captureId:frame.captureId};
       if (frame.captureId!==task.captureId) { task.failed=true; return; }
       if (task.final || task.failed || task.offset>=frame.samples || task.count>=16) return;
       const offset=task.offset;
@@ -3205,6 +3204,8 @@
         const result=await res.json();
         if (d!==draft || closed || result.turn_id!==task.id || result.matched!==true ||
             question?.output || question?.visual || busy || playing || rendering) return;
+        task.phrase=taskWords(result.utterance || '');
+        if (!task.phrase) return;
         const current=pcmSource?.();
         if (!current?.quiet || current.captureId!==task.captureId || current.samples<frame.samples ||
             !atob(current.pcm).startsWith(atob(frame.pcm))) return;
@@ -3222,7 +3223,7 @@
       pc.evaPreviewReady=()=>{
         if (closed || !started || busy || playing || rendering) return;
         const d=localDraft();
-        if (lastTask && !window.evaWallPrivate && !question?.output && !question?.visual) previewTask(d);
+        if (taskCapture && !window.evaWallPrivate && !question?.output && !question?.visual) previewTask(d);
         if (d.warmed) return;
         d.warmed=true;
         // No samples or words cross this boundary. The reader waits locally
@@ -3261,6 +3262,7 @@
       if (m.type==='session.started') {
         if (started) return;
         started=true;
+        if (taskCapture) pc.evaTaskCapture?.(true);
         ctx?.resume().catch(()=>{});
         if (!nativeDialogue) sink.call(pc,{streams:[output.stream],track:output.stream.getAudioTracks()[0]});
         return event(m);
@@ -3498,6 +3500,17 @@
             seen.add(m.turn.id);
             silence();
             dropDraft();
+            return;
+          }
+          if (task.miss && !corrected) {
+            // The read-only lookup left the sample unclaimed. The same final
+            // question can now use its original ID, once, on the ordinary path.
+            seen.add(m.turn.id);
+            seen.delete(task.id);
+            silence();
+            dropDraft();
+            pc.evaProbe=task.probe;
+            submit(task.id,words);
             return;
           }
           // A correction must take the ordinary path, never inherit the

@@ -24,6 +24,16 @@ WALL_GUIDANCE = (
 )
 
 
+# Only a named completion check. Compound requests and references without a
+# subject remain on the full conversation path.
+_TOPIC = r"(?:de |het |mijn |onze )?([^\W\d_]{4,80})"
+_COMPLETION = r"(?:al )?(?:gelukt|klaar|af|gereed|uitgevoerd)"
+NAMED_STATUS = re.compile(
+    rf"is (?:{_TOPIC} {_COMPLETION}|(?:het|dat|dit) {_COMPLETION} met {_TOPIC})",
+    re.IGNORECASE,
+)
+
+
 def split_device(text: str) -> tuple[str, str]:
     """Separate one presentation prefix. Never use it to authorize actions."""
     device = _DEVICE.match(text)

@@ -22,11 +22,11 @@ def _validate_current(runtime, service, turn):
     require_dashboard_grant(*grant)
 
 
-def owner_turn(runtime):
+def owner_turn(runtime, text="Werk bekijken"):
     service = runtime._delegated_work_owner_service
     turn = ConversationTurn.private(runtime._runtime_tenant_id, runtime._runtime_installation_id,
         str(runtime._dashboard_owner_principal_id), f"dashboard:{runtime._dashboard_principal_binding_id}",
-        "dashboard-work-context:" + uuid4().hex, "Werk bekijken",
+        "dashboard-work-context:" + uuid4().hex, text,
         datetime.now(UTC).replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ"))
     _validate_current(runtime, service, turn)
     return service, turn

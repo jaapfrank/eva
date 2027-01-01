@@ -18,6 +18,14 @@ from eva.contracts.dashboard_access_token import validate_dashboard_access_token
 
 def core_maintenance_active(core_base_url: str, token_path: Path) -> bool:
     """An unavailable Core must not prevent use of the existing recovery path."""
+    result = local_work_read(core_base_url, token_path, CORE_MAINTENANCE_STATUS_METHOD,
+                             CORE_MAINTENANCE_STATUS_PATH, limit=64)
+    return isinstance(result, dict) and set(result) == {"active"} and result["active"] is True
+
+
+def local_work_read(core_base_url: str, token_path: Path, method: str, path: str,
+                    *, payload: dict | None = None, limit: int) -> dict | None:
+    """Share the host-only work proof and bounded response between read-only probes."""
     try:
         core = urlsplit(core_base_url)
         if (
@@ -29,36 +37,36 @@ def core_maintenance_active(core_base_url: str, token_path: Path) -> bool:
             or core.query
             or core.fragment
         ):
-            return False
+            return None
         with token_path.open("rb") as token_file:
             raw_token = token_file.read(1026)
         if len(raw_token) == 1026:
-            return False
+            return None
         token = validate_dashboard_access_token(raw_token.decode("utf-8").strip())
         proof = hmac.new(
             token.encode("utf-8"),
-            f"eva-local-work-route-v1\n{CORE_MAINTENANCE_STATUS_METHOD}\n{CORE_MAINTENANCE_STATUS_PATH}".encode(),
+            f"eva-local-work-route-v1\n{method}\n{path}".encode(),
             hashlib.sha256,
         ).hexdigest()
         conn = HTTPConnection(core.hostname, port=core.port or 80, timeout=1.5)
         try:
             conn.request(
-                CORE_MAINTENANCE_STATUS_METHOD,
-                CORE_MAINTENANCE_STATUS_PATH,
-                headers={"Authorization": f"Bearer {token}", "X-Eva-Local-Work-Proof": proof},
+                method, path, body=json.dumps(payload).encode() if payload is not None else None,
+                headers={"Authorization": f"Bearer {token}", "X-Eva-Local-Work-Proof": proof,
+                         "Content-Type": "application/json"},
             )
             response = conn.getresponse()
             if response.status != 200:
-                return False
-            body = response.read(65)
-            if len(body) > 64:
-                return False
+                return None
+            body = response.read(limit + 1)
+            if len(body) > limit:
+                return None
             result = json.loads(body)
-            return isinstance(result, dict) and set(result) == {"active"} and result["active"] is True
+            return result if isinstance(result, dict) else None
         finally:
             conn.close()
     except (HTTPException, OSError, ValueError):
-        return False
+        return None
 
 
 def legacy_maintenance_active(tl_path: Path) -> bool:

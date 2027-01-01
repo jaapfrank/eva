@@ -72,7 +72,7 @@ function fixture(answer='Gelukt.',hold=false,opts={}) {
         const msg=JSON.parse(opts.body);
         if (msg.task_audio) {
           chunks.push(msg);
-          return {ok:true,json:async()=>({turn_id:msg.turn_id,matched:msg.final && task.matched})};
+          return {ok:true,json:async()=>({turn_id:msg.turn_id,matched:msg.final && task.matched,utterance:msg.final ? 'is de kaart klaar':null})};
         }
         assert.equal(msg.pcm,'synthetic-pcm');
         return {ok:true,json:async()=>({turn_id:msg.turn_id,text:await hint()})};
@@ -87,6 +87,10 @@ function fixture(answer='Gelukt.',hold=false,opts={}) {
         return {ok:true,json:async()=>({turn_id:msg.turn_id,text:await preview(msg.transcript,msg.handoff),preview_complete:preview.complete})};
       }
       const req=JSON.parse(opts.body);
+      if (req.task_audio && task?.miss) {
+        jobs.push(req);
+        return {ok:true,json:async()=>({turn_id:req.turn_id,text:null,task_miss:true})};
+      }
       if (req.speech_for) {
         assert.equal(req.transcript,undefined);
         scripts.push(req.text);
@@ -105,7 +109,7 @@ function fixture(answer='Gelukt.',hold=false,opts={}) {
   window.evaStopRealtimeSession=()=>{};
   const pc={ontrack:e=>streams.push(e.streams[0]),addEventListener(){}};
   const dc={readyState:'open',send:raw=>acks.push(JSON.parse(raw)),addEventListener(){},onmessage:m=>ui.push(JSON.parse(m.data))};
-  window.evaBindCoreVoice(pc,dc,{protocol:'codex_v3',media:'input',session_id:'mic',turn_token:'opaque',direct_dialogue:!!opts.direct,display_audio:!!opts.offload,display_pcm:!!opts.pcm,stream_preview:!!opts.early,prepare_voice:!!preview,prepare_audio:!!hint},null,()=>task ? task.sample : ({pcm:'synthetic-pcm',quiet:opts.quiet!==false}));
+  window.evaBindCoreVoice(pc,dc,{protocol:'codex_v3',media:'input',session_id:'mic',turn_token:'opaque',task_audio:!!opts.firstTask,direct_dialogue:!!opts.direct,display_audio:!!opts.offload,display_pcm:!!opts.pcm,stream_preview:!!opts.early,prepare_voice:!!preview,prepare_audio:!!hint},null,()=>task ? task.sample : ({pcm:'synthetic-pcm',quiet:opts.quiet!==false}));
   const send=m=>dc.onmessage({data:JSON.stringify(m)});
   const raw={}, track={kind:'audio',enabled:true};
   pc.ontrack({streams:[raw],track});
@@ -1209,12 +1213,13 @@ test('a bounded preview suppresses redundant hints but never supersedes a correc
   assert.deepEqual(f.jobs.map(x=>x.transcript),['Waar kan ik dat vinden in mijn mail?']);
 });
 
-for (const mode of ['repeat','different','correction']) test('local task audio with a late provider transcript, '+mode,async t=>{
-  const matched=mode==='repeat';
-  const task={matched:mode!=='different'};
+for (const mode of ['first','repeat','different','correction','miss']) test('local task audio with a late provider transcript, '+mode,async t=>{
+  const first=mode==='first'||mode==='miss';
+  const matched=first || mode==='repeat';
+  const task={matched:mode!=='different',miss:mode==='miss'};
   const answer='De kaart is geplaatst.';
   const f=fixture([answer,matched?answer:'Ik controleer de wijziging.'],false,
-    {direct:true,native:true,offload:true,early:true,pcm:true,task,preview:()=>null});
+    {direct:true,native:true,offload:true,early:true,pcm:true,task,firstTask:first,preview:()=>null});
   t.after(()=>f.pc.evaCloseCore());
   const initial='Is de kaart klaar?';
   function provider(id,words) {
@@ -1223,9 +1228,10 @@ for (const mode of ['repeat','different','correction']) test('local task audio w
     f.send({type:'delegation.created',item:{type:'delegation',target:'client',handoff_id:'h'+id,user_bidi_turn_id:id}});
     f.send({type:'turn.done',turn});
   }
-  provider('first',initial);
+  if (!first) provider('first',initial);
   await tick();
-  assert.equal(f.pc.evaDelivery.played_replies,1);
+  const prior=first?0:1;
+  assert.equal(f.pc.evaDelivery.played_replies,prior);
   let release;
   const check=new Promise(resolve=>{release=resolve;});
   const probes=[];
@@ -1234,7 +1240,7 @@ for (const mode of ['repeat','different','correction']) test('local task audio w
     task.sample={pcm:Buffer.alloc(samples*2).toString('base64'),samples,quiet:samples===16000};
     f.pc.evaPreviewReady();
     await tick();
-    assert.equal(f.jobs.length,1);
+    assert.equal(f.jobs.length,prior);
   }
   assert.equal(f.chunks.length,2);
   const local=f.chunks[0].turn_id;
@@ -1260,24 +1266,28 @@ for (const mode of ['repeat','different','correction']) test('local task audio w
   }
   release();
   await tick();
-  assert.equal(f.jobs.length,mode==='different'?1:2);
-  if (matched) {
-    const repeat=f.jobs[1];
+  assert.equal(f.jobs.length,prior+(mode==='different'?0:1));
+  if (matched && !task.miss) {
+    const repeat=f.jobs[prior];
     assert.equal(repeat.turn_id,local);
     assert.equal(repeat.task_audio,true);
     assert.equal(repeat.stream_audio,true);
     assert.equal(repeat.transcript,undefined);
-    assert.equal(f.pc.evaDelivery.played_replies,2);
+    assert.equal(f.pc.evaDelivery.played_replies,prior+1);
   }
   if (mode!=='correction') provider('second',matched?'is de kaart klaar':corrected);
   await tick();
-  assert.equal(f.jobs.length,2);
-  assert.deepEqual(f.scripts,[answer,matched?answer:'Ik controleer de wijziging.']);
-  assert.equal(f.pc.evaDelivery.played_replies,2);
+  assert.equal(f.jobs.length,prior+(task.miss?2:1));
+  if (task.miss) {
+    assert.equal(f.jobs[1].turn_id,local);
+    assert.equal(f.jobs[1].transcript,'is de kaart klaar');
+  }
+  assert.deepEqual(f.scripts,[...(first?[]:[answer]),matched?answer:'Ik controleer de wijziging.']);
+  assert.equal(f.pc.evaDelivery.played_replies,prior+1);
   assert.equal(f.track.enabled,false);
   if (!matched) {
-    assert.equal(f.jobs[1].turn_id,'second');
-    assert.equal(f.jobs[1].transcript,corrected);
-    assert.equal(f.jobs[1].task_audio,undefined);
+    assert.equal(f.jobs[prior].turn_id,'second');
+    assert.equal(f.jobs[prior].transcript,corrected);
+    assert.equal(f.jobs[prior].task_audio,undefined);
   }
 });

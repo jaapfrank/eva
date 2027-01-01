@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import re
-from eva.application.task_runtime import engine as task_engine
 from collections.abc import Callable
 from datetime import datetime
 from uuid import UUID
@@ -12,6 +11,8 @@ from eva.adapters.postgres.delegated_work import (
     PostgresDelegatedWorkStore,
 )
 from eva.application.conversation import ConversationTurn, GroundedReply
+from eva.application.direct_contact import NAMED_STATUS
+from eva.application.task_runtime import engine as task_engine
 from eva.bootstrap.delegated_work_owner_service import DelegatedWorkOwnerService
 
 _SPAWN = re.compile(
@@ -25,16 +26,6 @@ _SPAWN = re.compile(
 _STATUS = re.compile(
     r"(?:is (?:het|dat|dit) (?:al )?(?:gelukt|klaar|af|gereed|uitgevoerd)|"
     r"ben je (?:al )?(?:klaar|eruit)|hoe ver ben je|hoe staat het ermee)",
-    re.IGNORECASE,
-)
-
-
-# Only a named completion check. Compound requests and references without a
-# subject remain on the full conversation path.
-_TOPIC = r"(?:de |het |mijn |onze )?([^\W\d_]{4,80})"
-_COMPLETION = r"(?:al )?(?:gelukt|klaar|af|gereed|uitgevoerd)"
-_NAMED_STATUS = re.compile(
-    rf"is (?:{_TOPIC} {_COMPLETION}|(?:het|dat|dit) {_COMPLETION} met {_TOPIC})",
     re.IGNORECASE,
 )
 
@@ -74,7 +65,7 @@ def wall_task_reply(runtime, turn: ConversationTurn) -> str | None:
     if not speaker:
         return None
     question = " ".join(words[speaker.end():].split()).rstrip("?.!")
-    match = _NAMED_STATUS.fullmatch(question)
+    match = NAMED_STATUS.fullmatch(question)
     if not match or require_initiative_context(turn) is not None:
         return None
     from eva.adapters.local_tokenizer import native_text

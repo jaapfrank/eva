@@ -339,8 +339,7 @@ def response(service, call, turns, tid, text, check, permitted):
         field = "pcm24" if turns.server_pcm else "mp3"
         deadline = 0.0
         saved = []
-        task = turns.task_replay
-        limit = 320 if task and task.identity == identity and task.answer == text else 120
+        limit = 320 if turns.private_task and identity and identity[0] == "owner" else 120
         try:
             while True:
                 check()
@@ -407,4 +406,5 @@ def response(service, call, turns, tid, text, check, permitted):
 
     return StreamingResponse(packets(output), media_type="application/x-ndjson",
                              headers={"Cache-Control": "private, no-store", "X-Accel-Buffering": "no",
-                                      "X-Content-Type-Options": "nosniff"})
+                                      "X-Content-Type-Options": "nosniff",
+                                      "X-Eva-Buffered-Audio": "1" if replay else "0"})
