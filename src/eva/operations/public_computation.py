@@ -6,7 +6,7 @@ from zoneinfo import ZoneInfo
 
 from eva.adapters.local_tokenizer import native_text
 from eva.application.cron_schedule import configured_timezone
-from eva.operations.spoken_fact_request import indoor_measurement, parse_fact
+from eva.operations.spoken_fact_request import ReadPlan, read_plan
 from eva.operations.spoken_numbers import spoken_numbers
 
 _ONES = ["nul", "een", "twee", "drie", "vier", "vijf", "zes", "zeven", "acht", "negen",
@@ -33,34 +33,35 @@ def calendar_answer(text: str, recent: tuple) -> str | None:
 
 
 def compute_public(text: str, *, zone: str | None = None) -> str | None:
-    return _computation(text, zone)[0]
+    return classify_public(text, zone)[0]
 
 
 def preview_public(text: str, *, zone: str | None = None) -> tuple[str | None, bool]:
     """A preview may warm speech. Only the admitted turn can authorize playback."""
     if answer := native_text().public_knowledge(text):
         return answer, True
-    return _computation(text, zone)
+    answer, plan = classify_public(text, zone)
+    return answer, bool(answer or (plan and (plan.fact or plan.indoor)))
 
 
-def _computation(text: str, zone: str | None) -> tuple[str | None, bool]:
+def classify_public(text: str, zone: str | None = None) -> tuple[str | None, ReadPlan | None]:
+    """The final turn and the preview classify independently. The final plan is turn-local."""
     if not text or len(text) > 240 or "\n" in text:
-        return None, False
+        return None, None
     if number := spoken_numbers(text):
-        return number, True
+        return number, None
     if len(text.split()) < 2:
-        return None, False
+        return None, None
     try:
         now = datetime.now(ZoneInfo(zone) if zone else configured_timezone(fallback="UTC"))
-    except (ValueError, KeyError, OSError):
-        return None, False
-    req = parse_fact(text, now.date())
-    if not req:
-        return None, indoor_measurement(text) is not None
-    if req.kind == "clock":
+        plan = read_plan(text, now)
+    except (ValueError, KeyError, OSError, OverflowError):
+        return None, None
+    req = plan.fact
+    if req and req.kind == "clock":
         minutes = " " + _spoken(now.minute) if now.minute else ""
-        return f"Het is {_spoken(now.hour)} uur{minutes}.", True
-    if req.kind == "date":
+        return f"Het is {_spoken(now.hour)} uur{minutes}.", plan
+    if req and req.kind == "date":
         from eva.operations.spoken_facts import _calendar
-        return _calendar(req, now.date()), True
-    return None, True
+        return _calendar(req, now.date()), plan
+    return None, plan

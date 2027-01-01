@@ -18,7 +18,7 @@ impl<'py> Cycle<'py> {
         }
         Ok(slot)
     }
-    fn execute(&self, call: &Obj<'py>, slot: usize, alternative: bool) -> PyResult<Obj<'py>> {
+    fn execute(&self, call: &Obj<'py>, slot: usize, alternative: RecoveryKind) -> PyResult<Obj<'py>> {
         if slot == 0 {
             // Voice events may interrupt the turn after model selection.
             self.py.import(CANCEL)?.call_method0("check_cancellation")?;
@@ -31,13 +31,14 @@ impl<'py> Cycle<'py> {
         if !step.is_callable() {
             return self.conflict("conversation continuation is unavailable");
         }
-        if alternative
-            && !self.completed.is_none()
-            && self
-                .completed
-                .is(&self.receipts.get_item(self.receipts.len() - 1)?)
-            && !self.rejected_timer()?
-        {
+        if alternative == RecoveryKind::Read {
+            // The route already selected this read. Recheck only at the dispatch boundary,
+            // after callbacks that may revoke the source or its alternative.
+            if self.receipts.is_empty()
+                || !self.completed.is(&self.receipts.get_item(self.receipts.len() - 1)?)
+            {
+                return self.conflict("read alternative lost its source receipt");
+            }
             self.py
                 .import("eva.application.read_alternative")?
                 .call_method1(
@@ -191,8 +192,9 @@ impl<'py> Cycle<'py> {
                 .measurement
                 .call_method1("result", (call, &self.completed))?;
         }
-        if self.rejected_timer()? {
-            self.names = conversation_continuations(&self.ports, &self.completed)?;
+        self.rejected_timer = self.rejected_timer()?;
+        if self.rejected_timer {
+            self.names = conversation_continuations(&self.ports, &self.completed, &mut self.read_candidate)?;
             return Ok(None);
         }
         self.receipts.append(&self.completed)?;
@@ -213,7 +215,7 @@ impl<'py> Cycle<'py> {
         if let Some(result) = self.guarded_result(&attempt)? {
             return Ok(Some(result));
         }
-        self.names = conversation_continuations(&self.ports, &self.completed)?;
+        self.names = conversation_continuations(&self.ports, &self.completed, &mut self.read_candidate)?;
         if !self.voice.is_none() && self.voice.getattr("active_work")?.is_truthy()? {
             let stop = self.voice_api.getattr("STOP_VOICE_WORK")?;
             self.names = self.names.call_method1("__add__", ((stop,),))?;

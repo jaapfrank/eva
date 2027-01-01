@@ -1,46 +1,56 @@
 """Choose effort per request without mutating the shared model or its lease."""
 from __future__ import annotations
 
-import re
+from contextlib import contextmanager
+from contextvars import ContextVar
 from copy import copy
-from eva.application.direct_contact import current_utterance, routing_text
+from typing import Any
+
+from eva.application.task_runtime import engine
 
 ASTRA = "gpt-6.3-astra"
-_DEEP = re.compile(
-    r"\b(?:diepgaand|uitgebreid|grondig|deep|thorough)\w* (?:onderzoek|research|analyse|review|audit|investigation)\b"
-    r"|\b(?:oorzaakanalyse|root cause analysis|architectuurreview|systeemanalyse|security audit)\b")
-_WORK = re.compile(
-    r"\b(?:analyseer|onderzoek|onderbouw|vergelijk|debug|implementeer|refactor|optimaliseer|"
-    r"programmeer|ontwerp|ontwikkel|repareer|diagnose|migreer|los op|stappenplan|oorzaak|"
-    r"compare|investigate|implement|troubleshoot|analy[sz]e|trade-offs?|migratieplan)\b"
-    r"|\b(?:los|zoek)\b.{1,120}\b(?:op|uit waarom)\b"
-    r"|\b(?:en daarna|vervolgens|stap voor stap|op basis van|met elkaar vergelijken)\b")
-_FAILED = frozenset({"failed", "unavailable", "invalid_input", "read_already_failed",
-                     "target_not_found", "ambiguous_target", "effect_unconfirmed", "conflict"})
+_EFFORT: ContextVar[tuple[Any, str, Any, tuple[Any, ...], str] | None] = ContextVar("eva_request_effort", default=None)
 
 
 def request_effort(text, completed=None, prior=()):
-    clause = " ".join(current_utterance(routing_text(text)).casefold().split())
-    history = (*prior, completed) if completed is not None else prior
-    failures = sum(item.output.get("status") in _FAILED for item in history)
-    if failures >= 2 or _DEEP.search(clause):
-        return "max"
-    if failures or _WORK.search(clause) or len(clause.split()) >= 80:
-        return "high"
-    return "low"
+    return engine().request_effort(text, completed, prior)
 
 
-def contact_sufficient(model, turn, completed, prior):
+def contact_effort(model, turn, completed, prior):
     baseline = getattr(model, "baseline", model)
-    return (getattr(baseline, "_model", None) != ASTRA or
-            request_effort(turn.text, completed, prior) == "low")
+    if getattr(baseline, "_model", None) == ASTRA:
+        return request_effort(turn.text, completed, prior)
+    return None
 
 
-def for_request(model, turn, completed, prior):
+def contact_sufficient(model, turn, completed, prior, effort=None):
+    if effort is None:
+        effort = contact_effort(model, turn, completed, prior)
+    return effort in (None, "low")
+
+
+@contextmanager
+def scoped_effort(turn, completed, prior, effort):
+    """Reuse only the current decision, including across provider decorators."""
+    scope = (turn, turn.text, completed, tuple(prior), effort) if effort is not None else None
+    token = _EFFORT.set(scope)
+    try:
+        yield
+    finally:
+        _EFFORT.reset(token)
+
+
+def for_request(model, turn, completed, prior, effort=None):
     """The chosen work profile is a floor. A repair can raise it for this step."""
     if model._model != ASTRA:
         return model
-    effort = request_effort(turn.text, completed, prior)
+    scope = _EFFORT.get()
+    if (effort is None and scope is not None and turn is scope[0] and turn.text == scope[1]
+            and completed is scope[2] and isinstance(prior, (list, tuple))
+            and len(prior) == len(scope[3]) and all(a is b for a, b in zip(prior, scope[3]))):
+        effort = scope[4]
+    if effort is None:
+        effort = request_effort(turn.text, completed, prior)
     if effort == "low" or model._reasoning_effort in ("max", effort) or (
             effort == "high" and model._reasoning_effort == "xhigh"):
         return model
@@ -49,9 +59,9 @@ def for_request(model, turn, completed, prior):
     return scoped
 
 
-def contact_eligible(model, actions, turn, completed, prior, receipts):
+def contact_eligible(model, actions, turn, completed, prior, receipts, effort=None):
     """The actual routing reference, shared by ordinary and advised turns."""
-    if model is None or not contact_sufficient(model, turn, completed, prior):
+    if model is None or not contact_sufficient(model, turn, completed, prior, effort):
         return False
     from eva.application.conversation import MEMORY_SEARCH_ACTION
     from eva.application.voice_context import STOP_VOICE_WORK, VERIFY_VOICE, SPEAK_AND_CONTINUE

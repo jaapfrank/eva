@@ -12,6 +12,7 @@ pub(crate) fn conversation_generate<'py>(
     advice: &Obj<'py>,
     prior: &Obj<'py>,
     measurement: &Obj<'py>,
+    effort: &Obj<'py>,
     changed: bool,
     repairing: bool,
 ) -> PyResult<(Obj<'py>, Obj<'py>)> {
@@ -68,7 +69,7 @@ pub(crate) fn conversation_generate<'py>(
         .call_method1(
             "invoke",
             (
-                model, memory, names, completed, advice, prior, observer, digest, blocked,
+                model, memory, names, completed, advice, prior, observer, digest, blocked, effort,
             ),
         )?
         .extract()?;

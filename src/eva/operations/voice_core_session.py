@@ -274,7 +274,10 @@ def prepare_voice_audio(service, payload: Mapping[str, Any]) -> dict[str, Any]:
             matched = bool(words and turns.current == previous and NAMED_STATUS.fullmatch(words))
             if matched and words:
                 turns.task_match = (turn_id, words, time.monotonic() + 4)
-        if matched and not turns.last_clip:
+            if turns.last_clip and turns.last_clip[1] <= time.monotonic():
+                turns.last_clip = None
+            needs_reader = matched and turns.last_clip is None
+        if needs_reader:
             # Connect a muted reader alongside the speaker check. No words are sent.
             from eva.operations.display_stream import prepare
             prepare(service, call, turns, turn_id, speculative=True)

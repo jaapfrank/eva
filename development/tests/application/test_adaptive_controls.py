@@ -22,6 +22,13 @@ from tests.model.test_pydantic_conversation_model import _phase_transport_adapte
     ("Bedankt!\n[Eerder in dit lopende spraakgesprek: doe uitgebreid onderzoek]", "low"),
 ])
 def test_model_sent_to_subscription(tmp_path, monkeypatch, text, expected):
+    from eva.application import model_routing
+
+    classified = []
+    def classify(*args):
+        classified.append(args[0])
+        return request_effort(*args)
+    monkeypatch.setattr(model_routing, "request_effort", classify)
     work, _, requests, _ = _phase_transport_adapter(tmp_path, monkeypatch, [("final_answer", ("Prima!",))])
     work._model, work._reasoning_effort = ASTRA, "high"
     contact = copy(work)
@@ -29,6 +36,7 @@ def test_model_sent_to_subscription(tmp_path, monkeypatch, text, expected):
     LivingConversation(_Memory(), work, IDENTITY, contact_model=contact).respond(turn(text=text))
     assert len(requests) == 1 and requests[0]["model"] == ASTRA
     assert requests[0]["reasoning"]["effort"] == expected
+    assert classified == [text]
     assert work._reasoning_effort == "high" and contact._reasoning_effort == "low"
 
 
@@ -37,6 +45,70 @@ def test_repair_escalation_is_not_sticky():
     assert request_effort("Doe het", fail) == "high"
     assert request_effort("Doe het", fail, (fail,)) == "max"
     assert request_effort("Hallo") == "low"
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("Doe een grondige analyse", "max"),
+    ("THOROUGH research", "max"),
+    ("ſecurity audit", "max"),
+    ("Can you analyse these results?", "high"),
+    ("Zoek de oorzaak uit waarom dit fout gaat", "high"),
+    ("trade-offs", "high"),
+    ("éonderzoek", "low"),
+    ("goed " * 79, "low"),
+    ("goed " * 80, "high"),
+])
+def test_effort_preserves_unicode_boundaries_and_whole_request_rules(text, expected):
+    assert request_effort(text) == expected
+
+
+def test_effort_ignores_screen_and_speaker_instructions():
+    from eva.operations.display_speech import screen_prompt
+
+    prefix = "[Stemherkenning: geverifieerde spreker is Onderzoek (83% stemmatch)] "
+    assert request_effort(screen_prompt(prefix + "Hallo", "Hallo")) == "low"
+    assert request_effort(screen_prompt(prefix + "Deep research", "Deep research")) == "max"
+
+
+def test_effort_is_scoped_to_the_same_turn_and_receipts(monkeypatch):
+    from types import SimpleNamespace
+    from eva.application import model_routing as routing
+
+    model = SimpleNamespace(_model=ASTRA, _reasoning_effort="medium")
+    question = turn(text="Hallo")
+    fail = Receipt(Call("x", "tool", {}), {"status": "conflict"})
+    prior = [fail]
+    calls = []
+    def classify(*args):
+        calls.append(args)
+        return request_effort(*args)
+    monkeypatch.setattr(routing, "request_effort", classify)
+    with routing.scoped_effort(question, None, prior, "high"):
+        assert routing.for_request(model, question, None, tuple(prior))._reasoning_effort == "high"
+        assert not calls
+        assert routing.for_request(model, question, fail, prior)._reasoning_effort == "max"
+        assert routing.for_request(model, question, None, ()) is model
+        assert routing.for_request(model, replace(question, text="Hallo"), None, prior)._reasoning_effort == "high"
+        assert len(calls) == 3
+    assert routing.for_request(model, question, None, prior)._reasoning_effort == "high"
+    assert len(calls) == 4
+    assert routing.contact_effort(SimpleNamespace(_model="other"), question, fail, prior) is None
+    assert len(calls) == 4
+    assert model._reasoning_effort == "medium"
+
+
+@pytest.mark.parametrize("floor,effort,expected", [
+    ("medium", "low", "medium"), ("high", "low", "high"), ("xhigh", "high", "xhigh"),
+    ("xhigh", "max", "max"), ("max", "high", "max"), ("medium", "high", "high"),
+])
+def test_work_effort_floor_is_immutable(floor, effort, expected):
+    from types import SimpleNamespace
+    from eva.application.model_routing import for_request
+
+    model = SimpleNamespace(_model=ASTRA, _reasoning_effort=floor)
+    scoped = for_request(model, turn(), None, (), effort)
+    assert scoped._reasoning_effort == expected
+    assert model._reasoning_effort == floor
 
 
 def home(monkeypatch, tmp_path):

@@ -10,6 +10,9 @@ mod effects;
 mod lookup;
 mod route;
 
+pub(crate) use route::{timer_question, work_schedule};
+use route::RecoveryKind;
+
 struct Cycle<'py> {
     py: Python<'py>,
     ports: Obj<'py>,
@@ -22,6 +25,8 @@ struct Cycle<'py> {
     recovery: Obj<'py>,
     receipts: Bound<'py, PyList>,
     completed: Obj<'py>,
+    rejected_timer: bool,
+    read_candidate: Option<(Obj<'py>, Obj<'py>)>,
     names: Obj<'py>,
     memory: Obj<'py>,
     search: Option<(usize, Obj<'py>)>,
@@ -35,6 +40,7 @@ struct Decision<'py> {
     prior: Bound<'py, PyList>,
     advice: Obj<'py>,
     measurement: Obj<'py>,
+    effort: Obj<'py>,
     contact: bool,
     promote_memory: bool,
     changed: bool,
@@ -48,7 +54,7 @@ struct Attempt<'py> {
     measurement: Obj<'py>,
     command_result: Obj<'py>,
     explicit: bool,
-    alternative: bool,
+    alternative: RecoveryKind,
     repairing: bool,
     timer_question: bool,
 }
@@ -69,6 +75,8 @@ pub(super) fn run<'py>(mut preparation: Preparation<'py>) -> PyResult<Obj<'py>> 
         recovery: py.import("eva.application.turn_recovery")?.into_any(),
         receipts: ports.getattr("receipts")?.cast_into::<PyList>()?,
         completed: ports.getattr("completed")?,
+        rejected_timer: false,
+        read_candidate: preparation.read_candidate.take(),
         names: preparation.names.clone(),
         memory: py.None().into_bound(py),
         bridge: false,
@@ -77,6 +85,7 @@ pub(super) fn run<'py>(mut preparation: Preparation<'py>) -> PyResult<Obj<'py>> 
         prompt: PyString::new(py, "").into_any(),
         ports,
     };
+    state.rejected_timer = !state.completed.is_none() && state.rejected_timer()?;
     // Select the first model and the corresponding memory scope together.
     // The advisor and review run once, before either reader can start.
     let first = state.decide()?;
@@ -113,6 +122,8 @@ pub(super) fn run<'py>(mut preparation: Preparation<'py>) -> PyResult<Obj<'py>> 
                 return state.conflict("conversation model reused a completed call ID");
             }
             seen.call_method1("add", (id,))?;
+            // A new call supersedes the last receipt, including ephemeral voice and memory calls.
+            state.rejected_timer = false;
             if call
                 .getattr("name")?
                 .eq(state.api.getattr("MEMORY_SEARCH_ACTION")?)?
@@ -276,7 +287,7 @@ impl<'py> Cycle<'py> {
                     && self.review.getattr("promise_source")?.is(&self.completed))
             {
                 let current = if !self.completed.is_none() && !self.receipts.is_empty() {
-                    conversation_continuations(&self.ports, &self.completed)?
+                    conversation_continuations(&self.ports, &self.completed, &mut self.read_candidate)?
                 } else {
                     self.none()
                 };
@@ -291,7 +302,7 @@ impl<'py> Cycle<'py> {
                     return self.finish(&generated, &attempt.guard).map(Some);
                 }
             } else {
-                self.names = conversation_continuations(&self.ports, &self.completed)?;
+                self.names = conversation_continuations(&self.ports, &self.completed, &mut self.read_candidate)?;
             }
             return Ok(None);
         }

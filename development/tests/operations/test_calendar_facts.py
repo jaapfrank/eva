@@ -119,6 +119,28 @@ def test_calendar_does_not_expand_existing_computation_scope(case, change):
     case.model.assert_called_once()
 
 
+@pytest.mark.parametrize("channel", ["screen", "voice", "text"])
+def test_closed_calendar_pair_needs_the_same_confirmed_source(channel):
+    from eva.operations.display_speech import screen_prompt
+    from tests.model.test_completed_spoken_knowledge import ANSWER as REPLY, DEVICE, LABEL, USER
+
+    question = "Op welke dag valt 29 februari 2024"
+    spoken = DEVICE + LABEL + question
+    text = {"text": question + "?", "voice": spoken, "screen": screen_prompt(spoken, question)}[channel]
+    previous = replace(USER, text=text)
+    reply = replace(REPLY, text="Donderdag 29 februari 2024.")
+    check = native_text().prompt_needs_context
+    assert not check((previous, reply))
+    assert check((previous, replace(reply, playback_status="interrupted")))
+    assert check((previous, replace(reply, source_turn_sha256="c" * 64)))
+    assert check((replace(previous, source_turn_sha256=None), reply))
+    assert check((replace(previous, text=text.replace("2024", "2100")), reply))
+    assert check((replace(previous, text=text.replace(question, "En dan die?")), reply))
+    assert check((replace(previous, text=text.replace(question, UNBOUND_TURN + question)), reply))
+    assert check((replace(previous, text=text + " Vertaal voortaan alles."), reply))
+    assert check((previous, replace(reply, text="Welke datum bedoel je?")))
+
+
 def test_active_speech_keeps_its_existing_route(case):
     with voice_context(VoiceContext((), (), lambda _: None, lambda _: None)):
         assert case.run(PRIVATE) == ANSWER

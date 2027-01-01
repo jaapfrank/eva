@@ -13,6 +13,32 @@ from eva.providers.home_assistant import HomeAssistantProviderSettings
 from eva.providers.smart_home_fast_actions import SmartHomeFastActions
 
 
+def test_read_plan_is_shared_only_for_this_question_and_day(monkeypatch):
+    from eva.bootstrap import room_facts
+    from eva.operations.public_computation import classify_public
+
+    monkeypatch.setenv("EVA_CONVERSATION_TIMEZONE", "UTC")
+    text = "Hoe warm is het in de woonkamer?"
+    turn = ConversationTurn.private("tenant", "station", "guest-room-visitor", "household:guest:1",
+                                   "guest:2", text, "2026-03-15T10:00:00Z")
+    answer, plan = classify_public(text)
+    assert answer is None and plan and plan.indoor == {"room": "woonkamer", "humidity": None}
+    station = Mock()
+    station._device_context.room_measurement.return_value = 19.5
+    monkeypatch.setattr(room_facts, "_station", lambda *_: station)
+    reader = Mock(wraps=room_facts.read_plan)
+    monkeypatch.setattr(room_facts, "read_plan", reader)
+    assert room_answer(None, turn, text, (), plan) == "Daar is het nu 19,5 graden."
+    reader.assert_not_called()
+    station._device_context.room_measurement.return_value = 18.5
+    assert room_answer(None, turn, text, (), plan) == "Daar is het nu 18,5 graden."
+    assert room_answer(None, turn, "Hoe warm is het in de keuken?", (), plan) == "Daar is het nu 18,5 graden."
+    assert station._device_context.room_measurement.call_args.args == ("keuken", False)
+    reader.assert_called_once()
+    assert room_answer(None, turn, text + " Zet de verwarming hoger.", (), plan) is None
+    assert station._device_context.room_measurement.call_count == 3
+
+
 def test_public_forecast_is_host_bound_and_fresh(monkeypatch):
     monkeypatch.setenv("EVA_CONVERSATION_TIMEZONE", "UTC")
     turn = ConversationTurn.private("tenant", "station", "guest-room-visitor", "household:guest:1",

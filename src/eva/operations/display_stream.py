@@ -284,6 +284,7 @@ def response(service, call, turns, tid, text, check, permitted):
             raise InactiveTurn()
         public = turns.public_fact
         identity = ("public",) if public else turns.reader_identity
+        private_task = bool(turns.private_task and turns.server_pcm and identity and identity[0] == "owner")
         if not public and identity and audience:
             if turns.reader:
                 turns.reader.stop.set()
@@ -339,7 +340,7 @@ def response(service, call, turns, tid, text, check, permitted):
         field = "pcm24" if turns.server_pcm else "mp3"
         deadline = 0.0
         saved = []
-        limit = 320 if turns.private_task and identity and identity[0] == "owner" else 120
+        limit = 320 if private_task else 120
         try:
             while True:
                 check()
@@ -392,6 +393,11 @@ def response(service, call, turns, tid, text, check, permitted):
             reason = "inactive"
         finally:
             with turns.lock:
+                # Another authorized question may reuse the fully delivered audio.
+                # Never extend its original lifetime on repeated playback.
+                if (completed and private_task and replay and clip and turns.current == tid
+                        and turns.reader_identity == identity and time.monotonic() < clip[1]):
+                    turns.last_clip = clip
                 if not completed and keep_reader and turns.reader is current and current:
                     current.stop.set()
                 if (completed and output.reusable and output.identity is not None

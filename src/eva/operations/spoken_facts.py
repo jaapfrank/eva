@@ -146,7 +146,9 @@ def public_fact_reply(service, call, text, *, instant=None, clock_only=False):
     start = time.monotonic()
     try:
         # Keep unrelated speech independent of profile I/O and network waits.
-        probe = parse_fact(fresh, date.today(), previous=previous.last if previous else None)
+        day = date.today()
+        prior = previous.last if previous and 0 <= start - previous.answered < 90 else None
+        probe = parse_fact(fresh, day, previous=prior)
         if clock_only and (probe is None or probe.kind != "clock"):
             return None
         if probe is None:
@@ -161,7 +163,9 @@ def public_fact_reply(service, call, text, *, instant=None, clock_only=False):
         facts = extensions.setdefault(_SCOPE, _CallFacts())
         with facts.lock:
             age = time.monotonic() - facts.answered
-            req = parse_fact(fresh, now.date(), previous=facts.last if 0 <= age < 90 else None)
+            current = facts.last if 0 <= age < 90 else None
+            # Reinterpret only when the local day or a concurrent turn changed.
+            req = probe if day == now.date() and current == prior else parse_fact(fresh, now.date(), previous=current)
             if req is None:
                 return None
             reused = req.kind == "weather" and req == facts.last and 0 <= age < 15 and bool(facts.reply)

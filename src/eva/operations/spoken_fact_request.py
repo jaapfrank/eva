@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 from eva.adapters.local_tokenizer import native_text
 
@@ -30,11 +30,20 @@ def from_offset(request: _Offset | None, today: date) -> FactRequest | None:
     return FactRequest(kind, today + timedelta(days=offset) if offset is not None else None, focus)
 
 
-def indoor_measurement(text: str) -> dict[str, str | None] | None:
-    if not text or len(text) > 240:
-        return None
-    match = native_text().voice_room(text.casefold())
-    return {"room": match[0], "humidity": match[1]} if match else None
+@dataclass(frozen=True)
+class ReadPlan:
+    """One local interpretation, valid only for this utterance and local day."""
+    text: str
+    now: datetime
+    fact: FactRequest | None
+    indoor: dict[str, str | None] | None
+    action: str | None
+
+
+def read_plan(text: str, now: datetime) -> ReadPlan:
+    fact, room, action = native_text().voice_read(text, now.weekday())
+    indoor = {"room": room[0], "humidity": room[1]} if room else None
+    return ReadPlan(text, now, from_offset(fact, now.date()), indoor, action)
 
 
 def parse_fact(text: str, today: date, *, previous: FactRequest | None = None) -> FactRequest | None:

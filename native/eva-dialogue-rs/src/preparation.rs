@@ -28,6 +28,7 @@ pub(super) struct Preparation<'py> {
     seen: Bound<'py, PySet>,
     direct: bool,
     pub(super) names: Obj<'py>,
+    pub(super) read_candidate: Option<(Obj<'py>, Obj<'py>)>,
 }
 
 fn conflict<T>(api: &Obj<'_>, message: &str) -> PyResult<T> {
@@ -139,6 +140,7 @@ impl<'py> Preparation<'py> {
             seen: PySet::empty(py)?,
             direct: false,
             names: empty,
+            read_candidate: None,
         })
     }
     fn checkpoint(&self) -> PyResult<()> {
