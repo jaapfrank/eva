@@ -181,11 +181,12 @@ class CoreTurns:
         self.gemini_language: str | None = None
         self.gemini_voice: str | None = None
         self.surface = ""
-        self.last_clip: tuple[bytes, float, tuple[str, ...]] | None = None
+        self.last_clip: tuple[bytes, float, tuple[str, ...], tuple[str, ...] | None] | None = None
         self.last_public: tuple[FactRequest, float] | None = None
         self.public_fact = False
         self.render_scope: tuple[str, ...] = ()
         self.reader_voice: _ReaderVoice | None = None
+        self.reader_identity: tuple[str, ...] | None = None
         self.reader: Any = None
         self.reader_setup = threading.Lock()
         self.current: str | None = None
@@ -203,6 +204,7 @@ class CoreTurns:
             self.current = turn_id
             self.expected = None
             self.public_fact = False
+            self.reader_identity = None
 
 
 def microphone(hub, payload: Mapping[str, Any]):

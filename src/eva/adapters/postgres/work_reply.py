@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import datetime
+import re
 from uuid import NAMESPACE_URL, uuid5
 
 import sqlalchemy as sa
@@ -120,6 +121,51 @@ def preceding_work(service, turn):
         if intervening:
             return ()
     return _source_work(service, turn, rows[0][0])
+
+
+def named_owner_work(service, turn, topic: str, channels: tuple[str, ...]):
+    """Resolve a single retained task whose original user request names the subject.
+
+    The work index also searches generated titles and results. Neither is
+    sufficient evidence that the speaker meant that task.
+    """
+    from eva.adapters.postgres.work_source_retention import retained_source_guard
+    from eva.application.direct_contact import routing_text
+    from eva.contracts.delegated_digital_work import DelegatedDigitalWorkSpec
+
+    service.validate_authority(turn)
+    now = service.now()
+    rows = service.store.list_owned(**service._owner, query=topic, limit=9, retained_at=now)
+    if len(rows) >= 9:
+        return None
+    pattern = re.compile(r"(?<!\w)" + re.escape(topic) + r"(?!\w)", re.IGNORECASE)
+    selected = None
+    for work in rows:
+        spec = work.spec
+        if type(spec) is not DelegatedDigitalWorkSpec or work.updated_at > datetime.fromisoformat(turn.occurred_at):
+            return None
+        source = spec.source
+        same_owner = source.principal_id == turn.principal_id
+        private_bridge = source.conversation_id.startswith("telegram:") and source.principal_id == source.conversation_id
+        if source.conversation_id not in channels or not (same_owner or private_bridge):
+            return None
+        with retained_source_guard(service, spec, compacted_result=True) as original:
+            if original is None:
+                # A verified compacted ingress grants no right to restore
+                # its words. Only a named retained result may be consulted.
+                if (work.state not in {"verified", "succeeded"} or not work.result
+                        or not pattern.search(work.title) or not pattern.search(spec.task)):
+                    return None
+            else:
+                if original.project_id is not None or original.observation_binding is not None:
+                    return None
+                if not pattern.search(routing_text(original.text)):
+                    continue
+            if selected is not None:
+                return None
+            selected = work
+    service.validate_authority(turn)
+    return selected
 
 
 def _source_work(service, turn, original):

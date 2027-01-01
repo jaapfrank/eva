@@ -1,4 +1,4 @@
-"""Short-lived, single-use output on a live display lease. Never handles microphone data."""
+"""Single-use audio on a bounded, microphone-free reader for one display lease."""
 from __future__ import annotations
 
 import asyncio
@@ -56,10 +56,14 @@ class _Output:
         self.key = None
         self.tid = None
         self.claimed = False
+        self.reusable = False
+        self.identity: tuple[str, ...] | None = None
+        self.idle_since: float | None = None
         self.failed = False
         self.started = time.monotonic()
 
     def send(self, text):
+        self.idle_since = None
         self.connect.set()
         self.text = text
         self.key = _digest(text)
@@ -110,17 +114,25 @@ class _Output:
                     check()
                     if reader.get("media") != "render" or reader.get("protocol") != "codex_v3":
                         raise InactiveTurn()
-                    _send(proc.stdin, {"sdp": reader["answer_sdp"], "stream": True, "pcm": turns.server_pcm})
+                    self.reusable = turns.server_pcm and turns.bind_speaker_turn
+                    _send(proc.stdin, {"sdp": reader["answer_sdp"], "stream": True,
+                                       "pcm": turns.server_pcm, "reuse": self.reusable})
                     if _line(proc, 32, 8, check) != "ready":
                         raise InactiveTurn()
-                    while not self.submitted.wait(.2):
+                    while True:
+                        while not self.submitted.wait(.2):
+                            check()
+                            with turns.lock:
+                                if not self.submitted.is_set() and not self.claimed and self.expired():
+                                    self.stop.set()
+                                    return
                         check()
-                        if time.monotonic() - self.started > 22:
-                            raise TimeoutError()
-                    check()
-                    _send(proc.stdin, self.text)
-                    self.text = ""
-                    self._read(proc, check)
+                        self.submitted.clear()
+                        _send(proc.stdin, self.text)
+                        self.text = ""
+                        self._read(proc, check)
+                        if not self.reusable:
+                            return
                 finally:
                     if proc.poll() is None:
                         proc.kill()
@@ -138,11 +150,18 @@ class _Output:
                 else:
                     _CAPACITY.release()
 
+    def expired(self):
+        now = time.monotonic()
+        if self.idle_since is None:
+            return now - self.started > 22
+        return now - self.idle_since > 18 or now - self.started > 70
+
     def _read(self, proc, check):
         # Multiple NDJSON records may arrive in one OS read.
         t0 = time.monotonic()
         data = bytearray()
         first = True
+        done = False
         while time.monotonic() - t0 < 61:
             check()
             if not select.select([proc.stdout], [], [], .2)[0]:
@@ -156,9 +175,17 @@ class _Output:
                 if packet in (b"!prefix", b"!final"):
                     print("Eva wall transcript rejected reason=" + ("prefix" if packet == b"!prefix" else "final"), flush=True)
                     raise ValueError("reader transcript mismatch")
+                if done:
+                    if packet != b"ready" or data:
+                        raise ValueError("unexpected reader output")
+                    self.packets.put(None, timeout=1)
+                    return
                 if packet == b"done":
                     if first:
                         raise ValueError("silent reader")
+                    if self.reusable:
+                        done = True
+                        continue
                     self.packets.put(None, timeout=1)
                     return
                 if not packet or len(packet) > 32768:
@@ -187,7 +214,7 @@ def _send(pipe, value):
 def _reserve(service, call, turns, wait=0.0, *, local_only=False):
     # Caller holds the turns lock. An output never crosses microphones.
     output = turns.reader
-    if output and not output.stop.is_set() and not output.claimed and time.monotonic() - output.started < 21:
+    if output and not output.stop.is_set() and not output.claimed and not output.expired():
         if not local_only:
             output.connect.set()
         return output
@@ -238,7 +265,7 @@ def prepare(service, call, turns, tid, *, speculative=False, preview=None, words
             if hint and _fact_audio(scope, _digest(hint)):
                 return
         output = _reserve(service, call, turns)
-        if output and preview and len(preview) <= 240 and not output.key:
+        if output and preview and len(preview) <= 240 and not output.key and output.idle_since is None:
             output.tid = tid
             output.send(preview)
 
@@ -256,12 +283,20 @@ def response(service, call, turns, tid, text, check, permitted):
         if turns.current != tid:
             raise InactiveTurn()
         public = turns.public_fact
+        identity = ("public",) if public else turns.reader_identity
+        if not public and identity and audience:
+            if turns.reader:
+                turns.reader.stop.set()
+            turns.last_clip = None
+            raise InactiveTurn()
         scope = _fact_scope(turns) if public else ()
         cached = _fact_audio(scope, key) if scope else ()
         current = turns.reader
         clip, turns.last_clip = turns.last_clip, None
-        replay = cached or (clip[2] if clip and clip[0] == key and time.monotonic() < clip[1] else ())
-        if current and (replay or (current.key and (current.tid != tid or current.key != key))):
+        replay = cached or (clip[2] if clip and clip[0] == key and clip[3] == identity
+                            and time.monotonic() < clip[1] else ())
+        if current and (replay or (current.key and (current.tid != tid or current.key != key))
+                        or (current.idle_since is not None and current.identity != identity)):
             current.stop.set()
         if replay:
             output = turns.reader = _Output()
@@ -274,6 +309,7 @@ def response(service, call, turns, tid, text, check, permitted):
         if not output:
             raise InactiveTurn()
         output.claimed = True
+        output.identity = identity
         if not output.key:
             output.send(text)
 
@@ -289,6 +325,7 @@ def response(service, call, turns, tid, text, check, permitted):
             fresh = _reserve(service, call, turns)
             if fresh:
                 fresh.claimed = True
+                fresh.identity = identity
                 fresh.send(text)
             return fresh
 
@@ -339,7 +376,7 @@ def response(service, call, turns, tid, text, check, permitted):
                             if scope:
                                 _fact_audio(scope, key, tuple(saved))
                             else:
-                                turns.last_clip = (key, time.monotonic() + 30, tuple(saved))
+                                turns.last_clip = (key, time.monotonic() + 30, tuple(saved), identity)
                 if completed:
                     print(f"Eva wall playback sent format={field}", flush=True)
                 body = {"done": True} if completed else {field: packet}
@@ -349,7 +386,14 @@ def response(service, call, turns, tid, text, check, permitted):
         except RuntimeError:
             reason = "inactive"
         finally:
-            output.stop.set()
+            with turns.lock:
+                if (completed and output.reusable and output.identity is not None
+                        and turns.current == tid and turns.reader is output and not output.stop.is_set()):
+                    output.key = output.tid = None
+                    output.claimed = False
+                    output.idle_since = time.monotonic()
+                else:
+                    output.stop.set()
             if not completed:
                 print(f"Eva wall playback interrupted reason={reason} packets={len(saved)} retry={int(retried)}", flush=True)
 

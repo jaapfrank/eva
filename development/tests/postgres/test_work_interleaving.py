@@ -26,8 +26,7 @@ from tests.postgres.test_delegated_delivery_store import NOW
 from tests.postgres.test_delegated_work_store import _id, _release, _seed_authority, _usage
 
 
-def test_private_tasks_keep_their_own_result_and_stop_target(delegated_engine):
-    label = "private-interleaving"
+def _private_work_fixture(delegated_engine, label):
     scope, _, binding = _seed_authority(delegated_engine, label)
     owner = _id(label, "principal")
     store = PostgresDelegatedWorkStore(delegated_engine, scope)
@@ -40,7 +39,6 @@ def test_private_tasks_keep_their_own_result_and_stop_target(delegated_engine):
     clock = [NOW]
     service = DelegatedWorkOwnerService(store, owner_principal_id=owner,
         principal_binding_id=binding, clock=lambda: clock[0], digital_profile=profile)
-    commands = DelegatedWorkConversationCommands(service=service)
     runtime = object.__new__(PostgresHindsightMemoryRuntime)
     runtime._runtime_tenant_id = "tenant:" + label
     runtime._runtime_installation_id = "installation:" + label
@@ -56,16 +54,25 @@ def test_private_tasks_keep_their_own_result_and_stop_target(delegated_engine):
             reply_context=(None if quote is None else ConversationReplyContext(
                 quote.message_id, quote.text, quote.occurred_at)))
 
-    def command(turn):
-        answer = commands.handle(turn, principal_binding_id=binding)
-        assert answer is not None
-        return answer.text
-
     def start_digital(turn):
         journal.admit(turn)
         journal.commit_reply(turn, GroundedReply(turn.conversation_id, turn.message_id,
             "Ik ga ermee aan de slag.", (), turn.occurred_at, "controlled-contact"))
         return service.execute("digital", turn, task=turn.text, request_key=turn.message_id)["work"]["work_id"]
+
+    return runtime, service, journal, clock, message, start_digital
+
+
+def test_private_tasks_keep_their_own_result_and_stop_target(delegated_engine):
+    runtime, service, journal, clock, message, start_digital = _private_work_fixture(
+        delegated_engine, "private-interleaving")
+    store, binding = service.store, service.principal_binding_id
+    commands = DelegatedWorkConversationCommands(service=service)
+
+    def command(turn):
+        answer = commands.handle(turn, principal_binding_id=binding)
+        assert answer is not None
+        return answer.text
 
     def delivered(source, acknowledgement, update_id):
         telegram = PostgresTelegramIngressStore(delegated_engine, tenant_id=source.tenant_id,
@@ -197,6 +204,62 @@ def test_private_tasks_keep_their_own_result_and_stop_target(delegated_engine):
     assert service.active_work_metadata(followup) == {"jobs": [], "truncated": False}
     assert service.list_research(first) == ()
     assert service.research_id(first) is None
+
+
+def test_wall_follows_only_a_unique_current_owner_task_from_another_channel(delegated_engine):
+    from types import SimpleNamespace
+
+    from eva.application.memory_audience import HouseholdConsentReference, MemoryAudience
+    from eva.bootstrap.delegated_work_commands import wall_task_reply
+    from eva.contracts.delegated_digital_work import DelegatedDigitalWorkResult
+
+    runtime, service, _, clock, message, start_digital = _private_work_fixture(
+        delegated_engine, "wall-status-owner")
+    store, binding = service.store, service.principal_binding_id
+    dashboard = f"dashboard:{binding}"
+    sources = SimpleNamespace(_owner=service.owner_principal_id, _binding=binding, owner_identity=lambda **kw: {},
+                              _private_channels=lambda turn: (dashboard, "telegram:101"))
+    setattr(runtime, "private_person_memory_sources", lambda pid: sources)
+    first = start_digital(message(1, "Maak de plattegrond zichtbaar"))
+    assert service.digital_profile is not None
+    claim = store.claim_next(worker_id="worker:isolated", release=service.digital_profile.release,
+                             now=NOW + timedelta(seconds=2))
+    assert claim is not None and claim.spec.work_id == first
+    call = store.start_call(claim, now=NOW + timedelta(seconds=3))
+    assert call is not None
+    output = "De [plattegrond](https://example.invalid/map) is ingesteld. De zichtbaarheid is onbevestigd."
+    clock[0] = NOW + timedelta(seconds=4)
+    result = DelegatedDigitalWorkResult.model_validate(dict(
+        contract="DelegatedDigitalWorkResult/v4", schema_version=4, work_id=first,
+        call_id=call.call_id, spec_sha256=call.spec.sha256, output=output,
+        output_sha256=hashlib.sha256(output.encode()).hexdigest(), usage=_usage().to_payload(),
+        completed_at=clock[0].strftime("%Y-%m-%dT%H:%M:%SZ")))
+    store.record_success(call, result, now=clock[0])
+    start_digital(message(5, "Vergelijk de begrotingen"))
+    prefix = "[Stemherkenning: geverifieerde spreker is Test (89% stemmatch)] "
+    question = replace(message(6, prefix + "Is de plattegrond gelukt?"),
+                       conversation_id=dashboard, message_id="wall:6")
+    answer = wall_task_reply(runtime, question)
+    assert answer and "ingesteld" in answer and "onbevestigd" in answer
+    assert "https://" not in answer
+    assert wall_task_reply(runtime, replace(question, text=prefix + "Is het gelukt met de plattegrond?")) == answer
+    for words in ("Is de plattegrond gelukt?", prefix + "Is de plattegrond gelukt? Doe het opnieuw.",
+                  prefix + "Is het gelukt met de lichtscène?"):
+        assert wall_task_reply(runtime, replace(question, text=words)) is None
+    guest = replace(question, conversation_id="household:home:conversation:test",
+                    message_id="household:home:conversation:test:request:1",
+                    audience=MemoryAudience.household(
+                        principal_id=question.principal_id, household_id="home",
+                        consent_ref=HouseholdConsentReference(question.principal_id, "home", "household-consent:test")))
+    assert wall_task_reply(runtime, guest) is None
+    sources._private_channels = lambda turn: (dashboard,)
+    assert wall_task_reply(runtime, question) is None
+    sources._private_channels = lambda turn: (dashboard, "telegram:101")
+    assert len(store.list_owned(**service._owner)) == 2
+    assert store.load(first, **service._owner).state == "succeeded"
+    assert "wachtrij" in (wall_task_reply(runtime, replace(question, text=prefix + "Is het gelukt met de begrotingen?")) or "")
+    start_digital(message(7, "Controleer de plattegrond van de schuur"))
+    assert wall_task_reply(runtime, replace(question, occurred_at=message(8, "Vraag").occurred_at)) is None
 
 
 def test_private_retrieval_of_voice_work_never_publishes_to_the_wall(delegated_engine, tmp_path, monkeypatch):

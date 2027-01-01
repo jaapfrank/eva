@@ -29,6 +29,89 @@ _STATUS = re.compile(
 )
 
 
+# Only a named completion check. Compound requests and references without a
+# subject remain on the full conversation path.
+_TOPIC = r"(?:de |het |mijn |onze )?([^\W\d_]{4,80})"
+_COMPLETION = r"(?:al )?(?:gelukt|klaar|af|gereed|uitgevoerd)"
+_NAMED_STATUS = re.compile(
+    rf"is (?:{_TOPIC} {_COMPLETION}|(?:het|dat|dit) {_COMPLETION} met {_TOPIC})",
+    re.IGNORECASE,
+)
+
+
+def _work_text(work) -> str:
+    from eva.application.work_failure_notice import delivery_outcome
+    from eva.application.work_result_presentation import readable_work_result
+
+    outcome = delivery_outcome(work)
+    if outcome:
+        return readable_work_result(outcome.output)
+    if work.stop_requested_at or work.state == "stopped":
+        return "De opdracht is gestopt. Ik heb geen afgerond resultaat."
+    if work.state == "admitted":
+        return "De opdracht staat in de wachtrij. Ik heb nog geen resultaat."
+    if work.state == "call_started":
+        return "De opdracht is gestart. Ik heb nog geen bevestigde uitkomst."
+    return "Ik heb voor deze opdracht geen bevestigde uitkomst."
+
+
+def wall_task_reply(runtime, turn: ConversationTurn) -> str | None:
+    """Read an existing result only for the current private owner on the shared wall."""
+    from eva.application.direct_contact import _SPEAKER, split_device
+    from eva.application.initiative_execution import require_initiative_context
+
+    service = getattr(runtime, "_delegated_work_owner_service", None)
+    if (service is None or turn.audience.kind != "private_person"
+            or turn.principal_id != str(service.owner_principal_id)
+            or turn.audience.principal_id != turn.principal_id
+            or turn.conversation_id != f"dashboard:{service.principal_binding_id}"
+            or turn.project_id is not None or turn.reply_context is not None
+            or turn.media_context is not None or turn.observation_binding is not None
+            or len(turn.text) > 400 or "\n" in turn.text or "\r" in turn.text):
+        return None
+    _, words = split_device(turn.text)
+    speaker = _SPEAKER.match(words)
+    if not speaker:
+        return None
+    question = " ".join(words[speaker.end():].split()).rstrip("?.!")
+    match = _NAMED_STATUS.fullmatch(question)
+    if not match or require_initiative_context(turn) is not None:
+        return None
+    from eva.adapters.local_tokenizer import native_text
+    from eva.adapters.postgres.work_reply import named_owner_work
+    from eva.adapters.postgres.work_source_retention import WorkSourceUnavailable
+    from eva.application.cancellation import WorkInterrupted
+    from eva.application.conversation import ConversationConflict
+
+    try:
+        reader = runtime.private_person_memory_sources(turn.principal_id)
+        if reader._owner != service.owner_principal_id or reader._binding != service.principal_binding_id:
+            return None
+        reader.owner_identity(now=service.now())
+        channels = reader._private_channels(turn)
+        if turn.conversation_id not in channels:
+            return None
+        subject = match[1] or match[2]
+        work = named_owner_work(service, turn, subject, channels)
+        if work is None:
+            return None
+        text = _work_text(work)
+        if len(text) > 4096:
+            return None
+        result = native_text().clean_spoken_dutch(text, 4096)
+        current = runtime.private_person_memory_sources(turn.principal_id)
+        if current._private_channels(turn) != channels:
+            return None
+        service.validate_authority(turn)
+        return result or None
+    except WorkSourceUnavailable:
+        return None
+    except (ConversationConflict, WorkInterrupted):
+        raise
+    except (AttributeError, LookupError, OSError, RuntimeError, TypeError, ValueError):
+        return None
+
+
 class DelegatedWorkConversationCommands:
     """Keep existing Telegram phrases on the shared owner lifecycle."""
 
@@ -58,20 +141,7 @@ class DelegatedWorkConversationCommands:
             if work is None:
                 self.validate_authority(turn)
                 return self._reply(turn, "Welke opdracht bedoel je?")
-            from eva.application.work_failure_notice import delivery_outcome
-            from eva.application.work_result_presentation import readable_work_result
-
-            outcome = delivery_outcome(work)
-            if outcome:
-                text = readable_work_result(outcome.output)
-            elif work.stop_requested_at or work.state == "stopped":
-                text = "De opdracht is gestopt. Ik heb geen afgerond resultaat."
-            elif work.state == "admitted":
-                text = "De opdracht staat in de wachtrij. Ik heb nog geen resultaat."
-            elif work.state == "call_started":
-                text = "De opdracht is gestart. Ik heb nog geen bevestigde uitkomst."
-            else:
-                text = "Ik heb voor deze opdracht geen bevestigde uitkomst."
+            text = _work_text(work)
             self.validate_authority(turn)
             return self._reply(turn, text)
         text = task_engine().delegation_command(self._service, turn, principal_binding_id, _SPAWN)
@@ -106,4 +176,4 @@ class DelegatedWorkConversationCommands:
 
 
 
-__all__ = ["DelegatedWorkConversationCommands"]
+__all__ = ["DelegatedWorkConversationCommands", "wall_task_reply"]
