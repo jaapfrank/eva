@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 28 december · Breng de afhankelijkheden per bestand in kaart. Verwijder dubbele stappen bij gereedschapskeuze, acties, herhaalplanning en spraak. Controleer gelijk gedrag, de geladen bibliotheken en het geheugen na installatie. Volledige omzetting blijft open.
+Volgende stap: Toets één gesprek over meerdere beurten. Verbind een eerder idee aan passend initiatief, controleer beweringen over uitvoering en herstel een tijdelijke fout vóór aflevering. Meet ingrijpen, hoorbare reactie en verbruik tot het resultaat.
 
 ## Voortgang
 
@@ -21,11 +21,11 @@ Volgende stap: 28 december · Breng de afhankelijkheden per bestand in kaart. Ve
 
 ## Prioriteitsvolgorde (gegenereerd)
 
-1. Fase 1 · Continue Liquid-Tijdskern (dx/dt), 15+ LLM-catalogus als verwisselbaar taalorgaan & strikt privé Telegram (default-deny, 0 antwoorden aan vreemden, uitsluitend eenmalige 256-bit eigenaar-uitnodigingslink zonder agent/principal-gedoe) (M3.3, E1.10, E1.13, E2.1, E2.2, E2.5, O1.1).
-2. Fase 2 · Fysieke Huis-Proprioceptie (Spatial Presence Field incl. Hue/Zigbee & Wi-Fi bewegingsveld), actieve LAN-ontdekking (óók zonder Home Assistant, zoals Lidl/Tuya-, ONVIF- of RTSP-camera's), pre-LLM wachtwoordkluis & Digitale Organogenese (éénmalige LLM-synthese naar 2ms deterministische micro-drivers zonder LLM-tokens) (E1.6, E1.12, E2.8, E4.15).
-3. Fase 3 · Causale Tijdmachine & Counterfactual Droom-Ontdekking (oorzaak->gevolg graaf i.p.v. LLM-gokken), één onfeilbare taakafleverroute in delegated_work_delivery.py, duurzame 429/503-overleving (E1.14) & genetische zelfreparatie (E4.16, E4.19; E4.18 technisch behouden).
-4. Fase 4 · Alomtegenwoordige Eva HoloStage (UniFi Screen APK met gaze-to-talk, Chromecast/Google TV op-het-scherm-toveren + afstandsbediening-mic, iPhone/Android Eva Pocket met live camera + Tailscale HTTPS én gedeelde HA-boodschappenlijst/gezinskaarten), Lokale Stem- & Multi-Frame Gezichtsherkenning voor Jaap & Lola (ECAPA-TDNN + ArcFace zonder 'wie is dit?'-spam), Sub-300ms Single-Hop Spraak & Zero-UI Anticipatie (P1-02, E1.6–E1.12, E4.11, AU-008 + C3.5→C3.4→C4.1→C3.6, C4.3; P1-03/P1-04/P1-06 grenzen behouden).
-5. Fase 5 · Symbiotische Co-Evolutie, parallelle gezinswaarneming, zeven dagen echt gezinsgebruik & expliciete eigenaaracceptatie (P1-05, F2.1 → F2.2; P2.1 en C4.3 geparkeerd; E2.6 door eigenaar ingetrokken).
+1. Karakter en initiatief · Werk met de juiste herinneringen iets bruikbaars uit. Controleer uitstel, correctie, wissen en timing per persoon (E1.6–E1.12).
+2. Zelfstandig werk · Herstel de opdracht, controleer het effect bij de bron en lever één keer. Toon later hergebruik aan (E1.14, E4.15, E4.16, E4.19).
+3. Gesprek en spraak · Deel beslissingen over scherm, stem en taken. Meet na rust, tijdens onderbreking en bij een andere spreker (C3.4–C3.6, C4.1, E4.11).
+4. Gezamenlijke release · Vergelijk dezelfde en anders geformuleerde invoer. Controleer verwijderde routes, menselijke hulp, tijd en werkelijk tokengebruik op de geïnstalleerde versie.
+5. Praktijk · Zeven dagen gezinsgebruik op één stabiele versie, daarna het oordeel van de eigenaar over nut, initiatief en herkenbaarheid (F2.1, F2.2).
 
 ## Open taken
 
@@ -59,10 +59,10 @@ Geen voltooide functie; oorspronkelijke criteria en bewijs blijven bewaard.
 
 ## Van jou
 
-Geen handmatige Google-inrichting door Codex. Eva moet eerst zelf de volledige aansluiting en geldige activatielink opleveren, of een echte ontbrekende voorwaarde aantonen.
+De teams controleren eerst de werking. De bewoner beoordeelt later herkenbaarheid, timing en nut in het dagelijks gebruik.
 
 ## Details en historie
 
 Alle oorspronkelijke eindvoorwaarden, bewijs, fouten en vervolgstappen staan in het [JSON-werkbord](../design/product/execution-workboard-v1.json).
 De volgorde staat in [AFRONDINGSPLAN](AFRONDINGSPLAN.md).
-Het oorspronkelijke werkbord staat in [development/archive/history/eva2/design/product/execution-workboard-v1.json](../archive/history/eva2/design/product/execution-workboard-v1.json).
+Het oorspronkelijke werkbord staat in [development/archive/history/eva2/design/product/execution-workboard-v1.json](..\archive\history\eva2\design\product\execution-workboard-v1.json).
