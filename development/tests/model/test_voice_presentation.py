@@ -25,7 +25,8 @@ def test_voice_format_is_stable_instruction_before_historical_context(tmp_path):
     assert context.spoken_instructions() not in history
     own_state = instructions.split("Jouw duurzame eigen toestand:\n", 1)[1].split("Recente gesprekstijdlijn:", 1)[0]
     assert context.spoken_instructions() not in own_state
-    assert "Lopende opdrachten in deze sessie" in own_state
+    assert "Lopende opdrachten in deze sessie" not in own_state
+    assert "Bekende taakresultaten" not in own_state
     assert instructions.count("Actuele mondelinge antwoordvorm:") == 1
 
 

@@ -90,9 +90,14 @@ def test_unknown_extension_after_24_unrelated_names_is_direct_on_the_first_reque
 def test_local_match_uses_only_registered_schema_and_keeps_native_fallback(tmp_path, monkeypatch, query, rows):
     tools = phase(tmp_path, monkeypatch, "En nu de meting.", completed=discovery(query, rows),
                   expected=METER.name)
-    assert {"type": "tool_search"} in tools
-    assert any(item["name"] == OTHER[0].name and item["defer_loading"] is True
-               for group in tools for item in group.get("tools", ()))
+    assert "unsafe" not in repr(tools)
+    if rows:
+        assert rows[0]["name"] in repr(tools)
+        assert OTHER[0].name not in repr(tools)
+    else:
+        assert {"type": "tool_search"} in tools
+        assert any(item["name"] == OTHER[0].name and item["defer_loading"] is True
+                   for group in tools for item in group.get("tools", ()))
 
 
 @pytest.mark.parametrize("text,unrelated", (
@@ -105,7 +110,10 @@ def test_weak_hits_and_empty_discovery_do_not_guess_a_tool(tmp_path, monkeypatch
     rows = [{"name": unrelated}] if unrelated else []
     tools = phase(tmp_path, monkeypatch, text, completed=discovery(text, rows))
     assert {"type": "tool_search"} in tools
-    assert any(item["name"] == METER.name for group in tools for item in group.get("tools", ()))
+    if unrelated:
+        assert unrelated in repr(tools) and METER.name not in repr(tools)
+    else:
+        assert any(item["name"] == METER.name for group in tools for item in group.get("tools", ()))
 
 
 def test_matched_but_revoked_or_invented_names_never_become_available(tmp_path, monkeypatch):
@@ -158,6 +166,38 @@ def test_failed_selection_keeps_search_and_does_not_repeat_the_action(tmp_path, 
     failure = replace(measured(), output={"status": "verified", "result": {"ok": False}})
     tools = phase(tmp_path, monkeypatch, "Ga door.", prior=prior, completed=failure)
     assert {"type": "tool_search"} in tools and OTHER[0].name in repr(tools)
+
+
+def test_scoped_discovery_keeps_live_actions_controls_and_new_hits_only():
+    from eva_text_rs import compact_catalog
+
+    controls = ("stop_related_work", "cancel_scheduled_work", "control_or_read_smart_home", "custom_extension")
+    names = (*ALLOWED, *controls, "save_workspace_document")
+    deferred = frozenset((*ALLOWED[1:], *controls[:3]))
+
+    def offered(*receipts):
+        return compact_catalog(names, deferred, receipts, frozenset())[0]
+
+    first = discovery("pomp", [{"name": METER.name}, {"name": REVOKED.name}])
+    second = discovery("issues", [{"name": GITHUB.name}])
+    assert offered(first) == (DISCOVERY.name, METER.name, *controls)
+    assert offered(first, second) == (DISCOVERY.name, GITHUB.name, *controls)
+    assert offered(first, measured(), second) == (DISCOVERY.name, GITHUB.name, METER.name, *controls)
+    assert offered(first, discovery("extra", [])) == names
+
+
+@pytest.mark.parametrize("output", (
+    {"status": "failed", "result": {"tools": [{"name": METER.name}]}},
+    {"status": "verified", "result": {"ok": False, "tools": [{"name": METER.name}]}},
+    {"status": "verified", "result": {"tools": [{"name": METER.name}, {}]}},
+    {"status": "verified", "result": {"tools": "invalid"}},
+    {"status": "verified", "result": {"tools": [{"name": REVOKED.name}]}},
+))
+def test_unusable_discovery_restores_current_grants(output):
+    from eva_text_rs import compact_catalog
+
+    receipt = replace(discovery("pomp", []), output=output)
+    assert compact_catalog(ALLOWED, frozenset(ALLOWED[1:]), (receipt,), frozenset()) == (ALLOWED, "")
 
 
 def test_selected_schema_retains_other_proven_actions_and_controls_without_affecting_voice_or_projects():

@@ -34,6 +34,11 @@ NAMED_STATUS = re.compile(
 )
 
 
+def wall_status_pattern() -> str:
+    """Delivery hint for the wall. The server independently checks the complete utterance."""
+    return NAMED_STATUS.pattern.replace(r"[^\W\d_]", r"\p{L}")
+
+
 def split_device(text: str) -> tuple[str, str]:
     """Separate one presentation prefix. Never use it to authorize actions."""
     device = _DEVICE.match(text)

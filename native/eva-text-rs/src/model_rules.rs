@@ -2,7 +2,7 @@
 //! No receipt or search result can add a schema or dispatch a call.
 use super::relevance;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList, PyTuple};
+use pyo3::types::{PyDict, PyTuple};
 use std::collections::{BTreeSet, HashSet};
 
 type Obj<'p> = Bound<'p, PyAny>;
@@ -143,64 +143,6 @@ fn model_preference(
     .map(|names| (Some(names), false))
 }
 
-// Keep native search after an empty result, connector lookup or failure.
-// Only close a full catalog when a locally found action actually succeeded.
-fn selected(names: &Obj<'_>, deferred: &HashSet<String>, receipts: &Obj<'_>) -> PyResult<bool> {
-    let n = receipts.len()?;
-    if n < 2 || !names.contains("discover_tools")? {
-        return Ok(false);
-    }
-    let latest = receipts.get_item(n - 1)?;
-    let name = latest
-        .getattr("call")?
-        .getattr("name")?
-        .extract::<String>()?;
-    if !deferred.contains(&name) || !names.contains(name.as_str())? {
-        return Ok(false);
-    }
-    let module = names.py().import("eva.application.outcome_learning")?;
-    for index in (0..n - 1).rev() {
-        let search = receipts.get_item(index)?;
-        let action = search
-            .getattr("call")?
-            .getattr("name")?
-            .extract::<String>()?;
-        if relevance::SEARCH.contains(&action.as_str()) {
-            if action != "discover_tools"
-                || !relevance::verified(&module, &search)?
-                || !relevance::verified(&module, &latest)?
-            {
-                return Ok(false);
-            }
-            let output = search.getattr("output")?;
-            let result = output.call_method1("get", ("result", &output))?;
-            let Ok(result) = result.cast::<PyDict>() else {
-                return Ok(false);
-            };
-            let Some(rows) = result
-                .get_item("tools")?
-                .and_then(|v| v.cast_into::<PyList>().ok())
-            else {
-                return Ok(false);
-            };
-            for row in rows.iter() {
-                if let Ok(row) = row.cast::<PyDict>() {
-                    if row
-                        .get_item("name")?
-                        .and_then(|v| v.extract::<String>().ok())
-                        .as_ref()
-                        == Some(&name)
-                    {
-                        return Ok(true);
-                    }
-                }
-            }
-            return Ok(false);
-        }
-    }
-    Ok(false)
-}
-
 #[pyfunction(signature = (names, discoverable, receipts, preferred, background, turn, voice, context, model_choice=false))]
 #[allow(clippy::too_many_arguments)]
 fn model_catalog<'p>(
@@ -218,18 +160,16 @@ fn model_catalog<'p>(
     let question = (private && !model_choice && !receipts.is_truthy()?)
         .then(|| utterance(turn))
         .transpose()?;
-    // The existing execution-phase filter retains all verified actions plus
-    // directly ranked ones. Only names explicitly marked discoverable may hide.
-    let execution = background || (private && selected(names, &discoverable, receipts)?);
-    let filter = preferred.is_some() && !background && !receipts.is_truthy()?;
+    let filter = preferred.is_some() && !background && (!receipts.is_truthy()? || private);
     let (offered, guidance) = relevance::compact_catalog(
         names,
         discoverable,
         receipts,
         preferred,
-        execution,
+        background,
         question.as_deref(),
         model_choice,
+        private,
     )?;
     let context = if filter && !guidance.is_empty() {
         phase_context(names, &offered, context)?
