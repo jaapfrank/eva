@@ -9,8 +9,10 @@
   });
   // Once per armed page, never on a background snapshot or on a timer.
   let prepared=false;
-  window.evaWallStandby=rt=>{
-    if (prepared || !rt || window.evaVoiceChoice(rt).gemini) return;
+  window.evaWallInputState=(rt,active)=>{
+    $('eva-orb-btn').classList.toggle('listening',active);
+    $('wake-toggle-btn').classList.toggle('on',active);
+    if (!active || prepared || !rt || window.evaVoiceChoice(rt).gemini) return;
     prepared=true;
     fetch('/internal/v1/appliance/living/realtime/standby',{
       method:'POST', credentials:'same-origin'

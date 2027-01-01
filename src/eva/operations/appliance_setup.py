@@ -5511,17 +5511,8 @@ class ApplianceSetupService:
         return {"ok": True}
 
     def prepare_voice_standby(self) -> dict[str, bool]:
-        """Prepare a local process, without opening WebRTC or sending any audio."""
-        from eva.operations.voice_core_session import live_choice
-
-        lease = self.runtime_root / "model-lease" / "auth.json"
-        if not self.dry_run_apply and (lease.is_file() or self.codex_auth_file.is_file()):
-            state = self._load_state()
-            config = state.get("realtime_voice")
-            paid = isinstance(config, Mapping) and config.get("allow_paid_audio_api") is True
-            if not paid and not live_choice(state)["model"].startswith("gemini"):
-                self._realtime_hub.warm_standby_async(lease, self.codex_auth_file, target_count=1)
-        return {"ok": True}
+        from eva.operations.voice_core_session import prepare_standby
+        return prepare_standby(self)
 
     def transcribe_speech_audio(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         """Decode a local turn once for transcription, peak and speaker verification."""

@@ -33,6 +33,18 @@ def live_choice(state: Mapping[str, Any]) -> dict[str, Any]:
             "transport": spec["transport"], "models": list(REALTIME_MODEL_CATALOG)}
 
 
+def prepare_standby(service) -> dict[str, bool]:
+    """Prepare a local process, without opening WebRTC or sending any audio."""
+    lease = service.runtime_root / "model-lease" / "auth.json"
+    if not service.dry_run_apply and (lease.is_file() or service.codex_auth_file.is_file()):
+        state = service._load_state()
+        config = state.get("realtime_voice")
+        paid = isinstance(config, Mapping) and config.get("allow_paid_audio_api") is True
+        if not paid and not live_choice(state)["model"].startswith("gemini"):
+            service._realtime_hub.warm_standby_async(lease, service.codex_auth_file, target_count=1)
+    return {"ok": True}
+
+
 def audio_key(service, kind: str) -> str | None:
     """Only explicit audio opt-in can release a configured provider key."""
     raw_rt = service._load_state().get("realtime_voice")
