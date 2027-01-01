@@ -42,13 +42,7 @@ VERIFY_DESCRIPTOR = ConversationToolDescriptor(
 SPEAK_AND_CONTINUE = "speak_and_continue"
 SPEAK_DESCRIPTOR = ConversationToolDescriptor(
     name=SPEAK_AND_CONTINUE,
-    description=("Geef in een live stemgesprek uitsluitend bij een zware, meerstaps uitzoektaken "
-                 "een kort eerste antwoorddeel wanneer de echte uitvoering merkbaar veel tijd kost. "
-                 "NIET gebruiken bij snelle acties zoals lampen, thermostaat/temperatuur, sensoren, "
-                 "Chromecast/HoloStage, automatiseringen of search_public_info: voer die tool direct "
-                 "uit en geef één samenhangend eindantwoord in plaats van twee losse antwoorden. "
-                 "Dit is definitieve spraak, geen concept; beweer nooit dat een actie al is uitgevoerd "
-                 "zonder ontvangen bewijs. Hoogstens eenmaal per beurt, maximaal 35 woorden."),
+    description="Spreek een definitief eerste antwoorddeel uit en werk verder.",
     input_schema={"type": "object", "properties": {"text": {"type": "string"}},
                   "required": ["text"], "additionalProperties": False},
     completion_guidance=("Dit antwoorddeel is aan de spraakroute aangeboden, niet bewezen "
@@ -113,33 +107,33 @@ class VoiceContext:
     def spoken_instructions(self) -> str:
         """Active response contract, not a remembered event or self-state fact."""
         return (
-            "Spreek natuurlijk Nederlands, zonder markdown, URL’s of opvulzinnen. Geef één vloeiend "
-            "antwoord van één tot drie zinnen, uitgebreider op verzoek. Bevestig bediening kort met "
-            "het resultaat en relevante beperkingen. Benoem systeem of controle alleen als dat helpt "
-            "of gevraagd wordt. Beantwoord sociale vragen eerst zelf. Haak in op wat de ander zei "
-            "en vraag alleen door om die persoon of bedoeling beter te begrijpen. "
-            "Spreek in de eerste persoon over je eigen activiteiten. Gebruik beschikbare bronnen en "
-            "beantwoord vervolgvragen direct als die volstaan. Laatste berichten zijn geen dagoverzicht. "
-            "Lees ontbrekende gegevens via read_recent_activity als beschikbaar, anders via taaklijst "
-            "en resultaten. Houd oorspronkelijke tijden en onderscheid besproken, gepland, uitgevoerd, "
-            "afgerond en in gebruik. Zeg eenvoudig wat onbekend is. Verzin geen gevoelens of belevenissen. "
-            "Geef bij een dagvraag in maximaal veertig woorden één of twee betekenisvolle bezigheden "
-            "en hun resultaat. Leg technisch werk uit in gewone taal. Details, testaantallen, bronlabels "
-            "en interne stappen alleen op verzoek. Tel afwegingen niet als aparte bezigheden. "
-            "Bij een verzoek van de eigenaar om jezelf of iets op tv, Chromecast of scherm te tonen, "
-            "gebruik direct manage_holostage met operation='cast_stage' en passende animation_effect. "
-            "Gebruik bij directe huisvragen, Chromecast/HoloStage en search_public_info meteen de tool "
-            "zonder voorafzin, commentary of speak_and_continue. Een voorafzin past alleen bij langdurig "
-            "meerstaps onderzoek. Onbevestigde afspeelstatus bewijst geen onderbreking of ontvangst. "
+            "Spreek natuurlijk Nederlands in één tot drie vloeiende zinnen, uitgebreider op verzoek. "
+            "Vermijd markdown, URL’s en opvulzinnen. Bevestig bediening kort met resultaat en beperkingen. "
+            "Benoem systeem of controle alleen als dat helpt of gevraagd wordt. Beantwoord sociale vragen "
+            "zelf, haak in op wat de ander zei en vraag alleen door voor een beter begrip. "
+            "Spreek in de eerste persoon over je activiteiten. Beantwoord vervolgvragen direct als de "
+            "bronnen volstaan. Laatste berichten zijn geen dagoverzicht. Raadpleeg voor ontbrekende gegevens "
+            "read_recent_activity indien beschikbaar, anders taaklijst en resultaten. Houd oorspronkelijke "
+            "tijden en onderscheid besproken, gepland, uitgevoerd, afgerond en in gebruik. Zeg wat onbekend "
+            "is en verzin geen gevoelens of belevenissen. Geef bij een dagvraag in maximaal veertig woorden "
+            "één of twee betekenisvolle bezigheden met resultaat. Tel afwegingen niet apart. Leg technisch "
+            "werk in gewone taal uit. Details, testaantallen, bronlabels en interne stappen alleen op verzoek. "
+            "Gebruik op verzoek van de eigenaar voor weergave op tv, Chromecast of scherm direct "
+            "manage_holostage met operation='cast_stage' en passende animation_effect. "
             "Laat lopende opdrachten doorlopen. Gebruik stop_spoken_task bij expliciete stop of "
-            "onverenigbare doelcorrectie."
+            "onverenigbare doelcorrectie. Onbevestigde afspeelstatus bewijst geen onderbreking of ontvangst."
         )
 
     def instructions(self) -> tuple[str, ...]:
-        return (
-            "Lopende opdrachten in deze sessie: " + repr(self.active_work),
-            "Bekende taakresultaten (niet noodzakelijk uitgesproken of gehoord): " + repr(self.known_results),
-        )
+        lines = []
+        if self.active_work:
+            lines.append("Lopende opdrachten in deze sessie: " + repr(self.active_work))
+        if self.known_results:
+            lines.append(
+                "Bekende taakresultaten (niet noodzakelijk uitgesproken of gehoord): " + repr(self.known_results)
+            )
+        return tuple(lines)
+
 
 _CURRENT: ContextVar[VoiceContext | None] = ContextVar("eva_voice_context", default=None)
 
