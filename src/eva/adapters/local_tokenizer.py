@@ -12,6 +12,14 @@ IDLE_SECONDS = 60.0
 _LOAD_LOCK = RLock()
 
 
+def trim_native_heap() -> None:
+    """Return unused allocator pages on glibc. Other platforms can reuse them."""
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except (AttributeError, OSError):
+        pass
+
+
 def idle_tokenizer(load: Callable[[], Any]) -> Callable[[], Any]:
     """One timer per loaded vocabulary. Callers retain their own live reference."""
     lock = Lock()
@@ -31,11 +39,7 @@ def idle_tokenizer(load: Callable[[], Any]) -> Callable[[], Any]:
                 schedule(remaining)
                 return
             encoding = None
-        # Return unused allocator pages on glibc. Other platforms can reuse them.
-        try:
-            ctypes.CDLL("libc.so.6").malloc_trim(0)
-        except (AttributeError, OSError):
-            pass
+        trim_native_heap()
 
     @wraps(load)
     def acquire() -> Any:

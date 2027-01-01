@@ -236,10 +236,10 @@ def _reserve(service, call, turns, wait=0.0, *, local_only=False):
     return output
 
 
-def warm_reader(service, call, turns, tid):
+def warm_reader(service, call, turns, tid=None):
     """Prepare a muted local offer, without a transcript or permission to speak."""
     with turns.lock:
-        if tid in turns.seen or turns.gemini_language or (turns.reader and turns.reader.claimed):
+        if (tid is not None and tid in turns.seen) or turns.gemini_language or (turns.reader and turns.reader.claimed):
             return
         _reserve(service, call, turns, local_only=True)
 

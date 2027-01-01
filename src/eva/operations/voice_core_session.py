@@ -247,6 +247,25 @@ def microphone(hub, payload: Mapping[str, Any]):
     return call, turns
 
 
+def bind_voice_input(service, response: Mapping[str, Any], client_id: Any) -> None:
+    """Prepare a local offer while the admitted wall microphone connects."""
+    from eva.operations.voice_speaker_routing import bind_live_call_client, require_live_microphone
+
+    bind_live_call_client(service, session_id=str(response.get("session_id") or "") or None, client_id=client_id)
+    if not response.get("task_audio") or response.get("private_pocket"):
+        return
+    try:
+        call, turns = microphone(service._realtime_hub, response)
+        if turns.server_pcm and turns.bind_speaker_turn and turns.task_enabled:
+            from eva.operations.display_stream import warm_reader
+
+            require_live_microphone(service, call)
+            warm_reader(service, call, turns)
+    except RuntimeError:
+        # A concurrent disconnect can revoke the lease during optional warmup.
+        return
+
+
 def _validated_input(service, payload: Mapping[str, Any]):
     from eva.operations.voice_speaker_routing import require_live_microphone
 

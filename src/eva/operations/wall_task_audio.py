@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 import time
 from typing import Any
 
-from eva.adapters.local_tokenizer import native_text
+from eva.adapters.local_tokenizer import native_text, trim_native_heap
 
 _RATE = 16000
 _QUIET = 9 * 320
@@ -77,6 +77,9 @@ def _load(path: Path, service) -> None:
         while (remaining := 60 - (time.monotonic() - _last_use)) > 0:
             _LOCK.wait(remaining)
         _model = None
+    # Release the loader's final reference before returning free pages.
+    del model
+    trim_native_heap()
 
 
 def warm(service) -> bool:

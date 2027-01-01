@@ -12,6 +12,7 @@ import time
 import weakref
 from typing import Any
 
+from eva.adapters.local_tokenizer import trim_native_heap as _trim_native_heap
 from eva.data_paths import runtime_data_dir
 
 PINNED_MODEL_HASHES: dict[str, str] = {
@@ -42,15 +43,6 @@ def _idle_release_seconds() -> float:
         return max(1.0, float(os.environ.get("EVA_FACE_ENGINE_IDLE_S", "120")))
     except ValueError:
         return 120.0
-
-
-def _trim_native_heap() -> None:
-    try:
-        import ctypes
-
-        ctypes.CDLL("libc.so.6").malloc_trim(0)
-    except Exception:
-        pass
 
 
 def _sha256_file(path: Path) -> str:
