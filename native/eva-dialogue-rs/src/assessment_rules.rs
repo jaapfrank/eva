@@ -168,10 +168,7 @@ fn assessment_selected<'p>(package: &Obj<'p>) -> PyResult<Obj<'p>> {
     let choice = base.call_method1("pop", ("development_selection", PyDict::new(py)))?;
     let signature = base.call_method1("pop", ("development_selection_sha256", py.None()))?;
     if signature.ne(digest(&choice)?)?
-        || py
-            .import("eva.application.component_improvements")?
-            .call_method1("bind_selected_release", (base, choice))?
-            .ne(package)?
+        || crate::improvement::component_bind_release(base.as_any(), &choice)?.ne(package)?
     {
         return invalid("selected release differs from development choice");
     }

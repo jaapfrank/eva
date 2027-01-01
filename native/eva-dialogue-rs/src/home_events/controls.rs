@@ -730,7 +730,7 @@ fn ha_dispatch<'p>(
     let receipt = |output: Obj<'p>| module.call_method1("ConversationActionReceipt", (call, output));
     let matches =
         |rows: &Obj<'p>, opts: Map<'p>| text.call_method("ha_matches", (rows, &needle, &tokens), Some(&opts));
-    let summary = module.getattr("_safe_summary")?;
+    let summary = wrap_pyfunction!(ha_summary, py)?;
     match op {
         "read_presence" => return receipt(ha_presence(&states)?.into_any()),
         "read_climate" => {

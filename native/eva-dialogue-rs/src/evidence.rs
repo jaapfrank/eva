@@ -8,6 +8,7 @@ use pyo3::types::{PyBool, PyDict, PyInt, PyList, PyTuple};
 use std::collections::HashSet;
 
 mod reads;
+pub(crate) use reads::{recoverable_completion_context, recoverable_read_error};
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(completion_capacity, m)?)?;
@@ -105,7 +106,7 @@ fn saved(component: &Obj<'_>, args: &Obj<'_>) -> PyResult<bool> {
 }
 
 #[pyfunction]
-fn completed_tool_evidence(py: Python<'_>, receipts: &Obj<'_>) -> PyResult<bool> {
+pub(crate) fn completed_tool_evidence(py: Python<'_>, receipts: &Obj<'_>) -> PyResult<bool> {
     // Both protocol checks below must see the same evidence as the scan.
     if !receipts.is_exact_instance_of::<PyList>() && !receipts.is_exact_instance_of::<PyTuple>() {
         return Ok(false);
@@ -289,11 +290,8 @@ fn completed_tool_evidence(py: Python<'_>, receipts: &Obj<'_>) -> PyResult<bool>
                     done = false;
                 } else if !tool_archive(&row)? {
                     if failed || missing {
-                        if py
-                            .import("eva.application.outcome_learning")?
-                            .call_method1("only_discovery", (&row,))?
-                            .is_truthy()?
-                        {
+                        let catalog = py.import("eva.application.outcome_learning")?.getattr("CATALOG")?;
+                        if crate::work::only_discovery(&row, &catalog)? {
                             continue;
                         }
                         if catalog_at(&row, receipts, index)? {

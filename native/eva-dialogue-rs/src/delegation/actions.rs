@@ -3,8 +3,6 @@
 use super::runner::default_attr;
 use super::*;
 const CHECKS: &str = "eva.adapters.connectors.independent_checks";
-const DISCOVERY: &str = "eva.application.tool_discovery";
-const COMPLETION: &str = "eva.adapters.connectors.delegated_completion";
 const SAVE: &str = "save_work_progress";
 
 fn blocked<T>(py: Python<'_>, msg: &str) -> PyResult<T> {
@@ -83,7 +81,7 @@ fn delegation_checks(actor: &Obj<'_>, turn: &Obj<'_>, progress: &Obj<'_>) -> PyR
     for receipt in receipts.try_iter()? {
         let r = receipt?;
         if get(&r.getattr("output")?, "status")?.ne("verified")?
-            && !py.import(COMPLETION)?.call_method1("recoverable_completion_context", (r,))?.is_truthy()?
+            && !crate::evidence::recoverable_completion_context(&r)?
         {
             return Ok(false);
         }
@@ -129,7 +127,6 @@ fn new_evidence(receipts: &Obj<'_>, call: &Obj<'_>) -> PyResult<()> {
         by_id.set_item(r.getattr("call")?.getattr("call_id")?, r)?;
     }
     let ordered = by_id.values();
-    let discovery = py.import(DISCOVERY)?;
     let mut evidence: Vec<Obj<'_>> = Vec::new();
     for index in (0..ordered.len()).rev() {
         let receipt = ordered.get_item(index)?;
@@ -141,7 +138,7 @@ fn new_evidence(receipts: &Obj<'_>, call: &Obj<'_>) -> PyResult<()> {
                 continue;
             }
             let newer = PyList::new(py, evidence.iter().rev().cloned())?;
-            if !py.import(RUNNER)?.call_method1("_has_completed_tool_evidence", (newer,))?.is_truthy()? {
+            if !crate::evidence::completed_tool_evidence(py, newer.as_any())? {
                 let kw = dict!(py,"prompt"=>"Voor die geblokkeerde stap ontbreekt nog een nieuwe controle. Controleer eerst het resultaat via een toegestane bron of behoud de blokkade.");
                 return Err(PyErr::from_value(
                     py.import(CONVERSATION)?
@@ -154,10 +151,8 @@ fn new_evidence(receipts: &Obj<'_>, call: &Obj<'_>) -> PyResult<()> {
                 return Ok(());
             }
         } else if name.ne("manage_connected_services")?
-            && !discovery.call_method1("archive_receipt", (&receipt,))?.is_truthy()?
-            && !discovery
-                .call_method1("catalog_receipt", (&receipt, ordered.get_slice(0, index)))?
-                .is_truthy()?
+            && !crate::tool_evidence::tool_archive(&receipt)?
+            && !crate::tool_evidence::catalog_at(&receipt, ordered.as_any(), index)?
         {
             evidence.push(receipt)
         }
@@ -174,13 +169,11 @@ fn delegation_advance(actor: &Obj<'_>, progress: &Obj<'_>, id: &Obj<'_>) -> PyRe
         || !progress.is_truthy()?
         || get(progress, "work_id")?.ne(id)?
         || progress.get_item("steps")?.ne(call.getattr("arguments")?.get_item("steps")?)?
-        || !py
-            .import(CHECKS)?
-            .call_method1(
-                "progress_advances",
-                (actor.getattr("_preserved_steps")?, progress.get_item("steps")?),
-            )?
-            .is_truthy()?
+        || !crate::work::progress_advances(
+            actor.getattr("_preserved_steps")?.cast::<PyDict>()?,
+            &progress.get_item("steps")?,
+            false,
+        )?
     {
         return blocked(py, "no independently confirmed progress");
     }
@@ -399,11 +392,12 @@ fn delegation_begin<'p>(
             "Ik kon de informatie niet uitlezen en heb dezelfde stap niet herhaald.",
         );
     }
-    let kw = dict!(py,"recovering"=>actor.getattr("recovering_skill")?);
-    if !py
-        .import("eva.application.skill_evidence")?
-        .call_method("skill_followup_allowed", (&receipts, call), Some(&kw))?
-        .is_truthy()?
+    if !crate::recovery::skill_followup_allowed(
+        py,
+        &receipts,
+        call,
+        actor.getattr("recovering_skill")?.extract()?,
+    )?
     {
         return blocked(py, "skill recovery cannot repeat or substitute this action");
     }
@@ -415,10 +409,11 @@ fn delegation_begin<'p>(
         if name.eq(SAVE)? {
             let progress = actor.getattr("_preserved_steps")?;
             let steps = call.getattr("arguments")?.get_item("steps")?;
-            if !py
-                .import(CHECKS)?
-                .call_method1("progress_advances", (progress, steps, independent.getattr("blocked_only")?))?
-                .is_truthy()?
+            if !crate::work::progress_advances(
+                progress.cast::<PyDict>()?,
+                &steps,
+                independent.getattr("blocked_only")?.extract()?,
+            )?
             {
                 return blocked(py, "final check must preserve blockers and prior results");
             }
@@ -473,7 +468,7 @@ fn delegation_end<'p>(
         }
     }
     actor.setattr("duplicate_read_declined", false)?;
-    if py.import(COMPLETION)?.call_method1("recoverable_read_error", (receipt,))?.is_truthy()? {
+    if crate::evidence::recoverable_read_error(receipt)? {
         actor
             .getattr("_failed_reads")?
             .call_method1("add", ((name, canonical(&call.getattr("arguments")?)?),))?;

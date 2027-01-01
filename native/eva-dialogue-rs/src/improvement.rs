@@ -71,6 +71,7 @@ mod assessment;
 mod housemate;
 mod runtime;
 mod source;
+pub(crate) use source::component_bind_release;
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     assessment::register(m)?;

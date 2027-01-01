@@ -54,8 +54,7 @@ fn attention(row: &Obj<'_>, next: &Obj<'_>) -> PyResult<()> {
             return Err(bad());
         }
         if let Some(watch) = d.get_item("source_watch")? {
-            let time = fields!(py,"decided_at"=>decided,"observed_at"=>row.get_item("source_at")?);
-            api.call_method("validate_attention_source_watch", (watch,), Some(&time))?;
+            crate::attention::attention_source_watch(&watch, &decided, &row.get_item("source_at")?)?;
         }
         Ok(())
     };

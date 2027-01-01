@@ -11,6 +11,11 @@ macro_rules! expose {
 }
 mod preference;
 mod learning;
+pub(crate) use learning::{
+    current_learning_chain, learning_context, learning_entry, learning_feedback, learning_id,
+    learning_limit, learning_reference, learning_timestamp,
+};
+pub(crate) use preference::{preference_hint, without_local_adjustments};
 mod exchange;
 mod outcome;
 mod directory;

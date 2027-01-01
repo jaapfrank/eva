@@ -133,10 +133,7 @@ fn delegation_access<'p>(
         || binding.ne(spec.getattr("origin")?.call_method0("destination")?)?
         || origin.call_method0("destination")?.ne(binding)?
         || expired(store, work)?
-        || py
-            .import("eva.application.work_failure_notice")?
-            .call_method1("delivery_outcome", (work,))?
-            .is_none()
+        || crate::work_completion::delivery_outcome(work, true)?.is_none()
     {
         return absent(py, "retained household outcome is absent");
     }

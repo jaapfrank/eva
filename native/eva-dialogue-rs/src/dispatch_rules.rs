@@ -5,6 +5,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyInt, PyList, PyString, PyTuple};
 mod fanout;
 mod ingress;
+pub(crate) use ingress::dispatch_feedback;
 
 pub(super) fn register(m: &Bound<'_,PyModule>) -> PyResult<()> {
     fanout::register(m)?;

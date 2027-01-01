@@ -70,10 +70,6 @@ _GREETING = re.compile(r"^\s*(?:hey|hé|hee|hoi|hallo|dag|hi|goede\w+)(?:\s*[,!:
 _ADDRESS = re.compile(r"\s*[,!:]|\s+(?:hoe|wat|welke?|waar|kun|kan|wil|geef|laat|toon|vertel|ga|heb)\b")
 
 
-def _matches(message, candidates):
-    return task_runtime.engine().household_project_matches(message, candidates)
-
-
 def opening_id(option, prefs):
     if option.get("project") is True:
         return option.get("project_id", _default_id(prefs))

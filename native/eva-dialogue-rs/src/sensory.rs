@@ -294,7 +294,7 @@ pub(super) fn routine_decision<'py>(
 /// Preserve the existing ASCII-escaped digest of the *last* observed state.
 /// A malformed trailing row must never silently select an older observation.
 #[pyfunction]
-pub(super) fn state_key<'py>(
+pub(crate) fn state_key<'py>(
     py: Python<'py>,
     event: &Obj<'py>,
 ) -> PyResult<Option<(Obj<'py>, Obj<'py>)>> {

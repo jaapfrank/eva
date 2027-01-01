@@ -23,7 +23,7 @@ mod budget;
 mod cronjob;
 mod evidence;
 mod history;
-mod join;
+pub(crate) mod join;
 mod outcome;
 mod policy;
 mod projection;
@@ -32,7 +32,7 @@ mod retention;
 mod review;
 mod runner;
 mod will;
-mod work;
+pub(crate) mod work;
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     admission::register(m)?;
     budget::register(m)?;

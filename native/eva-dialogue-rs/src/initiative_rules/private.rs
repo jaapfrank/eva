@@ -156,9 +156,9 @@ fn initiative_exchange<'p>(
     let py = runtime.py();
     let sources = view.get_item("sources")?;
     let row = sources.get_item(0)?;
-    let response = py.import("eva.application.telegram_ingress")?.getattr("private_response_kind")?;
+    use crate::dispatch_rules::dispatch_feedback;
     if !get(&row, "truncated")?.is_truthy()?
-        && response.call1((row.get_item("text")?,))?.is_truthy()?
+        && dispatch_feedback(&row.get_item("text")?)?.is_some()
     {
         return Ok(None);
     }
@@ -178,7 +178,7 @@ fn initiative_exchange<'p>(
                 || delta_seconds(now, &at)? > 86400.0
                 || item.get_item("truncated")?.is_truthy()?
                 || !text.call_method0("strip")?.is_truthy()?
-                || response.call1((&text,))?.is_truthy()?
+                || dispatch_feedback(&text)?.is_some()
             {
                 break;
             }

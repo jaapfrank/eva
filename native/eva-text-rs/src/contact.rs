@@ -52,7 +52,7 @@ fn unbound(text: &Obj<'_>) -> PyResult<bool> {
 }
 
 #[pyfunction]
-fn contact_spoken(py: Python<'_>, text: &str) -> PyResult<String> {
+pub(crate) fn contact_spoken(py: Python<'_>, text: &str) -> PyResult<String> {
     // Drop a recognition score from presentation only, retaining the device prefix.
     if !text.contains("stemmatch)]") {
         return Ok(text.to_owned());

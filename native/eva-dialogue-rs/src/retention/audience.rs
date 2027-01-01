@@ -97,7 +97,7 @@ fn retention_audience(a: &Obj<'_>) -> PyResult<()> {
 }
 
 #[pyfunction]
-pub(super) fn retention_audience_wire<'p>(a: &Obj<'p>) -> PyResult<Bound<'p, PyDict>> {
+pub(crate) fn retention_audience_wire<'p>(a: &Obj<'p>) -> PyResult<Bound<'p, PyDict>> {
     let data = PyDict::new(a.py());
     for key in BASE {
         data.set_item(key, a.getattr(key)?)?;

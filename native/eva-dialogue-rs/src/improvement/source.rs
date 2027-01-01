@@ -256,7 +256,7 @@ fn component_release<'p>(draft: &Obj<'p>, report: &Obj<'p>) -> PyResult<Obj<'p>>
     package(payload)
 }
 #[pyfunction]
-fn component_bind_release<'p>(pkg: &Obj<'p>, selection: &Obj<'p>) -> PyResult<Obj<'p>> {
+pub(crate) fn component_bind_release<'p>(pkg: &Obj<'p>, selection: &Obj<'p>) -> PyResult<Obj<'p>> {
     if get(selection, "contract")?.ne("EvaComponentDevelopmentSelection/v1")?
         || get(selection, "state")?.ne("candidate_selected")?
         || !uninstalled(selection)?

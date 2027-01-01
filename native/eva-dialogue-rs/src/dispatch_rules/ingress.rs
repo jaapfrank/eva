@@ -84,7 +84,7 @@ fn dispatch_binding(entry:&Obj<'_>, pattern:&Obj<'_>, uuid:&Obj<'_>) -> PyResult
 }
 
 #[pyfunction]
-fn dispatch_feedback(text:&Obj<'_>) -> PyResult<Option<&'static str>> {
+pub(crate) fn dispatch_feedback(text:&Obj<'_>) -> PyResult<Option<&'static str>> {
     Ok(match normalized(text)?.trim_matches([' ','.','!',',','…']) {
         "begin hier niet meer over"|"kom hier niet meer op terug"|"dit wil ik niet meer horen"=>Some("mute"),
         "je mag hier weer over beginnen"|"je mag hier weer op terugkomen"=>Some("resume"),

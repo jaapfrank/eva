@@ -16,7 +16,7 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
 }
 
 #[pyfunction]
-fn work_context_metadata<'p>(py: Python<'p>, rows: &Obj<'p>, now: &Obj<'p>, cutoff: &Obj<'p>) -> PyResult<Bound<'p, PyDict>> {
+pub(crate) fn work_context_metadata<'p>(py: Python<'p>, rows: &Obj<'p>, now: &Obj<'p>, cutoff: &Obj<'p>) -> PyResult<Bound<'p, PyDict>> {
     let jobs = PyList::empty(py);
     for row in rows.get_item(PySlice::new(py, 0, 20, 1))?.try_iter()? {
         let row = row?;
@@ -82,7 +82,7 @@ impl<'p> Group<'p> {
 }
 
 #[pyfunction]
-fn group_slot<'p>(turn: &Obj<'p>, call: &Obj<'p>, index: isize) -> PyResult<Option<Bound<'p, PyDict>>> {
+pub(crate) fn group_slot<'p>(turn: &Obj<'p>, call: &Obj<'p>, index: isize) -> PyResult<Option<Bound<'p, PyDict>>> {
     if index < 0 {return Ok(None);}
     Group::new(turn)?.slot(call, index as usize)
 }
@@ -103,7 +103,7 @@ fn admission(receipt: &Obj<'_>) -> PyResult<Option<String>> {
 }
 
 #[pyfunction]
-fn admitted(receipt: &Obj<'_>) -> PyResult<bool> {
+pub(crate) fn admitted(receipt: &Obj<'_>) -> PyResult<bool> {
     Ok(admission(receipt)?.is_some())
 }
 

@@ -6,7 +6,7 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
 }
 pub(super) fn private(turn: &Obj<'_>, adapter: &Obj<'_>) -> PyResult<()> {
     let py = turn.py();
-    if !py.import("eva.application.channel_routes")?.call_method1("private_text", (turn,))?.is_truthy()? {
+    if !crate::authority::private_text(turn)? {
         return Err(custom(
             &py.import("eva.application.conversation")?.getattr("ConversationConflict")?,
             "this action requires the private owner text channel",
@@ -23,7 +23,7 @@ pub(super) fn private(turn: &Obj<'_>, adapter: &Obj<'_>) -> PyResult<()> {
     Ok(())
 }
 #[pyfunction]
-pub(super) fn schedule_predecessors(
+pub(crate) fn schedule_predecessors(
     request: &Obj<'_>,
     keys: Vec<String>,
     turn: &Obj<'_>,
@@ -83,10 +83,9 @@ fn schedule_prior<'p>(scheduler: &Obj<'p>, work: &Obj<'p>, joining: bool) -> PyR
         if !work.getattr("stop_requested_at")?.is_none() || state.eq("stopped")? {
             return blocked("Deze stap is gestopt. Ik heb de uitkomsten niet samengevoegd.");
         }
-        let reason =
-            py.import("eva.application.work_failure_notice")?.call_method1("checked_explanation", (work,))?;
-        return if reason.is_truthy()? {
-            blocked(&reason.extract::<String>()?)
+        let reason = crate::work_completion::checked_explanation(work)?;
+        return if let Some(reason) = reason.filter(|text| !text.is_empty()) {
+            blocked(&reason)
         } else if work.getattr("error_code")?.eq("timed_out")? {
             blocked("De uitvoeringstijd is verstreken zonder bruikbaar eindresultaat.")
         } else if state.eq("ambiguous")? {

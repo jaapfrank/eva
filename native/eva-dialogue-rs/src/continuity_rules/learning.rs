@@ -23,7 +23,7 @@ use crate::valid_sha256 as hash;
 fn string(o:&Obj<'_>) -> String { o.extract().unwrap_or_default() }
 
 #[pyfunction]
-fn learning_feedback<'p>(value:&Obj<'p>, source:&Obj<'p>) -> PyResult<Obj<'p>> {
+pub(crate) fn learning_feedback<'p>(value:&Obj<'p>, source:&Obj<'p>) -> PyResult<Obj<'p>> {
     require(fields(value,&["intent_id","feedback_sha256","adjustment","usefulness","timing","nuisance",
         "usefulness_quote","timing_quote","nuisance_quote"])?,"feedback application fields differ")?;
     let intent = value.get_item("intent_id")?;
@@ -50,11 +50,19 @@ fn learning_feedback<'p>(value:&Obj<'p>, source:&Obj<'p>) -> PyResult<Obj<'p>> {
     value.call_method0("copy")
 }
 
-#[pyfunction]
-fn learning_reference(value:&Obj<'_>) -> bool { string(value).strip_prefix(PREFIX).is_some_and(hash) }
+pub(crate) fn learning_limit(py: Python<'_>) -> PyResult<usize> {
+    py.import("eva.application.human_understanding")?.getattr("MAX_LEARNING_RECORDS")?.extract()
+}
+
+pub(crate) fn learning_id(value: &str) -> bool {
+    value.strip_prefix(PREFIX).is_some_and(hash)
+}
 
 #[pyfunction]
-fn learning_timestamp(value:&Obj<'_>) -> PyResult<String> {
+pub(crate) fn learning_reference(value:&Obj<'_>) -> bool { value.extract::<&str>().is_ok_and(learning_id) }
+
+#[pyfunction]
+pub(crate) fn learning_timestamp(value:&Obj<'_>) -> PyResult<String> {
     let s = string(value);
     let valid = || -> Option<bool> {
         if s.len()!=20 || !s.is_ascii() {return None;}
@@ -138,13 +146,13 @@ fn validate<'p>(context:&Obj<'p>, source:&Obj<'p>, evidence:&Obj<'p>, maximum:us
 }
 
 #[pyfunction]
-fn learning_context<'p>(ctx:&Obj<'p>, source:&Obj<'p>, evidence:&Obj<'p>, maximum:usize) -> PyResult<Obj<'p>> {
+pub(crate) fn learning_context<'p>(ctx:&Obj<'p>, source:&Obj<'p>, evidence:&Obj<'p>, maximum:usize) -> PyResult<Obj<'p>> {
     validate(ctx,source,evidence,maximum)?;
     Ok(ctx.clone())
 }
 
 #[pyfunction]
-fn current_learning_chain<'p>(reference:&Obj<'p>, source:&Obj<'p>, maximum:usize) -> PyResult<Obj<'p>> {
+pub(crate) fn current_learning_chain<'p>(reference:&Obj<'p>, source:&Obj<'p>, maximum:usize) -> PyResult<Obj<'p>> {
     require(!source.is_none(),"learning source missing")?;
     let context=get(source,"learning_context")?;
     let id=reference.get_item(1)?;
@@ -160,7 +168,7 @@ fn current_learning_chain<'p>(reference:&Obj<'p>, source:&Obj<'p>, maximum:usize
 }
 
 #[pyfunction]
-fn learning_entry<'p>(fact:&Obj<'p>, head:&Obj<'p>, now:&Obj<'p>) -> PyResult<Obj<'p>> {
+pub(crate) fn learning_entry<'p>(fact:&Obj<'p>, head:&Obj<'p>, now:&Obj<'p>) -> PyResult<Obj<'p>> {
     let py=fact.py();
     let r=head.get_item("record")?;
     let out=dict(py);

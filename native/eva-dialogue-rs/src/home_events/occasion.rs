@@ -121,7 +121,6 @@ fn ha_family_responses<'p>(
     now: &Obj<'p>,
 ) -> PyResult<Map<'p>> {
     let py = rows.py();
-    let classify = py.import("eva.application.telegram_ingress")?.getattr("private_response_kind")?;
     let result = PyDict::new(py);
     let prefix = format!("{alias}:");
     for row in rows.try_iter()? {
@@ -135,7 +134,9 @@ fn ha_family_responses<'p>(
         let control = feedback.get_item("private_response")?;
         let kind = control.get_item("kind")?;
         if !val(&control, "source_ref")?.starts_with(&prefix)
-            || !classify.call1((val(&feedback, "text")?,))?.eq(&kind)?
+            || !kind.eq(crate::dispatch_rules::dispatch_feedback(
+                PyString::new(py, &val(&feedback, "text")?).as_any(),
+            )?)?
         {
             continue;
         }

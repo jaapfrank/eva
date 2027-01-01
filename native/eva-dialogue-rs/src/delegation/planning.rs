@@ -13,12 +13,7 @@ fn reject<T>(py: Python<'_>, field: &str, prompt: &str) -> PyResult<T> {
     ))
 }
 fn require_private(turn: &Obj<'_>) -> PyResult<()> {
-    if !turn
-        .py()
-        .import("eva.application.channel_routes")?
-        .call_method1("private_text", (turn,))?
-        .is_truthy()?
-    {
+    if !crate::authority::private_text(turn)? {
         return conflict(turn.py(), "this action requires the private owner text channel");
     }
     Ok(())
@@ -122,12 +117,12 @@ fn delegation_schedule(turn: &Obj<'_>, operation: &str, schedule: &Obj<'_>) -> P
         let mut keys = Vec::new();
         for k in ["after_work_id", "after_schedule_id"] {
             if !get(schedule, k)?.is_none() {
-                keys.push(k)
+                keys.push(k.to_owned())
             }
         }
         checked(
             py,
-            join.call_method1("validate", (schedule, keys, turn, !digital, py.None())),
+            crate::schedule_rules::join::schedule_predecessors(schedule, keys, turn, !digital, py.None().bind(py)),
             "a combined step requires distinct predecessor IDs",
         )?;
     }
@@ -140,10 +135,9 @@ fn delegation_schedule(turn: &Obj<'_>, operation: &str, schedule: &Obj<'_>) -> P
     if !digital {
         return conflict(py, "a resumption cannot set an interval");
     }
-    let engine = py.import("eva.application.task_runtime")?.call_method0("engine")?;
     let normalized = checked(
         py,
-        engine.call_method1("schedule_normalize", (schedule,)),
+        crate::scheduling::schedule_normalize(data),
         "repeating work needs a valid catch-up policy",
     )?;
     let interval = get(&normalized, "repeat_minutes")?;
@@ -165,7 +159,7 @@ fn delegation_schedule(turn: &Obj<'_>, operation: &str, schedule: &Obj<'_>) -> P
     if !watch.is_none() {
         checked(
             py,
-            py.import("eva.adapters.postgres.scheduled_work_watch")?.call_method1("selector", (&watch,)),
+            crate::schedule_rules::work::schedule_selector(&watch),
             "a watch requires an exact read action and JSON pointer",
         )?;
     }
@@ -300,7 +294,7 @@ fn delegation_independent<'p>(
     if !task.call_method1("startswith", (api.getattr("MARKER")?,))?.is_truthy()? {
         return Ok(None);
     }
-    let slot = api.call_method1("group_slot", (turn, call, index))?;
+    let slot = crate::jobs::group_slot(turn, call, index.extract()?)?;
     let profile = super::runner::default_attr(&provider.getattr("_service")?, "digital_profile")?;
     let capabilities = super::runner::default_attr(&profile, "capability_ids")?;
     let mut allowed = false;
@@ -313,24 +307,22 @@ fn delegation_independent<'p>(
             }
         }
     }
-    if !py.import("eva.application.voice_context")?.call_method0("current_voice_context")?.is_none()
-        || slot.is_none()
-        || !allowed
-    {
+    let text_channel = py.import("eva.application.voice_context")?.call_method0("current_voice_context")?.is_none();
+    let Some(slot) = slot.filter(|_| text_channel && allowed) else {
         return reject(py, "task", "Controleer de volledige onafhankelijke lijst.");
-    }
+    };
     if index.is_truthy()? {
         let previous = index.sub(1)?;
         let receipt = provider.call_method("pending", (turn,), Some(&dict!(py,"step_index"=>&previous)))?;
-        let expected = slot.call_method0("copy")?;
+        let expected = slot.copy()?;
         expected.set_item("index", previous)?;
         if !receipt.is_truthy()?
-            || !api.call_method1("admitted", (&receipt,))?.is_truthy()?
+            || !crate::jobs::admitted(&receipt)?
             || get(&receipt.getattr("output")?, "independent_slot")?.ne(expected)?
         {
             return conflict(py, "independent work requires its preceding admission");
         }
     }
-    Ok(Some(slot))
+    Ok(Some(slot.into_any()))
 }
 register!(delegation_revoke, delegation_schedule, delegation_arguments, delegation_independent);

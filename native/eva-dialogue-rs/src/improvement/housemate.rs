@@ -1,6 +1,7 @@
 //! Only reference selected sources. Re-resolve them after erasures, corrections
 //! or stopped projects and remove a cached projection even on read failure.
 use super::*;
+use crate::continuity_rules::{learning_context, learning_limit, without_local_adjustments};
 use pyo3::types::PyTuple;
 use std::collections::{HashMap, HashSet};
 
@@ -17,15 +18,8 @@ fn time<'p>(at: &Obj<'p>) -> PyResult<Obj<'p>> {
 fn encode<'p>(v: &Obj<'p>) -> PyResult<Obj<'p>> {
     v.py().import("eva.contracts.canonical_json")?.call_method1("canonical_json_bytes", (v,))
 }
-fn head<'p>(value: &Obj<'p>, source: &Obj<'p>, evidence: &Obj<'p>) -> PyResult<(Obj<'p>, usize)> {
-    let py = value.py();
-    let kw = PyDict::new(py);
-    kw.set_item("source_ref", source)?;
-    kw.set_item("evidence_ref", evidence)?;
-    let records = py
-        .import("eva.application.human_understanding")?
-        .call_method("validate_human_understanding_context", (value,), Some(&kw))?
-        .get_item("records")?;
+fn head<'p>(value: &Obj<'p>, source: &Obj<'p>, evidence: &Obj<'p>, limit: usize) -> PyResult<(Obj<'p>, usize)> {
+    let records = learning_context(value, source, evidence, limit)?.get_item("records")?;
     Ok((records.get_item(0)?, records.len()?))
 }
 fn recent<T>(current: HashMap<String, (String, T)>, limit: usize) -> Vec<T> {
@@ -40,9 +34,8 @@ fn development_deltas<'p>(
     now: &Obj<'p>,
 ) -> PyResult<Vec<Delta<'p>>> {
     let py = sources.py();
-    let filtered = py
-        .import("eva.application.preference_feedback")?
-        .call_method1("without_local_adjustments", (sources,))?;
+    let filtered = without_local_adjustments(sources)?;
+    let limit = learning_limit(py)?;
     let mut current = HashMap::new();
     for row in filtered.try_iter()? {
         let source = row?;
@@ -55,6 +48,7 @@ fn development_deltas<'p>(
                 &get(&source, "learning_context")?,
                 &source.get_item("source_ref")?,
                 &source.get_item("evidence_ref")?,
+                limit,
             )?;
             let record = h.get_item("record")?;
             let recorded = record.get_item("recorded_at")?;
@@ -260,6 +254,7 @@ fn development_resolve<'p>(
 // payloads have no authority to suppress a current adjustment.
 fn known_facts<'p>(py: Python<'p>, facts: &[Obj<'p>]) -> PyResult<Bound<'p, PySet>> {
     let known = PySet::empty(py)?;
+    let limit = learning_limit(py)?;
     for item in facts {
         let subject = item.getattr("subject")?;
         let source = item.getattr("source_ref")?;
@@ -279,7 +274,7 @@ fn known_facts<'p>(py: Python<'p>, facts: &[Obj<'p>]) -> PyResult<Bound<'p, PySe
         }
         let src = provenance.call_method1("get", ("source_ref", source))?;
         let ev = provenance.call_method1("get", ("evidence_ref", evidence))?;
-        match head(&learning, &src, &ev) {
+        match head(&learning, &src, &ev, limit) {
             Ok((h, _)) => known.add((subject, h.get_item("source_ref")?, h.get_item("evidence_ref")?))?,
             Err(e) if data_error(&e, py) || e.is_instance_of::<PyIndexError>(py) => continue,
             Err(e) => return Err(e),

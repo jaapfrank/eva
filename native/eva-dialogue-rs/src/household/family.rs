@@ -151,7 +151,7 @@ fn word(c: char) -> bool {
     c == '_' || c.is_alphanumeric()
 }
 #[pyfunction]
-fn household_project_matches<'p>(
+pub(crate) fn household_project_matches<'p>(
     message: &str,
     candidates: &Obj<'p>,
 ) -> PyResult<(Option<BTreeSet<String>>, String)> {
