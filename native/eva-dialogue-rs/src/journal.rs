@@ -111,6 +111,7 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(journal_insert, m)?)?;
     m.add_function(wrap_pyfunction!(journal_limit, m)?)?;
     m.add_function(wrap_pyfunction!(journal_memory, m)?)?;
+    m.add_function(wrap_pyfunction!(journal_model_memory, m)?)?;
     m.add_function(wrap_pyfunction!(journal_origin, m)?)?;
     m.add_function(wrap_pyfunction!(journal_pending, m)?)?;
     m.add_function(wrap_pyfunction!(journal_permit, m)?)?;
@@ -128,9 +129,11 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(journal_read_terminal, m)?)?;
     m.add_function(wrap_pyfunction!(journal_receipt, m)?)?;
     m.add_function(wrap_pyfunction!(journal_redact, m)?)?;
+    m.add_function(wrap_pyfunction!(journal_reply_replay, m)?)?;
     m.add_function(wrap_pyfunction!(journal_request, m)?)?;
     m.add_function(wrap_pyfunction!(journal_result, m)?)?;
     m.add_function(wrap_pyfunction!(journal_resume, m)?)?;
+    m.add_function(wrap_pyfunction!(journal_retained, m)?)?;
     m.add_function(wrap_pyfunction!(journal_retention, m)?)?;
     m.add_function(wrap_pyfunction!(journal_reusable, m)?)?;
     m.add_function(wrap_pyfunction!(journal_search, m)?)?;

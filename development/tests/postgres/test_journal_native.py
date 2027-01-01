@@ -44,6 +44,40 @@ def test_unknown_usage_is_never_replaced_by_a_successful_replay():
         native.journal_result(saved, identity, "one", measured, "succeeded", None)
 
 
+def test_completion_and_memory_digest_bind_the_same_model_admission():
+    native = engine()
+    turn = ConversationTurn.private("tenant", "home", "owner", "dashboard:one", "request", "Lees", "2026-04-04T06:00:00Z")
+    first = event("CONVERSATION_MODEL_ADMITTED", principal_id=turn.principal_id,
+                  conversation_id=turn.conversation_id, message_id=turn.message_id,
+                  request_id="one", maximum_requests=3)
+    usage = ConversationModelUsage.unmeasured()
+    result = native.journal_result([first], turn, "one", usage, "succeeded", True)
+    assert result["local_stream_closed"] is True
+    assert native.journal_model_memory([first], turn, "one", "a" * 64) == {
+        "principal_id": "owner", "conversation_id": "dashboard:one", "message_id": "request",
+        "request_id": "one", "style_mirror_sha256": "a" * 64,
+    }
+    with pytest.raises(ConversationConflict, match="matching admission"):
+        native.journal_model_memory([first], turn, "other", "a" * 64)
+    with pytest.raises(ConversationConflict, match="admission differs"):
+        native.journal_result([first], turn, "other", usage, "succeeded", True)
+    assert first.payload["data"]["maximum_requests"] == 3
+
+
+@pytest.mark.parametrize("reason", [None, "person_byte_limit_reached"])
+def test_retention_replays_only_the_matching_receipt(reason):
+    native = engine()
+    turn = ConversationTurn.private("tenant", "home", "owner", "dashboard:one", "request", "Lees", "2026-04-04T06:00:00Z")
+    data = native.journal_retention(turn, "source", reason)
+    name = data["kind"].upper()
+    events = [event(name, **data), event("UNRELATED")]
+    assert native.journal_retained(events, data, name, False)
+    different = {**data, "document_id": "other"}
+    with pytest.raises(ConversationConflict, match="replay differs"):
+        native.journal_retained(events, different, name, False)
+    assert not native.journal_retained(events, different, name, True)
+
+
 def test_pending_indexed_action_probes_only_one_shared_thread():
     native = engine()
     turn = ConversationTurn.private("tenant", "home", "owner", "dashboard:one", "request", "Lees", "2026-04-04T06:00:00Z")

@@ -72,6 +72,7 @@ function fixture(answer='Gelukt.',hold=false,opts={}) {
         const msg=JSON.parse(opts.body);
         if (msg.task_audio) {
           chunks.push(msg);
+          if (!msg.final && task.slow) await task.slow;
           if (msg.final && task.wait) await task.wait;
           return {ok:true,json:async()=>({turn_id:msg.turn_id,matched:msg.final && task.matched,utterance:msg.final ? 'is de kaart klaar':null})};
         }
@@ -1291,6 +1292,36 @@ for (const mode of ['first','repeat','different','correction','miss']) test('loc
     assert.equal(f.jobs[prior].transcript,corrected);
     assert.equal(f.jobs[prior].task_audio,undefined);
   }
+});
+
+for (const resumed of [false,true]) test('local audio bundles a backlog and rejects speech resumed during decoding '+resumed,async t=>{
+  let release;
+  const task={matched:true,slow:new Promise(resolve=>{ release=resolve; })};
+  const f=fixture('De kaart is geplaatst.',false,
+    {direct:true,native:true,offload:true,early:true,pcm:true,task,firstTask:true,preview:()=>null});
+  t.after(()=>f.pc.evaCloseCore());
+  const probes=[];
+  f.pc.evaTaskSpeaker=id=>{probes.push(id);return {id,check:Promise.resolve(),reason:'submitted'};};
+  const audio=Buffer.alloc(38400);
+  for(let i=0;i<24000;i++) audio[i]=i%251;
+  function snapshot(samples,quiet,voiceEnd) {
+    task.sample={pcm:audio.subarray(0,samples*2).toString('base64'),samples,quiet,voiceEnd,captureId:2,
+      from:offset=>audio.subarray(offset*2,samples*2).toString('base64')};
+    f.pc.evaPreviewReady();
+  }
+  snapshot(5440,false,5440);
+  await tick();
+  for (const n of [8320,11200,12800]) snapshot(n,false,n);
+  snapshot(16000,true,13120);
+  await tick();
+  assert.equal(f.chunks.length,1);
+  snapshot(19200,true,resumed?16320:13120);
+  release();
+  await tick();
+  assert.deepEqual(f.chunks.map(c=>[c.offset,c.final]),[[0,false],[5440,true]]);
+  assert.deepEqual(Buffer.concat(f.chunks.map(c=>Buffer.from(c.pcm,'base64'))),audio.subarray(0,32000));
+  assert.equal(probes.length,resumed?0:1);
+  assert.equal(f.jobs.length,resumed?0:1);
 });
 
 for (const mode of ['matched', 'miss', 'provider first']) test('delegation during final local recognition preserves one speaker check, '+mode, async t=>{

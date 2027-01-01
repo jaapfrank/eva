@@ -135,21 +135,15 @@
         const queue=[];
         let live=false, monitor, timer, samples=0, next=0, ended=false, prev=0, hp=0;
         let quietSamples=0, spoke=false, lastVoice, lag;
-        // A single, continuous RTP sender. Queue only while negotiating, then
-        // run down the pre-roll without replacing tracks or skipping syllables.
-        function pump() {
-          if (!live || ended || !queue.length || timer) return;
-          const delay=next-ctx.currentTime;
-          if (delay>0.10) {
-            timer=setTimeout(()=>{timer=null;pump();},Math.ceil((delay-0.07)*1000));
-            return;
-          }
-          let frame, captured, observed, voiced;
+        function take() {
+          let packet;
           // Drain only old, nearly silent packets from the native startup
           // queue. Preserve the lead-in and a full pause between utterances.
           do {
-            ({frame,captured,observed,voiced}=queue.shift());
+            packet=queue.shift();
+            const {frame}=packet;
             samples-=frame.length;
+            if (packet.opening) break;
             if (frame.some(x=>Math.abs(x)>14)) {
               spoke=true; quietSamples=0;
               break;
@@ -157,10 +151,21 @@
             quietSamples+=frame.length;
           } while (samples>=(spoke ? 960 : 3840) && (!spoke || quietSamples>12800) &&
                    queue.slice(0,3).every(f=>f.frame.every(x=>Math.abs(x)<=14)));
+          return packet;
+        }
+        // Only RTP waits for the audio clock. Identification and local
+        // recognition already received each retained frame in capture order.
+        function pump() {
+          if (!live || ended || !queue.length || timer) return;
+          const delay=next-ctx.currentTime;
+          if (delay>0.10) {
+            timer=setTimeout(()=>{timer=null;pump();},Math.ceil((delay-0.07)*1000));
+            return;
+          }
+          const {frame,captured,voiced}=take();
           const buf=ctx.createBuffer(1,frame.length,16000);
           const chan=buf.getChannelData(0);
           for (let i=0;i<frame.length;i++) chan[i]=frame[i]/32768;
-          if (!observed) voiced=observeInput(frame,captured);
           const node=ctx.createBufferSource();
           node.buffer=buf;
           node.connect(dest);
@@ -217,9 +222,7 @@
             const start=Date.now()-pcm.length/16;
             for (let i=0;i<pcm.length;i+=960) {
               const frame=pcm.subarray(i,i+960), captured=start+i/16;
-              const observed=live && !!monitor && queue[0]?.observed !== false;
-              const voiced=observed && observeInput(frame,captured);
-              queue.push({frame,captured,observed,voiced});
+              queue.push({frame,captured,voiced:live && observeInput(frame,captured)});
             }
             pump();
           },
@@ -233,7 +236,21 @@
         ctx.resume().catch(()=>{if (!ended) fail();});
         return {stream:dest.stream,ctx,
           enableAec(stats){ call.aec=nativeAec(ctx,call.enqueue,onError,stats); return call.aec.loaded; },
-          start(mon) {monitor=mon; live=true; pump();}};
+          start(mon) {
+            if (ended || live) return;
+            monitor=mon;
+            const opening=[];
+            while (queue.length) {
+              const packet=take();
+              packet.opening=true;
+              packet.voiced=observeInput(packet.frame,packet.captured);
+              opening.push(packet);
+            }
+            queue.push(...opening);
+            samples=opening.reduce((n,p)=>n+p.frame.length,0);
+            live=true;
+            pump();
+          }};
       }
     };
   }
@@ -1405,9 +1422,12 @@
         // In the room a grinder, footsteps or a closing door can all pass an RMS gate.
         // Silence alone may discard stale audio, never publish a speaker change.
         if (wall) {
-          const taskFrame = taskCapture && nativeMic &&
-            (totalSamples % 5120 === 0 || (activeFrames === 16 && silenceFrames === 0));
-          if (activeFrames >= 16 && (totalSamples===16000 || totalSamples===35200 || silenceFrames===9 || taskFrame)) {
+          // Give the recognizer the last syllable during the pause. Only
+          // the full nine-frame tail can finish a task clip.
+          const preview = taskCapture && nativeMic
+            ? silenceFrames===2 || (!silenceFrames && (activeFrames===16 || totalSamples%2880===0))
+            : totalSamples===16000 || totalSamples===35200;
+          if (activeFrames >= 16 && (silenceFrames===9 || preview)) {
             cfg.onPreviewReady?.();
           }
           if (silenceFrames >= 35) {
@@ -1529,7 +1549,10 @@
         },
         previewPcm() {
           if (!wall || stopped || totalSamples<(taskCapture ? 5120 : 8000) || activeFrames<12 || totalSamples>=windowSamples) return null;
-          return {pcm:pcm16ChunksToBase64(chunks,totalSamples), quiet:silenceFrames>=9, samples:totalSamples, captureId};
+          const frames=chunks.slice(), samples=totalSamples;
+          return {quiet:silenceFrames>=9, samples, captureId, voiceEnd:samples-silenceFrames*320,
+            get pcm(){return pcm16ChunksToBase64(frames,samples);},
+            from(offset){return pcm16ChunksToBase64(frames.slice(offset/320),samples-offset);}};
         },
         captureContext: ctx,
         stop() {
@@ -3215,16 +3238,22 @@
     function previewTask(d) {
       const frame=pcmSource?.();
       if (!frame || frame.samples>64000 || frame.samples<5120) return;
-      const task=d.task ||= {id:'local_'+(++hints),offset:0,chain:Promise.resolve(),captureId:frame.captureId};
+      const task=d.task ||= {id:'local_'+(++hints),offset:0,count:0,chain:Promise.resolve(),captureId:frame.captureId};
       if (frame.captureId!==task.captureId) { task.failed=true; return; }
-      if (task.final || task.failed || task.offset>=frame.samples || task.count>=16) return;
-      const offset=task.offset;
-      task.offset=frame.samples;
-      task.count=(task.count||0)+1;
-      const final=task.final=!!frame.quiet;
-      const pcm=btoa(atob(frame.pcm).slice(offset*2));
+      if (task.final || task.failed || (task.pending?.samples ?? task.offset)>=frame.samples) return;
+      // One in flight, one cumulative snapshot waiting. Reserve the last
+      // request for the final suffix even under repeated short pauses.
+      if (task.count>=15 && !frame.quiet) return;
+      task.final=!!frame.quiet;
+      if (task.pending) { task.pending=frame; return; }
+      task.pending=frame;
       task.chain=task.chain.then(async()=>{
         if (closed || d!==draft || task.failed) return;
+        const frame=task.pending, offset=task.offset, final=!!frame.quiet;
+        task.pending=null;
+        task.offset=frame.samples;
+        task.count++;
+        const pcm=frame.from ? frame.from(offset) : btoa(atob(frame.pcm).slice(offset*2));
         const res=await fetch('/internal/v1/appliance/living/realtime/prepare-audio',{
           method:'POST', credentials:'same-origin', headers:{'Content-Type':'application/json'},
           signal:d.abort.signal, body:JSON.stringify({session_id:data.session_id, turn_token:data.turn_token,
@@ -3238,7 +3267,7 @@
         task.phrase=taskWords(result.utterance || '');
         if (!task.phrase) return;
         const current=pcmSource?.();
-        if (!current?.quiet || current.captureId!==task.captureId || current.samples<frame.samples ||
+        if (!current?.quiet || current.captureId!==task.captureId || current.voiceEnd!==frame.voiceEnd || current.samples<frame.samples ||
             !atob(current.pcm).startsWith(atob(frame.pcm))) return;
         const probe=pc.evaTaskSpeaker?.(task.id);
         if (!probe?.check || probe.reason!=='submitted') return;
