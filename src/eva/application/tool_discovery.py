@@ -36,11 +36,6 @@ def missing_tool_guidance(receipt) -> tuple[str, ...]:
     )
 
 
-def archive_receipt(receipt):
-    """Selecting already retained bytes cannot create new external evidence."""
-    return engine().tool_archive(receipt)
-
-
 def catalog_receipt(receipt, prior=()):
     return engine().tool_catalog(receipt, prior)
 

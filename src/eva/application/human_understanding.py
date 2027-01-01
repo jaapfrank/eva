@@ -98,10 +98,6 @@ def validate_human_understanding_context(context: object, *, source_ref: str,
     return engine().learning_context(context, source_ref, evidence_ref, MAX_LEARNING_RECORDS)
 
 
-def _learning_entry(fact, head, now):
-    return engine().learning_entry(fact, head, now)
-
-
 def person_projection(memory, *, maximum_bytes: int = 8192) -> tuple[dict[str, Any], set[str]]:
     """Project current heads and their fallback exclusions from one validated snapshot."""
     return engine().person_projection(memory, maximum_bytes)
