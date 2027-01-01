@@ -20,13 +20,14 @@ import math
 import os
 from pathlib import Path
 import threading
+from time import monotonic
 from typing import Any, TypeVar
 from urllib.parse import urlsplit
 import wave
 from weakref import WeakValueDictionary
 
 from eva.adapters.connectors.home_assistant_rooms import ha_http_request
-from eva.adapters.local_tokenizer import native_text
+from eva.adapters.local_tokenizer import native_text, trim_native_heap
 from eva.data_paths import runtime_data_dir
 from eva.operations import native_rust_bridge
 
@@ -420,18 +421,36 @@ def resolve_sherpa_speaker_assets(biometric_dir: Path | None = None) -> tuple[Pa
 
 
 _MODEL_LOCK = threading.Lock()
+_IDLE_SECONDS = 60.0
+_deadline = 0.0
+_reaper: threading.Timer | None = None
 _MODEL = TypeVar("_MODEL", SherpaSileroVadGate, SherpaSpeakerExtractor)
 _EXTRACTOR_CACHE: dict[str, SherpaSpeakerExtractor | None] = {}
 _VAD_CACHE: dict[str, SherpaSileroVadGate | None] = {}
 _LIVE_MODELS: WeakValueDictionary[tuple[type, str], Any] = WeakValueDictionary()
 
 
+def _schedule_idle(delay: float) -> None:
+    global _reaper
+    timer = threading.Timer(delay, release_speech_models, kwargs={"idle": True})
+    timer.daemon = True
+    try:
+        timer.start()
+    except RuntimeError:
+        return
+    _reaper = timer
+
+
 def _model(
     assets: tuple[Path, Path], factory: type[_MODEL], cache: dict[str, _MODEL | None],
 ) -> _MODEL | None:
+    global _deadline
     lib_dir, model_path = assets
     key = f"{lib_dir}:{model_path}"
     with _MODEL_LOCK:
+        _deadline = monotonic() + _IDLE_SECONDS
+        if _reaper is None:
+            _schedule_idle(_IDLE_SECONDS)
         if key in cache:
             return cache[key]
         # An active caller may still own the previous detector after idle
@@ -449,11 +468,20 @@ def _model(
         return model
 
 
-def release_speech_models() -> None:
-    """Drop only the strong cache references. Never close another thread's model."""
+def release_speech_models(*, idle: bool = False) -> None:
+    """Only drop strong references. Renewed access postpones timed eviction."""
+    global _reaper
     with _MODEL_LOCK:
+        if idle:
+            _reaper = None
+        if not (_EXTRACTOR_CACHE or _VAD_CACHE):
+            return
+        if idle and (remaining := _deadline - monotonic()) > 0:
+            _schedule_idle(remaining)
+            return
         _EXTRACTOR_CACHE.clear()
         _VAD_CACHE.clear()
+    trim_native_heap()
 
 
 def resolve_sherpa_vad_assets(biometric_dir: Path | None = None) -> tuple[Path, Path] | None:

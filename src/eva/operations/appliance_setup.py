@@ -74,7 +74,7 @@ from eva.operations.appliance_database_layout import database_layout
 from eva.operations.appliance_memory import hindsight_allocator_env, postgres_cache_mb
 from eva.operations.appliance_fastpath import ApplianceFastPathEngine, LocalDutchWakeWordDaemon, SpeechClip
 from eva.operations.voice_speaker_routing import (
-    begin_speaker_probe, bind_live_call_client, clear_live_speaker_match, finish_speaker_probe, prepare_shared_voice_core_turn,
+    begin_speaker_probe, clear_live_speaker_match, finish_speaker_probe, prepare_shared_voice_core_turn,
     record_live_speaker_match, recent_live_speaker_match, live_codex_reply, start_async_speaker_probe,
 )
 from eva.adapters.connectors.home_assistant_family_calendar import FAMILY_CALENDAR_ENV, configured_family_calendar_entity
@@ -5353,7 +5353,7 @@ class ApplianceSetupService:
         self, payload: Mapping[str, Any], *, base_origin: str | None = None,
         private_pocket_cookie: str | None = None,
     ) -> dict[str, Any]:
-        from eva.operations.voice_core_session import negotiate_voice
+        from eva.operations.voice_core_session import bind_voice_input, negotiate_voice
         try:
             live, response = negotiate_voice(self, payload)
             if (live and self.private_pocket_handoff is not None and private_pocket_cookie
@@ -5361,7 +5361,7 @@ class ApplianceSetupService:
                     and self.private_pocket_handoff.bind(str(response.get("session_id") or ""), private_pocket_cookie)):
                 response["private_pocket"] = True
             if live:
-                bind_live_call_client(self, session_id=str(response.get("session_id") or "") or None, client_id=payload.get("client_id"))
+                bind_voice_input(self, response, payload.get("client_id"))
             return response
         except ApplianceSetupError:
             raise

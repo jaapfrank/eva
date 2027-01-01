@@ -158,9 +158,10 @@ def test_paired_screen_requires_a_current_microphone_and_one_use_turn(tmp_path, 
         client.close()
 
 
-def test_mic_hint_only_prepares_a_local_offer(call, monkeypatch):
+@pytest.mark.parametrize("early", [True, False])
+def test_mic_hint_only_prepares_a_local_offer(call, monkeypatch, early):
     from eva.operations import display_stream
-    from eva.operations.voice_core_session import microphone, prepare_voice_turn
+    from eva.operations.voice_core_session import bind_voice_input, microphone, prepare_voice_turn
 
     service, request, handler = call
     _, turns = microphone(service._realtime_hub, request)
@@ -169,6 +170,15 @@ def test_mic_hint_only_prepares_a_local_offer(call, monkeypatch):
                 turn_id="local_1", stream_audio=True, warm_reader=True)
     thread = Mock()
     monkeypatch.setattr(display_stream.threading, "Thread", thread)
+    if early:
+        turns.task_enabled = True
+        response = dict(session_id=request["session_id"], turn_token=request["turn_token"], task_audio=True)
+        for extra in ({"turn_token": "unknown"}, {"private_pocket": True}, {"task_audio": False}):
+            bind_voice_input(service, {**response, **extra}, "screen")
+        thread.assert_not_called()
+        bind_voice_input(service, response, "screen")
+        assert thread.call_count == 1
+        assert not turns.reader.connect.is_set() and not turns.reader.submitted.is_set()
     for extra in ({"turn_token": "unknown"}, {"transcript": "Schakel uit"}, {"pcm": "abc"}):
         with pytest.raises(InactiveTurn):
             prepare_voice_turn(service, {**hint, **extra})
