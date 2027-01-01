@@ -72,7 +72,10 @@ def test_failed_alternative_distinguishes_prior_findings_from_catalog_and_progre
 def test_read_context_requires_exact_evidence_without_counting_as_work(source, status, expected):
     receipt = failed(Call("failed", "use_connector_tool", {"tool_id": "first"}))
     receipt.output["status"] = status
-    proof = receipt.output["proof"]["evidence"]
+    record = receipt.output["proof"]
+    assert isinstance(record, dict)
+    proof = record["evidence"]
+    assert isinstance(proof, dict)
     proof["source"] = source
     assert recoverable_read_error(receipt) is expected
     assert recoverable_completion_context(receipt) is expected
