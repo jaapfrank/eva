@@ -41,6 +41,25 @@ def page(call, rows):
     return Receipt(call, {"status": "verified", "inventory": {"section": "entities", "items": rows}})
 
 
+def test_only_fresh_known_state_closes_each_failed_entity():
+    from eva.adapters.connectors.delegated_completion import unresolved_state_read
+
+    error = failure(Call("first", API, GET))
+    second = failure(Call("second", API, GET | {"path": "/api/states/light.office"}))
+    inv = Call("inventory", INVENTORY, {"snapshot_sha256": ""})
+    known = {"entity_id": ENTITY, "state": "on"}
+    fresh = page(inv, [known])
+    assert unresolved_state_read([fresh, error])
+    assert unresolved_state_read([error, page(inv, [{**known, "state": " Unavailable "}])])
+    assert unresolved_state_read([error, page(Call("old", INVENTORY, {"snapshot_sha256": "a" * 64}), [known])])
+    assert not unresolved_state_read([error, fresh])
+    assert unresolved_state_read([error, second, fresh])
+    state = Receipt(Call("state", STATE, {"target": "light.office"}), {
+        "status": "verified", "state": {"entity_id": "light.office", "source": "home_assistant_state", "state": "off"}})
+    assert not unresolved_state_read([error, second, fresh, state])
+    assert unresolved_state_read([error, second, fresh, state, error])
+
+
 def test_one_exact_read_not_a_fuzzy_alias_or_larger_result():
     error = failure(Call("first", API, GET))
     assert alternative_read([error], (API,)) is None

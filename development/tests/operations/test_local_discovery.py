@@ -40,6 +40,30 @@ def test_local_search_ranks_names_terms_and_schema_operations(hub, query, first)
     assert [row["name"] for row in result["tools"]] == [first]
 
 
+def test_score_keeps_distinct_unicode_words_and_exact_operation_priority():
+    from eva.operations.mcp_plugins.discovery import Search
+
+    search = Search("  CAFÉ cafe 42  ")
+    assert search.score("menu", "café", "cafe cafe") == (1, 1, 1)
+    assert search.score("menu", "café", "", operations=("cafe cafe 42",)) == (2, 0, 0)
+    assert search.score("cafe", "", "", operations=("cafe cafe 42",)) == (3, 0, 0)
+    assert Search("42").score("menu", "", "42") is None
+    assert Search("42").score("menu", "", "42", substring=True) == (1, 0, 0)
+
+
+def test_skill_inputs_only_include_literal_identifiers_on_the_second_argument():
+    from eva.operations.mcp_plugins.discovery import input_fields
+
+    code = """
+def run_capability(ctx, data):
+    return data['één'], data.get('één'), data.get('a'), ctx.get('private'), data["not-a-key"], data[key]
+def other(ctx, data):
+    return data['hidden']
+"""
+    assert input_fields(code) == "a één"
+    assert input_fields("def run_capability(") == ""
+
+
 def test_catalog_is_inspection_only_and_stable_without_query(hub):
     result = hub.discover_tools_catalog()
     assert [row["name"] for row in result["tools"]] == [t["name"] for t in BUILTIN_TOOL_DEFINITIONS]

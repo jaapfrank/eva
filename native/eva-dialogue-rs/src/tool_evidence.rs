@@ -2,7 +2,7 @@
 //! before a connector read may identify that read as another catalogue.
 use super::Obj;
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDict, PyInt, PyList, PyString, PyTuple};
+use pyo3::types::{PyBool, PyDict, PyInt, PyList, PySlice, PyString, PyTuple};
 use std::collections::{HashMap, HashSet};
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -183,7 +183,7 @@ impl<'p> Registry<'p> {
     }
 }
 #[pyfunction]
-fn tool_archive(row: &Obj<'_>) -> PyResult<bool> {
+pub(super) fn tool_archive(row: &Obj<'_>) -> PyResult<bool> {
     Entry::new(row)?.archive()
 }
 #[pyfunction]
@@ -197,9 +197,23 @@ fn tool_missing(row: &Obj<'_>) -> PyResult<bool> {
 }
 #[pyfunction]
 fn tool_catalog<'p>(row: &Obj<'p>, prior: &Obj<'p>) -> PyResult<bool> {
-    let e = Entry::new(row)?;
+    catalog(&Entry::new(row)?, prior)
+}
+
+// Only connector tools need an earlier registry. Never take a later catalog
+// as evidence for what an earlier connector call meant.
+pub(super) fn catalog_at<'p>(row: &Obj<'p>, rows: &Obj<'p>, index: usize) -> PyResult<bool> {
+    let entry = Entry::new(row)?;
+    if entry.name == "use_connector_tool" {
+        let prior = rows.get_item(PySlice::new(row.py(), 0, index as isize, 1))?;
+        return catalog(&entry, &prior);
+    }
+    Registry::default().catalog(&entry)
+}
+
+fn catalog<'p>(entry: &Entry<'p>, prior: &Obj<'p>) -> PyResult<bool> {
     let mut registry = Registry::default();
-    if e.name == "use_connector_tool" {
+    if entry.name == "use_connector_tool" {
         for old in prior.try_iter()? {
             let old = old?;
             if old.getattr("call")?.getattr("name")?.eq("discover_connector_tools")? {
@@ -207,7 +221,7 @@ fn tool_catalog<'p>(row: &Obj<'p>, prior: &Obj<'p>) -> PyResult<bool> {
             }
         }
     }
-    registry.catalog(&e)
+    registry.catalog(entry)
 }
 
 fn scan(rows: &Obj<'_>, mut inventory: Option<&mut Inventory>) -> PyResult<bool> {

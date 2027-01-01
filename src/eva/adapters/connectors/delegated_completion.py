@@ -3,10 +3,8 @@
 Stored receipts and wire formats stay unchanged. The generic worker consumes this
 result; it does not interpret provider resources, protocol payloads or readbacks.
 """
-import json
-from eva.application.tool_discovery import archive_receipt, catalog_receipt
 from eva.application.skill_evidence import skill_gap
-from eva.application.read_alternative import failed_inventory_target, failed_state_target, state_read_target
+from eva.application.read_alternative import failed_state_target
 from eva.adapters.connectors.home_assistant_completion import rest_change_verified
 from eva.application.task_runtime import engine
 
@@ -110,90 +108,18 @@ def completion_capacity(remaining, receipts, response_headroom):
 
 
 def catalog_after_failed_read(receipts, *, include_failed_alternatives=False):
-    """A tool catalog cannot replace a failed source read.
-
-    A task that only requests an inventory still has its ordinary completion
-    rules. A fresh substantive operation also keeps its own evidence checks.
-    """
-    catalog = False
-    for index in reversed(range(len(receipts))):
-        receipt = receipts[index]
-        # For the final notice only, an unsuccessful alternative still leaves
-        # the catalog without a verified answer. Never shorten the retry path.
-        if include_failed_alternatives and not catalog and recoverable_read_error(receipt):
-            continue
-        if receipt.output.get("status") != "verified" or failed_state_target(receipt):
-            return catalog and recoverable_completion_context(receipt)
-        name = receipt.call.name
-        if name in {"save_work_progress", "get_delegated_work"}:
-            continue
-        if archive_receipt(receipt) or catalog_receipt(receipt, receipts[:index]):
-            catalog = True
-            continue
-        return False
-    return False
+    """A tool catalog cannot replace a failed source read."""
+    return engine().catalog_after_failed_read(receipts, include_failed_alternatives=include_failed_alternatives)
 
 
 def failed_catalog_read_notice(receipts):
     """Report a failed search for an alternative without repeating unverified model text."""
-    if not catalog_after_failed_read(receipts, include_failed_alternatives=True):
-        return None
-    if any(receipt.output.get("status") == "verified"
-           and not catalog_receipt(receipt, receipts[:index])
-           and not archive_receipt(receipt)
-           and completed_tool_evidence([receipt])
-           for index, receipt in enumerate(receipts)):
-        return ("Ik kon de gevraagde informatie niet uitlezen. "
-                "De eerder gecontroleerde deelresultaten zijn bewaard.")
-    return ("Ik kon de gevraagde informatie niet uitlezen. Ik heb de beschikbare "
-            "hulpmiddelen bekeken, maar het antwoord nog niet kunnen controleren.")
+    return engine().failed_catalog_read_notice(receipts)
 
 
 def unresolved_state_read(receipts):
-    """A fresh result must contain the specific state, not just an accepted inventory request."""
-    missing = set()
-    for receipt in receipts:
-        failed = failed_state_target(receipt) or failed_inventory_target(receipt)
-        if failed:
-            missing.add(failed)
-            continue
-        if not missing or receipt.output.get("status") != "verified":
-            continue
-        args = receipt.call.arguments
-        if receipt.call.name == "read_home_assistant_inventory" and not args.get("snapshot_sha256"):
-            page = receipt.output.get("inventory")
-            if not isinstance(page, dict) or page.get("section") != "entities":
-                continue
-            rows = page.get("items")
-            if isinstance(rows, list):
-                for row in rows:
-                    if isinstance(row, dict) and isinstance(row.get("entity_id"), str) and _state_known(row.get("state")):
-                        missing.discard(row["entity_id"])
-        elif receipt.call.name == "read_home_assistant_state":
-            state = receipt.output.get("state")
-            target = args.get("target")
-            if (isinstance(state, dict) and isinstance(target, str) and state.get("entity_id") == target
-                    and state.get("source") == "home_assistant_state" and _state_known(state.get("state"))):
-                missing.discard(target)
-        elif receipt.call.name == "home_assistant_request" and args.get("method") == "GET":
-            result = receipt.output.get("result")
-            if not isinstance(result, dict) or result.get("success") is not True:
-                continue
-            target = state_read_target(receipt)
-            if target not in missing:
-                continue
-            try:
-                value = json.loads(result.get("response_json", ""))
-            except (TypeError, ValueError):
-                continue
-            if (args.get("response_pointer") == "/state" and _state_known(value)
-                    or isinstance(value, dict) and value.get("entity_id") == target and _state_known(value.get("state"))):
-                missing.discard(target)
-    return bool(missing)
-
-
-def _state_known(value):
-    return isinstance(value, str) and value.strip().casefold() not in {"", "unknown", "unavailable"}
+    """Only newer evidence of the exact entity can resolve a failed state read."""
+    return engine().unresolved_state_read(receipts)
 
 
 def completed_tool_evidence(receipts):
@@ -206,18 +132,4 @@ def completed_tool_evidence(receipts):
 
 def interrupted_program_notice(receipts):
     """Report only what the host proved about this step, never a global absence of effects."""
-    for receipt in reversed(receipts):
-        if receipt.call.name != "run_tool_program":
-            continue
-        result = receipt.output.get("program_result", {})
-        if (result.get("state") == "execution_failed" and result.get("subcalls") == 0
-                and result.get("error", {}).get("code") in {"unusable_local_report", "tool_not_admitted"}
-                and not completed_tool_evidence(receipts)):
-            if result["error"]["code"] == "tool_not_admitted":
-                return ("De gekozen route stopte vóór de eerste aanroep van een dienst. "
-                        "Ik heb nog geen gecontroleerd eindresultaat voor je.")
-            return ("Mijn lokale hulpmiddel viel uit vóór het een dienst aanriep. "
-                    "Ik heb nog geen gecontroleerd eindresultaat voor je.")
-        break
-    return None
-
+    return engine().interrupted_program_notice(receipts)

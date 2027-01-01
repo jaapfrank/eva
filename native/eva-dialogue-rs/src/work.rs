@@ -37,8 +37,35 @@ const API: &str = "eva.adapters.postgres.delegated_work";
 const CONTRACT: &str = "eva.contracts.delegated_work";
 const DIGITAL: &str = "eva.contracts.delegated_digital_work";
 
+/// Keep the entire saved answer, including source links. Telegram limits
+/// UTF-16 units. Split only at a UTF-8 character boundary, with room to spare.
+#[pyfunction]
+fn work_delivery_parts<'p>(py: Python<'p>, work_id: &str, output: &str) -> PyResult<Bound<'p, PyTuple>> {
+    if output.trim().is_empty() || output.len() > 65_536 {
+        return Err(PyValueError::new_err("saved result is outside its contract"));
+    }
+    if work_id.trim().is_empty() || work_id.chars().count() > 240 {
+        return Err(PyValueError::new_err("work identity is outside its contract"));
+    }
+    let mut parts = Vec::new();
+    let mut first = 0;
+    let mut units = 0;
+    for (offset, ch) in output.char_indices() {
+        let width = ch.len_utf16();
+        if units + width > 3000 {
+            parts.push(&output[first..offset]);
+            first = offset;
+            units = 0;
+        }
+        units += width;
+    }
+    parts.push(&output[first..]);
+    PyTuple::new(py, parts)
+}
+
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("WORK_VERSION", 1)?;
+    m.add_function(wrap_pyfunction!(work_delivery_parts, m)?)?;
     m.add_function(wrap_pyfunction!(progress_advances, m)?)?;
     m.add_function(wrap_pyfunction!(service_fields, m)?)?;
     m.add_function(wrap_pyfunction!(receipt_failures, m)?)?;

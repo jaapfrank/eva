@@ -3,10 +3,14 @@
 use super::Obj;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDict, PyInt, PySlice};
+use pyo3::types::{PyBool, PyDict, PyInt};
+use super::tool_evidence::{catalog_at, tool_archive};
+
+mod reads;
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(completed_tool_evidence, m)?)
+    m.add_function(wrap_pyfunction!(completed_tool_evidence, m)?)?;
+    reads::register(m)
 }
 
 fn field<'p>(obj: &Obj<'p>, key: &str) -> PyResult<Obj<'p>> {
@@ -227,10 +231,7 @@ fn completed_tool_evidence(py: Python<'_>, receipts: &Obj<'_>) -> PyResult<bool>
                 {
                     failed = true;
                     done = false;
-                } else if !adapter
-                    .call_method1("archive_receipt", (&row,))?
-                    .is_truthy()?
-                {
+                } else if !tool_archive(&row)? {
                     if failed || missing {
                         if outcomes
                             .call_method1("only_discovery", (&row,))?
@@ -238,11 +239,7 @@ fn completed_tool_evidence(py: Python<'_>, receipts: &Obj<'_>) -> PyResult<bool>
                         {
                             continue;
                         }
-                        let prefix = receipts.get_item(PySlice::new(py, 0, index as isize, 1))?;
-                        if adapter
-                            .call_method1("catalog_receipt", (&row, prefix))?
-                            .is_truthy()?
-                        {
+                        if catalog_at(&row, receipts, index)? {
                             continue;
                         }
                     }

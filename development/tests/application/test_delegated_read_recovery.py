@@ -5,7 +5,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from eva.adapters.connectors.delegated_completion import completed_tool_evidence, failed_catalog_read_notice
+from eva.adapters.connectors.delegated_completion import (
+    catalog_after_failed_read, completed_tool_evidence, failed_catalog_read_notice,
+)
 from eva.application.conversation import (
     ConversationActionCall as Call, ConversationReadAlreadyFailed,
     ConversationActionReceipt as Receipt, ConversationModelResult, ConversationModelUsage,
@@ -46,6 +48,9 @@ def test_failed_alternative_distinguishes_prior_findings_from_catalog_and_progre
     progress = Receipt(Call("plan", "save_work_progress", {}), {"status": "verified"})
     other = failed(Call("other", "use_connector_tool", {"tool_id": "alternative"}))
     path = [error, catalog, progress, other, progress]
+    assert catalog_after_failed_read(path[:3])
+    assert not catalog_after_failed_read(path)
+    assert catalog_after_failed_read(path, include_failed_alternatives=True)
     without_result = failed_catalog_read_notice(path)
     with_result = failed_catalog_read_notice([found, *path])
     assert without_result and "deelresultaten" not in without_result
