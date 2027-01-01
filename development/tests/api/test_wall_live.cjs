@@ -14,7 +14,7 @@ function standbyFixture(fetch){
 
 test('an armed ChatGPT wall prepares one local process without a microphone payload',async()=>{
   const requests=[], rt={model:'gpt-realtime-2.1'};
-  const {window,document,states,advance}=standbyFixture(async(url,options)=>{requests.push([url,options]);return {ok:true};});
+  const {window,document,states,advance}=standbyFixture(async(url,options)=>{requests.push([url,options]);return {ok:true,json:async()=>({ok:true})};});
   window.evaWallInputState(undefined,true);
   window.evaWallInputState({model:'gemini-live-1'},true);
   window.evaWallInputState({...rt, ready:false},true);
@@ -58,7 +58,7 @@ test('a tap without wake shares a pending standby and retries only on a later ac
 
 test('the first native snapshot can warm but cannot start a call, hidden and busy taps stay idle',async()=>{
   let posts=0, calls=0, busy=true;
-  const {window,document,advance}=standbyFixture(async()=>{posts++;return {ok:true};});
+  const {window,document,advance}=standbyFixture(async()=>{posts++;return {ok:true,json:async()=>({ok:true})};});
   const events={}, rt={model:'gpt-realtime-2.1',ready:true};
   const addEventListener=(name,fn)=>{events[name]=fn;};
   const orb={addEventListener,classList:{contains:()=>true}};

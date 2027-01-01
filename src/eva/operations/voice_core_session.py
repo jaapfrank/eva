@@ -33,6 +33,12 @@ def live_choice(state: Mapping[str, Any]) -> dict[str, Any]:
             "transport": spec["transport"], "models": list(REALTIME_MODEL_CATALOG)}
 
 
+def direct_openai_key(value: str | None) -> str:
+    """Resolve the actual transport, including the local fallback marker."""
+    key = (value or "").strip()
+    return "" if key == "eva-local-keyless-endpoint" else key
+
+
 def prepare_standby(service) -> dict[str, bool]:
     """Prepare a local process, without opening WebRTC or sending any audio."""
     lease = service.runtime_root / "model-lease" / "auth.json"
@@ -40,7 +46,9 @@ def prepare_standby(service) -> dict[str, bool]:
         state = service._load_state()
         config = state.get("realtime_voice")
         paid = isinstance(config, Mapping) and config.get("allow_paid_audio_api") is True
-        if not paid and not live_choice(state)["model"].startswith("gemini"):
+        # Opt-in alone does not mean that the dial has a usable direct key.
+        if (not live_choice(state)["model"].startswith("gemini")
+                and not (paid and direct_openai_key(service._find_realtime_api_key("openai")))):
             service._realtime_hub.warm_standby_async(lease, service.codex_auth_file, target_count=1)
             from eva.operations.display_speech import configured
             if configured():
@@ -534,8 +542,8 @@ def negotiate_voice(service, payload: Mapping[str, Any]) -> tuple[bool, dict[str
         # requires current opt-in; its credential never lives on the lease.
         key = None
         if fixed.protocol == "openai_realtime":
-            key = service._find_realtime_api_key("openai")
-            if not key or key.strip() in {"", "eva-local-keyless-endpoint"}:
+            key = direct_openai_key(service._find_realtime_api_key("openai"))
+            if not key:
                 raise InactiveTurn()
         parent.check_live()
         reader_prefix = "tail_" if payload.get("tail") is True else "read_"

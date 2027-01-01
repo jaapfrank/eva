@@ -41,7 +41,7 @@ from eva.application.guest_conversation import GUEST_INSTRUCTIONS, guest_session
 from eva.data_paths import model_provider_dir
 from eva.operations import realtime_voice_codec as voice_codec
 from eva.operations.voice_process import terminate_process_tree as _terminate_process_tree
-from eva.operations.voice_core_session import CoreTurns, media_instructions
+from eva.operations.voice_core_session import CoreTurns, direct_openai_key, media_instructions
 from eva.operations.realtime_dial import Dial, remaining, retire, send
 from eva.application.character_style import PRIVATE_FILE, profile_reader, personal_style, resolve_character
 from eva.operations.voice_character import (
@@ -1287,8 +1287,8 @@ class RealtimeVoiceHub:
 
         native = native_text()
         target_model, safe_voice = native.realtime_choice(model or "", voice or "")
-        clean_key = (openai_api_key or "").strip()
-        if clean_key and clean_key != "eva-local-keyless-endpoint":
+        clean_key = direct_openai_key(openai_api_key)
+        if clean_key:
             lang = _snapshot_language(stage_snapshot)
             instructions = (media_instructions(media != "input", lang.native_name) if media
                             else build_realtime_eva_instructions(stage_snapshot))

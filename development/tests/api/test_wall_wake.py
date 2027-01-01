@@ -46,6 +46,7 @@ def test_wall_standby_uses_the_selected_transport_only(display, monkeypatch):
     service.codex_auth_file.parent.mkdir(parents=True, exist_ok=True)
     service.codex_auth_file.touch()
     service.prepare_voice_standby()
+    service._find_realtime_api_key = Mock(return_value="fixture-direct")
     config.update(model="gpt-realtime-2.1", allow_paid_audio_api=True)
     service.prepare_voice_standby()
     config.clear()
@@ -60,6 +61,20 @@ def test_wall_standby_uses_the_selected_transport_only(display, monkeypatch):
     monkeypatch.setattr("eva.operations.display_speech.configured", lambda: False)
     service.prepare_voice_standby()
     local.assert_called_once_with(service)
+
+
+@pytest.mark.parametrize("configured", [None, " ", " eva-local-keyless-endpoint "])
+def test_paid_opt_in_without_direct_transport_still_prepares_local_worker(display, configured):
+    _, service = display
+    service._load_state = Mock(return_value={"realtime_voice": {
+        "model": "gpt-realtime-2.1", "allow_paid_audio_api": True,
+    }})
+    service.codex_auth_file.parent.mkdir(parents=True, exist_ok=True)
+    service.codex_auth_file.touch()
+    service._find_realtime_api_key = Mock(return_value=configured)
+    service.prepare_voice_standby()
+    service._realtime_hub.warm_standby_async.assert_called_once()
+    service._realtime_hub.negotiate_openai_or_codex_webrtc.assert_not_called()
 
 
 def test_standby_is_paired_and_cannot_start_a_call_or_change_speaker(display):
