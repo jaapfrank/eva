@@ -248,9 +248,14 @@ def test_old_household_observations_yield_space_before_private_decision_history(
     for i in range(8):
         _observe(passive, f"orientation-space-{i}", entity=f"sensor.synthetic_{i}",
             at=NOW - timedelta(seconds=i))
-    ordinary = {"available": True, "source": "current_private_owner_work_store", "as_of": NOW.isoformat(),
-        "jobs": [{"work_id": f"work:{i}", "spec_sha256": "a"*64, "source_ingress_sha256": str(i)*64,
-                  "source_conversation_kind": "telegram", "title": "Current private work " * 55} for i in range(3)]}
+    # Exercise the byte limit with valid bounded titles and full task metadata.
+    # An overlong ASCII title alone no longer fills the snapshot.
+    from tests.postgres.test_private_ordinary_work_context import _snapshot
+    ordinary = _snapshot(NOW)
+    for i, job in enumerate(ordinary["jobs"]):
+        job.update(work_id=f"work:{i}:" + "a" * 220, title="🏠" * 160,
+                   created_at=NOW.isoformat(), updated_at=NOW.isoformat(),
+                   completed_at=None, recent_outcome=False, stop_requested=False)
     result = read(source, ordinary_work=ordinary)
     assert len(canonical_json_bytes(result)) <= 8192
     assert result["coverage"]["observations_truncated"] is True
