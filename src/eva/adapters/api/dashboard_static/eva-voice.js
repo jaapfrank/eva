@@ -1387,7 +1387,7 @@
         // Silence alone may discard stale audio, never publish a speaker change.
         if (wall) {
           const taskFrame = taskCapture && nativeMic &&
-            (totalSamples%5120===0 || (activeFrames===16 && gateRms>threshold));
+            (totalSamples % 5120 === 0 || (activeFrames === 16 && silenceFrames === 0));
           if (activeFrames >= 16 && (totalSamples===16000 || totalSamples===35200 || silenceFrames===9 || taskFrame)) {
             cfg.onPreviewReady?.();
           }

@@ -32,6 +32,19 @@ function monitor(fetcher = async () => ({status:'no_speech'}), callbacks = {}) {
   return {pc:session.pc,mon:session.speakerMon, event: ev => window.evaWallSpeakerEvent(session, ev), feed, matches, requests, pause(on) {paused=on;}};
 }
 
+test('native task preview starts on the sixteenth voiced frame after a quiet lead', () => {
+  let previews = 0;
+  const f = monitor(undefined, {native: true, onPreviewReady: () => previews++});
+  f.mon.taskCapture(true);
+  f.feed(10, () => 0);
+  f.feed(15);
+  assert.equal(previews, 0);
+  f.feed(1);
+  assert.equal(previews, 1);
+  f.feed(1, () => 0);
+  assert.equal(previews, 1);
+});
+
 test('wall forwards soft speech above its measured room floor for speaker verification', async () => {
   const f = monitor();
   f.feed(36);
