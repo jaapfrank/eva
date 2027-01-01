@@ -9,6 +9,7 @@ from importlib import import_module
 import json
 from pathlib import Path
 import threading
+from tempfile import TemporaryDirectory
 import time
 from typing import Any
 
@@ -28,12 +29,34 @@ def _model_path(service) -> Path:
     return service.runtime_root / "wakeword" / LocalDutchWakeWordDaemon.MODEL_DIR_NAME
 
 
+def _wall_model(vosk, path: Path):
+    """Use a smaller search beam for short questions without editing the wake model."""
+    conf = path / "conf" / "model.conf"
+    settings = conf.read_text(encoding="utf-8")
+    if "--beam=13.0" not in settings or "--max-active=7000" not in settings:
+        return vosk.Model(str(path))
+    with TemporaryDirectory(prefix="eva-wall-vosk-") as tmp:
+        base = Path(tmp)
+        for part in path.iterdir():
+            if part.name != "conf":
+                (base / part.name).symlink_to(part, target_is_directory=part.is_dir())
+        (base / "conf").mkdir()
+        for part in conf.parent.iterdir():
+            if part != conf:
+                (base / "conf" / part.name).symlink_to(part)
+        (base / "conf" / conf.name).write_text(
+            settings.replace("--beam=13.0", "--beam=5").replace("--max-active=7000", "--max-active=1400"),
+            encoding="utf-8",
+        )
+        return vosk.Model(str(base))
+
+
 def _load(path: Path) -> None:
     global _model, _loading, _failed, _last_use
     try:
         vosk = import_module("vosk")
         vosk.SetLogLevel(-1)
-        model = vosk.Model(str(path))
+        model = _wall_model(vosk, path)
     except Exception:
         with _LOCK:
             _loading = None
@@ -148,6 +171,8 @@ def process(service, turns, turn_id, pcm, offset, final) -> str | None:
         data = base64.b64decode(pcm, validate=True)
         if not data or len(data) % 640 or offset + len(data) // 2 > _LIMIT:
             discard(turns)
+            return None
+        if offset == 0 and not warm(service):
             return None
         with _LOCK:
             clip = _clips.get(id(turns))

@@ -61,6 +61,25 @@ def install_dashboard_work(app, *, access, runtime):
             result = {"operation": operation, "private_view": False}
         return JSONResponse(result, status_code=status, headers={"Cache-Control": "no-store"})
 
+    @app.post("/internal/v1/dashboard/work/spoken")
+    def spoken_work(request: Request, payload: dict):
+        """One private lookup. A miss cannot start a conversation, tool or model."""
+        access.require_local_work(request)
+        text = payload.get("text")
+        if request.query_params or set(payload) != {"text"} or not isinstance(text, str) or not 1 <= len(text) <= 400:
+            raise HTTPException(422, "invalid spoken request")
+        require_private_view()
+        from eva.bootstrap.dashboard_work_context import _validate_current, owner_turn
+        from eva.bootstrap.delegated_work_commands import wall_task_reply
+        try:
+            service, turn = owner_turn(runtime, text)
+            answer = wall_task_reply(runtime, turn)
+            _validate_current(runtime, service, turn)
+        except Exception:
+            raise HTTPException(503, "private work unavailable") from None
+        require_private_view()
+        return JSONResponse({"text": answer}, headers={"Cache-Control": "no-store"})
+
     @app.post(DASHBOARD_WORK_RETURN_PREFIX + "/{operation}")
     def work_return(request: Request, operation: str, payload: dict):
         access.require_local_work_return(request, operation=operation)

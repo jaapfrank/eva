@@ -1,6 +1,7 @@
 """Synthetic session boundary, no live contact, recording or credentials."""
 
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -339,6 +340,41 @@ def test_native_preview_budget_recovers_without_reopening_a_completed_input(call
     handler.assert_not_called()
 
 
+def test_first_spoken_task_read_only_miss_and_fresh_result(call, monkeypatch):
+    from eva.operations import appliance_maintenance_status, display_stream, voice_speaker_routing, wall_dashboard, wall_task_audio
+    from eva.operations.voice_core_session import microphone, prepare_voice_audio
+
+    service, request, handler = call
+    service._load_state = lambda: {}
+    service.core_base_url = "http://127.0.0.1"
+    service._secrets_dir = lambda: Path(".")
+    _, turns = microphone(service._realtime_hub, request)
+    turns.server_audio = turns.server_pcm = turns.bind_speaker_turn = turns.task_enabled = True
+    monkeypatch.setattr(wall_dashboard, "wall_guest", lambda *_: False)
+    monkeypatch.setattr(display_stream, "prepare", lambda *a, **kw: None)
+    monkeypatch.setattr(wall_task_audio, "process", lambda *_: "is de kaart klaar")
+    checks = []
+    def verify(*a, claim=False, **kw):
+        checks.append(claim)
+        return "verified", "owner", "test"
+    monkeypatch.setattr(voice_speaker_routing, "prepare_shared_voice_core_turn", verify)
+    answers = iter([None, "De kaart staat klaar.", "De kaart is aangepast."])
+    monkeypatch.setattr(appliance_maintenance_status, "local_work_read", lambda *a, **kw: {"text":next(answers)})
+    for index in range(3):
+        data = dict(request, turn_id=f"local_{index}", task_audio=True, stream_audio=True)
+        data.pop("transcript")
+        assert prepare_voice_audio(service, dict(data, pcm="AA==", offset=0, final=True))["matched"]
+        result = submit_voice_turn(service, data)
+        if index == 0:
+            assert result["task_miss"] and turns.current is None
+        else:
+            assert result["text"] == ("De kaart staat klaar." if index == 1 else "De kaart is aangepast.")
+        with pytest.raises(InactiveTurn):
+            submit_voice_turn(service, data)
+    assert checks == [False, False, True, False, True]
+    handler.assert_not_called()
+
+
 @pytest.mark.parametrize("role", ["owner", "guest"])
 def test_repeat_needs_local_match_and_a_fresh_owner_check(call, monkeypatch, role):
     import asyncio
@@ -353,6 +389,10 @@ def test_repeat_needs_local_match_and_a_fresh_owner_check(call, monkeypatch, rol
     service._load_state = lambda: {}
     monkeypatch.setattr(wall_dashboard, "wall_guest", lambda *_: False)
     monkeypatch.setattr(wall_task_audio, "warm", lambda _: True)
+    from eva.operations import appliance_maintenance_status
+    service.core_base_url = "http://127.0.0.1"
+    service._secrets_dir = lambda: Path(".")
+    monkeypatch.setattr(appliance_maintenance_status, "local_work_read", lambda *a, **kw: {"text": "Een resultaat. " * 20})
     output = turns.reader = display_stream._Output(capacity=240)
     output.reusable = True
     for _ in range(227):
@@ -383,7 +423,11 @@ def test_repeat_needs_local_match_and_a_fresh_owner_check(call, monkeypatch, rol
     else:
         repeated = submit_voice_turn(service, hint)
         assert repeated["text"] == approved["text"]
-        assert len(asyncio.run(consume(speak(service, dict(hint, speech_for="local_1", text=repeated["text"]))))) == 228
+        stream = speak(service, dict(hint, speech_for="local_1", text=repeated["text"]))
+        from starlette.responses import StreamingResponse
+        assert isinstance(stream, StreamingResponse)
+        assert stream.headers["X-Eva-Buffered-Audio"] == "1"
+        assert len(asyncio.run(consume(stream))) == 228
         assert turns.reader is output and not output.stop.is_set()
     with pytest.raises(InactiveTurn):
         submit_voice_turn(service, hint)
