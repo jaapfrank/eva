@@ -131,40 +131,55 @@ async def stream_audio(track, submitted, matched, ended, *, pcm=False):
                 return
 
 
-async def stream_script(channel, messages, track, *, pcm=False):
-    submitted, matched, ended = asyncio.Event(), asyncio.Event(), asyncio.Event()
-    capture = asyncio.create_task(stream_audio(track, submitted, matched, ended, pcm=pcm))
-    try:
-        while True:
-            kind = json.loads(await messages.get())["type"]
-            if kind == "session.started":
-                break
-            if kind != "session.usage.updated":
-                raise ValueError("unexpected startup event")
-        print("ready", flush=True)
-        text = json.loads(await asyncio.to_thread(sys.stdin.readline, 131072))
-        if not normalized(text):
-            raise ValueError("invalid input")
-        while not messages.empty():
-            if json.loads(messages.get_nowait())["type"] != "session.usage.updated":
-                raise ValueError("unsolicited output")
-        submitted.set()
-        await verified(channel, messages, text, matched)
-        ended.set()
-        await capture
-        while not messages.empty():
-            if json.loads(messages.get_nowait())["type"] not in {"session.usage.updated", "session.context.appended"}:
-                raise ValueError("extra speech")
-        return "done"
-    finally:
-        capture.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
+async def stream_script(channel, messages, track, *, pcm=False, reuse=False):
+    # A reusable peer belongs to one microphone lease. Never carry the
+    # script, codec, timing window or transcript agreement across turns.
+    seen = set() if reuse is True and pcm is True else None
+    while True:
+        submitted, matched, ended = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        # Drain RTP while waiting for the next text, including any late tail
+        # of the preceding response. Do not feed it into this turn's codec.
+        capture = asyncio.create_task(stream_audio(track, submitted, matched, ended, pcm=pcm))
+        try:
+            if not seen:
+                while True:
+                    kind = json.loads(await messages.get())["type"]
+                    if kind == "session.started":
+                        break
+                    if kind != "session.usage.updated":
+                        raise ValueError("unexpected startup event")
+            print("ready", flush=True)
+            line = await asyncio.to_thread(sys.stdin.readline, 131072)
+            if not line and seen is not None:
+                return None
+            text = json.loads(line)
+            if not normalized(text):
+                raise ValueError("invalid input")
+            while not messages.empty():
+                kind = json.loads(messages.get_nowait())["type"]
+                if kind != "session.usage.updated" and not (seen and kind == "session.context.appended"):
+                    raise ValueError("unsolicited output")
+            submitted.set()
+            await verified(channel, messages, text, matched, seen=seen)
+            ended.set()
             await capture
+            while not messages.empty():
+                if json.loads(messages.get_nowait())["type"] not in {"session.usage.updated", "session.context.appended"}:
+                    raise ValueError("extra speech")
+            if seen is None:
+                return "done"
+            print("done", flush=True)
+            del text, line
+        finally:
+            capture.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await capture
 
 
-async def verified(channel, messages, text, matched=None):
+async def verified(channel, messages, text, matched=None, *, seen=None):
     fragments = []
     turn = None
+    source = None
     requested = False
     while True:
         event: dict[str, Any] = ({"type": "session.started"} if matched is not None and not requested
@@ -176,6 +191,12 @@ async def verified(channel, messages, text, matched=None):
                 channel.send(json.dumps(dict(type="session.context.append", channel=target,
                                              content=[dict(type="input_text", text=words)])))
         elif kind == "output_transcript.added" and requested:
+            if seen is not None:
+                item_id = event.get("turn_id") or (event.get("item") or {}).get("turn_id")
+                if item_id:
+                    if item_id in seen or (turn and item_id != turn) or (source and item_id != source):
+                        raise ValueError("stale transcript")
+                    source = item_id
             fragments.append((event.get("item") or {}).get("text") or event.get("delta") or "")
             current = normalized("".join(fragments))
             if matched is not None and current:
@@ -184,9 +205,13 @@ async def verified(channel, messages, text, matched=None):
                 matched.set()
         elif kind == "turn.created" and requested and not turn and event["turn"]["role"] == "assistant":
             turn = event["turn"]["id"]
+            if seen is not None and (not turn or turn in seen or (source and source != turn)):
+                raise ValueError("stale turn")
         elif kind == "turn.done" and turn and event["turn"]["role"] == "assistant" and event["turn"]["id"] == turn:
             expected = normalized(text)
             if expected and normalized("".join(fragments)) == expected == normalized(event["turn"]["transcript"]):
+                if seen is not None:
+                    seen.add(turn)
                 return
             raise TranscriptMismatch(partial=False)
         elif kind not in {"session.usage.updated", "session.context.appended", "turn.delta"}:
@@ -206,7 +231,9 @@ async def render(peer):
     job = json.loads(sys.stdin.readline(131072))
     await peer.setRemoteDescription(rtc.RTCSessionDescription(sdp=job["sdp"], type="answer"))
     if job.get("stream") is True:
-        return await stream_script(channel, messages, await track, pcm=job.get("pcm") is True)
+        return await stream_script(
+            channel, messages, await track, pcm=job.get("pcm") is True, reuse=job.get("reuse") is True,
+        )
     frames, ended = [], asyncio.Event()
     capture = asyncio.create_task(receive(await track, frames, ended))
     try:
@@ -232,7 +259,9 @@ async def main():
     rtc = import_module("aiortc")
     peer = rtc.RTCPeerConnection(rtc.RTCConfiguration(iceServers=[]))
     try:
-        print(await asyncio.wait_for(render(peer), 90), flush=True)
+        result = await asyncio.wait_for(render(peer), 90)
+        if result is not None:
+            print(result, flush=True)
     except TranscriptMismatch as error:
         print("!prefix" if error.partial else "!final", flush=True)
         raise

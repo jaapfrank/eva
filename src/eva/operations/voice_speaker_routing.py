@@ -687,6 +687,13 @@ def live_codex_reply(service, call, clean, prepare, *, timeout):
                 elif audience == "guest" and not public and not error and getattr(call, "speaker_turn", None):
                     from eva.operations.display_speech import GuestReply
                     result = GuestReply(result)
+                if (not public and not error and reply and gated and audience in {"owner", "household_member"}
+                        and speaker_turn and (turns := call.extensions.get("core_turns")) is not None
+                        and getattr(turns, "server_pcm", False)):
+                    # Reuse belongs to the verified participant, never a browser hint.
+                    with turns.lock:
+                        if speaker_turn == f"{sid}:{turns.current}":
+                            turns.reader_identity = (audience, str(member or ""))
         except Exception:
             result = "Ik kan de uitkomst niet bevestigen. Controleer eerst of het gelukt is."
         finally:

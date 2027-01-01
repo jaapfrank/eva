@@ -131,7 +131,7 @@ def _scheduled_task_source(service, spec, row):
 
 
 @contextmanager
-def retained_source_guard(service, spec, *, supplied_turn=None):
+def retained_source_guard(service, spec, *, supplied_turn=None, compacted_result=False):
     """Serialize source validation and queue commit with existing erasure fencing."""
     from eva.adapters.postgres.delegated_work import PostgresDelegatedWorkStore
     if not isinstance(service.store, PostgresDelegatedWorkStore):
@@ -160,6 +160,15 @@ def retained_source_guard(service, spec, *, supplied_turn=None):
         if "content_erasure" in data:
             raise WorkSourceUnavailable("The original task source was erased")
         if "content_compaction" in data:
+            if compacted_result and supplied_turn is None:
+                # The retained work may still be read. Never recreate the
+                # vanished prompt or make it available for execution.
+                proof = PostgresConversationJournal._require_compacted_content(data)
+                if (proof.disposition != "retained" or any(
+                        data.get(key) != source[key] for key in ("conversation_id", "principal_id", "message_id"))):
+                    raise WorkSourceUnavailable("Compacted source is not available")
+                yield None
+                return
             # The task's existing, hash-bound scheduled input has its own work
             # retention. This is not a replay or rewrite of an expired chat.
             loaded = _scheduled_task_source(service, spec, row)

@@ -258,3 +258,90 @@ def test_pcm_keeps_soft_onset_without_queueing_a_silent_first_packet(monkeypatch
     asyncio.run(stream())
     chunks = [base64.b64decode(b) for b in capsys.readouterr().out.splitlines()]
     assert array("h", chunks[0])[:960] == array("h", [3] * 480 + [500] * 480)
+
+
+@pytest.mark.parametrize("stale", [False, True])
+def test_one_wall_reader_checks_each_script_and_rejects_old_turns(monkeypatch, capsys, stale):
+    from io import StringIO
+    import sys
+
+    from eva.voice_service import display_reader
+
+    scripts = ["De lamp staat aan.", "De lamp staat uit."]
+    monkeypatch.setattr(sys, "stdin", StringIO("".join(json.dumps(s) + "\n" for s in scripts)))
+    messages = asyncio.Queue()
+    messages.put_nowait(json.dumps({"type": "session.started"}))
+    sent, completed = [], []
+
+    def send(raw):
+        event = json.loads(raw)
+        if event["channel"] != "speakable":
+            return
+        text = event["content"][0]["text"]
+        sent.append(text)
+        turn_id = f"answer-{len(sent)}"
+        if stale and len(sent) == 2:
+            # Even a plausible prefix from the previous turn must not open the gate.
+            messages.put_nowait(json.dumps({"type": "output_transcript.added",
+                                            "turn_id": "answer-1", "delta": "De lamp staat "}))
+        turn = {"role": "assistant", "id": turn_id}
+        for item in ({"type": "turn.created", "turn": turn},
+                     {"type": "output_transcript.added", "turn_id": turn_id, "delta": text},
+                     {"type": "turn.done", "turn": {**turn, "transcript": text}}):
+            messages.put_nowait(json.dumps(item))
+
+    async def capture(track, submitted, matched, ended, *, pcm):
+        assert pcm
+        await submitted.wait()
+        await matched.wait()
+        await ended.wait()
+        completed.append(sent[-1])
+
+    monkeypatch.setattr(display_reader, "stream_audio", capture)
+    reader = display_reader.stream_script(SimpleNamespace(send=send), messages, object(),
+                                          pcm=True, reuse=True)
+    if stale:
+        with pytest.raises(ValueError, match="stale"):
+            asyncio.run(reader)
+    else:
+        assert asyncio.run(reader) is None
+    assert sent == scripts
+    assert completed == (scripts[:1] if stale else scripts)
+    assert capsys.readouterr().out.splitlines() == (
+        ["ready", "done", "ready"] if stale else ["ready", "done", "ready", "done", "ready"])
+
+
+def test_verified_reader_stays_open_only_for_the_same_speaker(voice_call, monkeypatch):
+    from eva.operations import wall_dashboard
+
+    service, request, _ = voice_call
+    service._load_state = lambda: {}
+    _, turns = microphone(service._realtime_hub, request)
+    turns.server_audio = turns.server_pcm = turns.bind_speaker_turn = True
+    guest = False
+    monkeypatch.setattr(wall_dashboard, "wall_guest", lambda *_: guest)
+    output = fake_output(monkeypatch, turns)
+    output.reusable = True
+
+    async def consume(stream):
+        return [json.loads(chunk) async for chunk in stream.body_iterator]
+
+    def read(tid, text, member):
+        from eva.operations.display_speech import authorize
+        turns.admit(tid)
+        turns.reader_identity = ("owner", member)
+        authorize(turns, tid, text)
+        return speak(service, dict(request, speech_for=tid, text=text, stream_audio=True), permitted=lambda: True)
+
+    assert asyncio.run(consume(read("a", "Een.", "owner")))[0]["turn_id"] == "a"
+    assert not output.stop.is_set() and not output.claimed
+    output.packets.put("bXAz")
+    output.packets.put(None)
+    assert asyncio.run(consume(read("b", "Twee.", "owner")))[0]["turn_id"] == "b"
+    assert turns.reader is output and not output.stop.is_set()
+    read("c", "Twee.", "new")
+    assert output.stop.is_set() and turns.reader is not output and turns.reader.text == "Twee."
+    guest = True
+    with pytest.raises(InactiveTurn):
+        read("d", "Privé.", "owner")
+    assert turns.reader.stop.is_set()
