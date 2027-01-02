@@ -628,15 +628,18 @@ def live_codex_reply(service, call, clean, prepare, *, timeout):
                 result = too_long if prompt else "Ik verstond je vraag niet. Kun je die herhalen?"
                 return
 
+            bound_speaker = None
+
             def verify():
                 require_live_microphone(service, call)
                 if not current():
                     raise RuntimeError("Continuation was disconnected")
+                speaker_id = None
                 if _unresolved_probe(service):
                     valid = False
                 elif shared_route:
                     _, speaker_id, mode, participant = _speaker_route(service, sid, speaker_turn, recheck=True)
-                    valid = (mode, participant) == (audience, member) and native_text().voice_audience_valid(
+                    valid = (not bound_speaker or bound_speaker == speaker_id) and (mode, participant) == (audience, member) and native_text().voice_audience_valid(
                         speaker_id, mode or "", bool(participant),
                     )
                 else:
@@ -647,6 +650,7 @@ def live_codex_reply(service, call, clean, prepare, *, timeout):
                 require_live_microphone(service, call)
                 if not current():
                     raise RuntimeError("Continuation was disconnected")
+                return speaker_id
 
             require_live_microphone(service, call)
             if gated and audience == "guest" and _private_replay(service, sid, heard):
@@ -699,25 +703,42 @@ def live_codex_reply(service, call, clean, prepare, *, timeout):
 
             reply = None
             if gated and audience == "owner" and on_device and not visual:
-                # A local task miss resubmits the same ID with the final transcript.
-                named = (getattr(turns, "server_pcm", False) and speaker_turn
-                         and not speaker_turn.startswith(f"{sid}:local_")
-                         and native_text().named_task_topic(heard))
-                verify()
-                try:
-                    if named:
-                        from eva.operations.voice_core_session import read_spoken_task
-                        reply = read_spoken_task(service, prompt)
-                    else:
+                bound_speaker = verify()
+                # Final task questions belong to the same admitted conversation
+                # as their follow-ups, including after a local recognition miss.
+                status = native_text().task_status_request(heard)
+                if status:
+                    from eva.application.direct_contact import _SPEAKER, split_device
+
+                    if not _SPEAKER.match(split_device(prompt)[1]):
+                        note_guest_turn(call)
+                    elif status[0]:
+                        # A local read has no journal turn. Never choose a
+                        # newer task by name or transfer this speaker's proof.
+                        with turns.lock:
+                            if speaker_turn != f"{sid}:{turns.current}":
+                                result = Superseded()
+                                return
+                            ref = getattr(turns, "task_ref", None)
+                            turns.task_ref = None
+                        if ref and ref.speaker == bound_speaker and time.monotonic() < ref.until:
+                            from eva.operations.voice_core_session import read_spoken_task
+                            reply, _ = read_spoken_task(service, prompt, task_ref=ref.token)
+                            if not accept(reply):
+                                result = Superseded()
+                                return
+                else:
+                    try:
                         reply = service._fastpath.verified_home_read(heard)
-                except (OSError, ValueError, RuntimeError):
-                    reply = None
-                if reply and not accept(reply):
-                    result = Superseded()
-                    return
-                if named and not reply:
-                    # Even a miss may have waited on Core. Recheck before ordinary dispatch.
-                    verify()
+                    except (OSError, ValueError, RuntimeError):
+                        reply = None
+                    if reply:
+                        # A local measurement also interrupts the journal's
+                        # sequence of private task questions.
+                        note_guest_turn(call)
+                        if not accept(reply):
+                            result = Superseded()
+                            return
             if not reply:
                 reply, error = deliver_once(service, call, prompt, audience, member, heard, deadline,
                                             verify, run_deduped_voice_core_turn, accept=accept)

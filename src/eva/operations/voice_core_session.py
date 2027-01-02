@@ -6,6 +6,7 @@ from concurrent.futures import Future
 import hashlib
 import http.client
 import json
+import re
 import secrets
 import threading
 import time
@@ -192,6 +193,14 @@ class _ReaderVoice(NamedTuple):
     language: str
 
 
+class _TaskReference(NamedTuple):
+    token: str
+    speaker: str
+    source: str
+    until: float
+    delivered: bool = False
+
+
 class CoreTurns:
     """Transport bookkeeping lives only on the lease. Never keep a second transcript."""
 
@@ -212,6 +221,7 @@ class CoreTurns:
         self.task_enabled = False
         self.private_task = False
         self.task_match: tuple[str, str, float] | None = None
+        self.task_ref: _TaskReference | None = None
         self.public_fact = False
         self.render_scope: tuple[str, ...] = ()
         self.reader_voice: _ReaderVoice | None = None
@@ -227,9 +237,14 @@ class CoreTurns:
             if not self.seen.preview(turn_id, self.server_audio, time.monotonic()):
                 raise InactiveTurn()
 
-    def admit(self, turn_id: str) -> None:
+    def admit(self, turn_id: str, *, words: str = "") -> None:
         with self.lock:
+            previous = self.task_ref
             self._admit_locked(turn_id)
+            if (previous and previous.delivered and time.monotonic() < previous.until
+                    and native_text().previous_task_status(words)):
+                # Only this final input may consume the opaque reference.
+                self.task_ref = previous._replace(delivered=False)
 
     def _admit_locked(self, turn_id: str) -> None:
         if not self.seen.claim(turn_id):
@@ -239,6 +254,7 @@ class CoreTurns:
         self.public_fact = False
         self.reader_identity = None
         self.task_match = None
+        self.task_ref = None
         self.private_task = False
 
 
@@ -311,7 +327,7 @@ def _validated_input(service, payload: Mapping[str, Any]):
     call, turns = microphone(service._realtime_hub, payload)
     turn_id = payload.get("turn_id")
     words = payload.get("transcript")
-    if not isinstance(words, str) or not native_text().voice_input_valid(turn_id, words):
+    if not isinstance(turn_id, str) or not isinstance(words, str) or not native_text().voice_input_valid(turn_id, words):
         raise InactiveTurn()
     require_live_microphone(service, call)
     return call, turns, turn_id, words
@@ -352,7 +368,10 @@ def prepare_voice_audio(service, payload: Mapping[str, Any]) -> dict[str, Any]:
                         open_reader, check_current)
         require_live_microphone(service, call)
         with turns.lock:
-            matched = bool(words and turns.current == previous and native_text().named_task_topic(words))
+            # Only a complete, explicitly named request can use the local
+            # read. Context-dependent questions need the final Core turn.
+            matched = bool(payload.get("final") is True and words and turns.current == previous
+                           and native_text().named_task_topic(words))
             if matched and words:
                 turns.task_match = (turn_id, words, time.monotonic() + 4)
             if turns.last_clip and turns.last_clip[1] <= time.monotonic():
@@ -412,28 +431,38 @@ def prepare_voice_turn(service, payload: Mapping[str, Any]) -> dict[str, Any]:
     return {"turn_id": turn_id, "text": text}
 
 
-def read_spoken_task(service, prompt: str) -> str | None:
-    """One read-only owner lookup for both local and provider transcripts."""
+def read_spoken_task(service, prompt: str, *, task_ref: str | None = None) -> tuple[str | None, str | None]:
+    """Read a named local request or refresh that exact result once."""
     from eva.application.work_result_presentation import UNCONFIRMED_WORK
     from eva.operations.appliance_core_reply import PrivateTask
     from eva.operations.appliance_maintenance_status import local_work_read
 
+    payload = {"text": prompt}
+    if task_ref:
+        payload["task_ref"] = task_ref
     result = local_work_read(
         service.core_base_url, service._secrets_dir() / "dashboard-token",
-        "POST", "/internal/v1/dashboard/work/spoken", payload={"text": prompt}, limit=32768,
+        "POST", "/internal/v1/dashboard/work/spoken", payload=payload, limit=32768,
     )
     # Only an explicit miss permits ordinary conversation. A timeout or broken
     # response cannot establish whether the task exists or what it did.
-    if result == {"text": None}:
-        return None
-    text = result["text"] if result and set(result) == {"text"} else None
-    return PrivateTask(text if isinstance(text, str) and text.strip() else UNCONFIRMED_WORK)
+    if result == {"text": None} and not task_ref:
+        return None, None
+    if result and set(result) in ({"text"}, {"text", "task_ref"}):
+        text, token = result["text"], result.get("task_ref")
+        if isinstance(text, str) and text.strip():
+            if token is None:
+                return PrivateTask(text), None
+            if not task_ref and isinstance(token, str) and re.fullmatch(r"[a-zA-Z0-9_-]{32}", token):
+                return PrivateTask(text), token
+    return PrivateTask(UNCONFIRMED_WORK), None
 
 
 def _spoken_task(service, payload):
     """Use a fresh speaker claim and current owner grant for every spoken question."""
     from eva.operations.display_speech import authorize
-    from eva.operations.voice_speaker_routing import prepare_shared_voice_core_turn, require_live_microphone
+    from eva.operations.spoken_continuation import note_guest_turn
+    from eva.operations.voice_speaker_routing import _speaker_route, prepare_shared_voice_core_turn, require_live_microphone
     from eva.operations.wall_dashboard import wall_guest
 
     call, turns = microphone(service._realtime_hub, payload)
@@ -456,7 +485,7 @@ def _spoken_task(service, payload):
     )
     if audience != "owner" or wall_guest(service, service._load_state()):
         raise InactiveTurn()
-    text = read_spoken_task(service, prompt)
+    text, token = read_spoken_task(service, prompt)
     if not text:
         # Leave this fresh speaker sample available for the final provider transcript.
         return {"turn_id": tid, "text": None, "task_miss": True}
@@ -466,12 +495,22 @@ def _spoken_task(service, payload):
     )
     if confirmed[1:] != (audience, member) or wall_guest(service, service._load_state()):
         raise InactiveTurn()
+    reference = None
+    if token:
+        _, speaker, mode, participant = _speaker_route(service, call.session_id, speaker_turn, recheck=True)
+        if not speaker or (mode, participant) != (audience, member):
+            raise InactiveTurn()
+        reference = _TaskReference(token, speaker, tid, time.monotonic() + 300)
     with turns.lock:
         if turns.current != previous or match[2] < time.monotonic() or turns.task_match is not None:
             raise InactiveTurn()
         turns._admit_locked(tid)
         turns.reader_identity = (audience, str(member or ""))
         turns.private_task = True
+        turns.task_ref = reference
+        # This read is outside the conversation journal. A later pronoun
+        # must not jump past it to an older recorded task.
+        note_guest_turn(call)
     authorize(turns, tid, text)
     return {"turn_id": tid, "text": text, "task_audio": True}
 
@@ -485,7 +524,7 @@ def submit_voice_turn(service, payload: Mapping[str, Any]) -> dict[str, Any]:
     if payload.get("task_audio") is True:
         return _spoken_task(service, payload)
     call, turns, turn_id, words = _validated_input(service, payload)
-    turns.admit(turn_id)
+    turns.admit(turn_id, words=words)
     if turns.server_audio and payload.get("stream_audio") is True:
         from eva.operations.display_stream import prepare
         prepare(service, call, turns, turn_id, words=words)
@@ -543,6 +582,9 @@ def submit_voice_turn(service, payload: Mapping[str, Any]) -> dict[str, Any]:
         return {"turn_id": turn_id, "text": reply}
     finally:
         _CURRENT_CODEX_VOICE_CALL.reset(context)
+        with turns.lock:
+            if turns.current == turn_id:
+                turns.task_ref = None
 
 
 def _reader_delivery() -> str:

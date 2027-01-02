@@ -122,7 +122,8 @@ def test_wall_rechecks_task_source_after_loss_without_restarting(monkeypatch, fa
     runtime = SimpleNamespace(_delegated_work_owner_service=service, private_person_memory_sources=lambda pid: sources)
     reads = []
 
-    def lookup(owner_service, turn, subject, allowed_channels):
+    def lookup(owner_service, turn, subject, allowed_channels, *, before=None):
+        assert before is None
         assert owner_service is service and allowed_channels == channels
         reads.append(subject)
         if subject != "begroting":

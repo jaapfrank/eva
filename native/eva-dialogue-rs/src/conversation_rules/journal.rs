@@ -223,7 +223,9 @@ fn digest_id(s: &str) -> bool {
 
 // Only mark a committed, same-owner dashboard exchange. Speaker labels may
 // break continuity, never establish it. Typed input has no speaker label.
-fn private_status_pair(turn: &Obj<'_>, ingress: &Obj<'_>, reply: &Obj<'_>) -> PyResult<bool> {
+fn private_status_pair(
+    turn: &Obj<'_>, ingress: &Obj<'_>, reply: &Obj<'_>, bind_topic: bool,
+) -> PyResult<bool> {
     if !turn.getattr("conversation_id")?.extract::<&str>()?.starts_with("dashboard:")
         || !crate::authority::private_text(turn)?
         || !turn.getattr("reply_context")?.is_none() || !turn.getattr("reply_context_sha256")?.is_none()
@@ -283,8 +285,92 @@ fn private_status_pair(turn: &Obj<'_>, ingress: &Obj<'_>, reply: &Obj<'_>) -> Py
     }
     Ok(match label(&current)? {
         Some(speaker) => owner.as_ref() == Some(&speaker),
+        // Omitting a completed exchange from an unrelated prompt may cross
+        // modalities. Carrying its subject into a new private read may not.
+        None if bind_topic => owner.is_none() && plain(&current)?
+            && turn.getattr("message_id")?.extract::<&str>()?.starts_with("dashboard:")
+            && !py.import("eva.application.private_voice_effects")?
+                .call_method0("in_private_voice_scope")?.is_truthy()?,
         None => plain(&current)?,
     })
+}
+
+// Unlike the presentation window, a reference may never skip a hidden,
+// erased or invalid row to find an older, apparently suitable subject.
+#[pyfunction]
+pub(super) fn conversation_previous_task(turn: &Obj<'_>, rows: &Obj<'_>) -> PyResult<Option<String>> {
+    if rows.len()? != 2 {
+        return Ok(None);
+    }
+    let py = turn.py();
+    let timeline = py.import("eva.adapters.postgres.operational_timeline")?;
+    let event_type = timeline.getattr("TimelineEvent")?;
+    let reply = rows.get_item(0)?;
+    let ingress = rows.get_item(1)?;
+    for (row, kind, phase) in [
+        (&reply, "REPLY_COMMITTED", "reply_committed"),
+        (&ingress, "INGRESS_COMMITTED", "admitted"),
+    ] {
+        if !row.is_instance(&event_type)? || row.getattr("event_type")?.ne(kind)? {
+            return Ok(None);
+        }
+        let payload = row.getattr("payload")?;
+        if !payload.is_instance_of::<PyDict>() || !get(&payload, "data")?.is_instance_of::<PyDict>()
+            || timeline.call_method1("canonical_sha256", (&payload,))?.ne(row.getattr("payload_sha256")?)?
+        {
+            return Ok(None);
+        }
+        let checkpoint = match timeline.call_method1("_state_from_event", (row,)) {
+            Ok(value) => value,
+            Err(err) if err.is_instance(py, &timeline.getattr("OperationalTimelineError")?) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        if checkpoint.getattr("phase")?.ne(phase)?
+            || checkpoint.getattr("updated_at")?.ne(row.getattr("occurred_at")?)? {
+            return Ok(None);
+        }
+    }
+    let data = get(&reply.getattr("payload")?, "data")?;
+    if get(&data, "provider")?.ne("core:private-task")?
+        || data.contains("content_erasure")? || data.contains("content_compaction")?
+        || !string(&get(&data, "text")?)?
+        || !private_status_pair(turn, &ingress, &data, true)? {
+        return Ok(None);
+    }
+    let message = get(&data, "message_id")?;
+    let thread = format!("conversation:{}", message.extract::<&str>()?);
+    let at = ingress.getattr("occurred_at")?;
+    let answered = reply.getattr("occurred_at")?;
+    let now = py.import("eva.contracts.timestamps")?
+        .call_method1("parse_utc_timestamp", (turn.getattr("occurred_at")?,))?;
+    if message.eq(turn.getattr("message_id")?)?
+        || ingress.getattr("thread_id")?.ne(&thread)? || reply.getattr("thread_id")?.ne(&thread)?
+        || ingress.getattr("sequence")?.ne(1)? || reply.getattr("sequence")?.le(1)?
+        || at.gt(&answered)? || answered.ge(&now)?
+        || now.call_method1("__sub__", (&at,))?.call_method0("total_seconds")?.gt(300)? {
+        return Ok(None);
+    }
+    let answer = get(&data, "text")?.extract::<String>()?;
+    if answer.trim().is_empty() || answer.contains('?') || answer.contains("[Fragment;")
+        || py.import("eva.application.work_result_presentation")?.getattr("UNCONFIRMED_WORK")?.eq(answer.trim())? {
+        return Ok(None);
+    }
+    let prior = get(&ingress.getattr("payload")?, "data")?;
+    let previous = get(&prior, "text")?;
+    let current = turn.getattr("text")?;
+    for raw in [&previous, &current] {
+        if raw.len()? > 400 || raw.extract::<&str>()?.contains(['\n', '\r']) {
+            return Ok(None);
+        }
+    }
+    let direct = py.import("eva.application.direct_contact")?;
+    let text = py.import("eva.adapters.local_tokenizer")?.call_method0("native_text")?;
+    let question = direct.call_method1("routing_text", (current,))?;
+    if !text.call_method1("previous_task_status", (question,))?.is_truthy()? {
+        return Ok(None);
+    }
+    let source = direct.call_method1("routing_text", (previous,))?;
+    text.call_method1("named_task_topic", (source,))?.extract()
 }
 
 // Caller provides rows in reverse chronological order. Excluding a silent
@@ -362,7 +448,7 @@ pub(super) fn conversation_recent<'p>(
                 }
                 Ok("core:private-task") if !audience.is_none() && i + 1 < rows.len()?
                     && at.le(turn.getattr("occurred_at")?)?
-                    && private_status_pair(turn, &rows.get_item(i + 1)?, &d)? => {
+                    && private_status_pair(turn, &rows.get_item(i + 1)?, &d, false)? => {
                     kw.set_item("private_task_status", true)?;
                 }
                 _ => (),

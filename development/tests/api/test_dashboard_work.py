@@ -162,7 +162,7 @@ def test_spoken_work_requires_local_proof_and_rechecks_private_view(monkeypatch)
     assert client.post(path, headers=headers, json={**data, "owner": "other"}).status_code == 422
     monkeypatch.setattr(dashboard_work_context, "owner_turn", lambda rt, text: (rt, text))
     monkeypatch.setattr(dashboard_work_context, "_validate_current", lambda *a: None)
-    monkeypatch.setattr(delegated_work_commands, "wall_task_reply", lambda rt, turn: turn)
+    monkeypatch.setattr(delegated_work_commands, "wall_task_reply", lambda rt, turn, **kw: turn)
     monkeypatch.setattr(dashboard_work, "require_private_view", lambda: None)
     assert client.post(path, headers=headers, json=data).json() == data
     checks = iter([True, False])
@@ -171,3 +171,38 @@ def test_spoken_work_requires_local_proof_and_rechecks_private_view(monkeypatch)
             raise HTTPException(403)
     monkeypatch.setattr(dashboard_work, "require_private_view", privacy)
     assert client.post(path, headers=headers, json=data).status_code == 403
+
+
+def test_spoken_reference_is_once_only_and_expires(monkeypatch):
+    from eva.adapters.api import dashboard_work
+    from eva.bootstrap import dashboard_work_context, delegated_work_commands
+
+    app = FastAPI()
+    install_dashboard_work(app, access=DashboardAccess(FIXTURE_TOKEN), runtime=object())
+    client = TestClient(app, client=("127.0.0.1", 51000))
+    path = "/internal/v1/dashboard/work/spoken"
+    headers = owner_work_headers("POST", path)
+    calls = []
+    now = [1.0]
+    def lookup(runtime, turn, *, spoken_reference, remember):
+        calls.append(spoken_reference)
+        if spoken_reference:
+            assert spoken_reference == ("owner", "kaart", "execution")
+            return "Gestopt."
+        remember(("owner", "kaart", "execution"))
+        return "Gestart."
+    monkeypatch.setattr(dashboard_work_context, "owner_turn", lambda rt, text: (rt, text))
+    monkeypatch.setattr(dashboard_work_context, "_validate_current", lambda *a: None)
+    monkeypatch.setattr(delegated_work_commands, "wall_task_reply", lookup)
+    monkeypatch.setattr(dashboard_work, "monotonic", lambda: now[0])
+    monkeypatch.setattr(dashboard_work, "require_private_view", lambda: None)
+    def ask(**payload):
+        return client.post(path, headers=headers, json=payload).json()
+    first = ask(text="Is de kaart klaar?")
+    assert first["text"] == "Gestart." and len(first["task_ref"]) == 32
+    assert ask(text="Is het klaar?", task_ref=first["task_ref"]) == {"text": "Gestopt."}
+    assert ask(text="Is het klaar?", task_ref=first["task_ref"]) == {"text": None}
+    second = ask(text="Is de kaart klaar?")
+    now[0] += 300
+    assert ask(text="Is het klaar?", task_ref=second["task_ref"]) == {"text": None}
+    assert len(calls) == 3

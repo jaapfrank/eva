@@ -335,7 +335,7 @@ def prepare(service, call, turns, tid, *, speculative=False, preview=None, words
             return
         if words and turns.last_clip and turns.last_clip[1] > time.monotonic():
             from eva.adapters.local_tokenizer import native_text
-            if native_text().named_task_topic(words):
+            if native_text().task_status_request(words):
                 # Defer the connection decision until the authorized result is known.
                 # A changed text, speaker or lease can never use the old recording.
                 return
@@ -475,6 +475,11 @@ def response(service, call, turns, tid, text, check, permitted):
             reason = "inactive"
         finally:
             with turns.lock:
+                # Only a completely delivered local answer may be followed up.
+                # A cancelled stream or an intervening turn breaks continuity.
+                ref = turns.task_ref
+                if ref and ref.source == tid and turns.current == tid:
+                    turns.task_ref = ref._replace(delivered=True) if completed and private_task else None
                 # Another authorized question may reuse the fully delivered audio.
                 # Never extend its original lifetime on repeated playback.
                 if (completed and private_task and replay and clip and turns.current == tid

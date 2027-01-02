@@ -1442,15 +1442,16 @@ for (const mode of ['matched', 'miss', 'provider first', 'same subject', 'other 
   assert.equal(f.pc.evaDelivery.played_replies,1);
 });
 
-for (const corrected of [false, true]) test('a provider answer cannot replace a checked task result, corrected='+corrected, async t=>{
+for (const transcript of ['Is de plattegrond gelukt?', 'Hoe staat het ermee?'])
+for (const corrected of [false, true]) test('a provider answer cannot replace a checked task result: '+transcript+' corrected='+corrected, async t=>{
   const task={matched:false};
   const f=fixture('De kaart is geplaatst.',false,{
     direct:true,native:true,offload:true,early:true,pcm:true,task,firstTask:true,
-    statusPattern:String.raw`is (?:de )?\p{L}{4,80} (?:gelukt|klaar)`,
+    statusPattern:String.raw`is (?:de )?\p{L}{4,80} (?:gelukt|klaar)|hoe staat het ermee`,
     preview:()=>null
   });
   t.after(()=>f.pc.evaCloseCore());
-  const turn={id:'provider',role:'user',transcript:'Is de plattegrond gelukt?'};
+  const turn={id:'provider',role:'user',transcript};
   f.send({type:'turn.created',turn});
   f.send({type:'turn.created',turn:{id:'speculative',role:'assistant'}});
   assert.equal(f.track.enabled,false);

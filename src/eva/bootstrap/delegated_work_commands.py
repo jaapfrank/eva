@@ -22,20 +22,33 @@ _SPAWN = re.compile(
 )
 
 
-def _named_status(service, turn, topic, channels) -> str | None:
+def _named_status(service, turn, topic, channels, *, before: datetime | None = None,
+                  execution=None, remember=None) -> str | None:
     from eva.adapters.postgres.work_reply import named_owner_work
     from eva.adapters.postgres.work_source_retention import WorkSourceUnavailable
     from eva.application.work_result_presentation import UNCONFIRMED_WORK
 
     try:
-        work = named_owner_work(service, turn, topic, channels)
+        work = named_owner_work(service, turn, topic, channels, before=before)
     except (WorkSourceUnavailable, DelegatedWorkStoreError, OSError):
         # A failed source read is not permission to invent or retry the result.
         return UNCONFIRMED_WORK
-    return None if work is None else task_engine().delegation_status_text(work)
+    # A new task with the same name must not take over a prior reference.
+    # If the original disappeared, do not let the model reconstruct its result.
+    if before is not None and work is None:
+        return UNCONFIRMED_WORK
+    if execution is not None and (work is None or work.spec.execution_id != execution):
+        return UNCONFIRMED_WORK
+    if work is None:
+        return None
+    result = task_engine().delegation_status_text(work)
+    if remember and result and result != UNCONFIRMED_WORK:
+        remember(topic, work.spec.execution_id)
+    return result
 
 
-def wall_task_reply(runtime, turn: ConversationTurn, owner_channel: bool = False) -> str | None:
+def wall_task_reply(runtime, turn: ConversationTurn, owner_channel: bool = False,
+                    *, spoken_reference=None, remember=None) -> str | None:
     """The host-only speech endpoint always requires a verified speaker.
 
     Only Core can supply an admitted private dashboard turn. The browser
@@ -62,8 +75,19 @@ def wall_task_reply(runtime, turn: ConversationTurn, owner_channel: bool = False
           or getattr(runtime, "_dashboard_owner_principal_id", None) != service.owner_principal_id
           or getattr(runtime, "_dashboard_principal_binding_id", None) != service.principal_binding_id):
         return None
-    subject = native_text().named_task_topic(words)
-    if not subject or require_initiative_context(turn) is not None:
+    request = native_text().task_status_request(words)
+    if not request or require_initiative_context(turn) is not None:
+        return None
+    previous, subject = request
+    # Local audio never creates a durable entry. Its single-use reference
+    # may narrow a new source read, never grant access to it.
+    identity = (turn.principal_id, turn.conversation_id, speaker[0].rsplit(" (", 1)[0]) if speaker else None
+    execution = None
+    if spoken_reference is not None:
+        if not previous or not identity or identity != spoken_reference[0]:
+            return None
+        _, subject, execution = spoken_reference
+    elif previous and not owner_channel:
         return None
     from eva.adapters.postgres.work_source_retention import WorkSourceUnavailable
     from eva.application.cancellation import WorkInterrupted
@@ -77,7 +101,18 @@ def wall_task_reply(runtime, turn: ConversationTurn, owner_channel: bool = False
         channels = reader._private_channels(turn)
         if turn.conversation_id not in channels:
             return None
-        text = _named_status(service, turn, subject, channels)
+        before = None
+        if previous and spoken_reference is None:
+            from eva.adapters.postgres.work_reply import previous_dashboard_topic
+            reference = previous_dashboard_topic(service, turn)
+            if not reference:
+                return None
+            subject, before = reference
+        def capture(topic, execution_id):
+            if remember is not None:
+                remember((identity, topic, execution_id))
+        text = _named_status(service, turn, subject, channels, before=before,
+                             execution=execution, remember=capture if remember and identity and not previous else None)
         if not text or len(text) > 4096:
             return None
         result = native_text().clean_spoken_dutch(text, 4096) if speaker else text
@@ -126,9 +161,9 @@ class DelegatedWorkConversationCommands:
                 and turn.media_context is None and turn.observation_binding is None):
             # The direct worker only handles an immediate reference. The
             # named read belongs to Core and stays on this private channel.
-            previous = native_text().previous_task_status(turn.text)
-            topic = None if direct or turn.reply_context else native_text().named_task_topic(turn.text)
-            if (previous or topic) and service.available_for(turn):
+            request = native_text().task_status_request(turn.text)
+            if request and (request[0] or not (direct or turn.reply_context)) and service.available_for(turn):
+                _, topic = request
                 def status():
                     # Both selectors check the current grant before reading.
                     # Revalidate it here after rendering, just before release.

@@ -29,6 +29,7 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(conversation_batch, m)?)?;
     m.add_function(wrap_pyfunction!(conversation_checkpoint, m)?)?;
     m.add_function(wrap_pyfunction!(conversation_recent, m)?)?;
+    m.add_function(wrap_pyfunction!(conversation_previous_task, m)?)?;
     m.add_function(wrap_pyfunction!(conversation_arguments, m)?)?;
     m.add_function(wrap_pyfunction!(conversation_document, m)?)?;
     m.add_function(wrap_pyfunction!(conversation_current_document, m)?)?;

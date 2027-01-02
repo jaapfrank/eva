@@ -19,14 +19,14 @@ fn full(pattern: &str) -> Regex {
 // Deliver the same pattern to the wall for muting a speculative provider
 // reply. Only the complete server transcript can select a task.
 const TOPIC: &str = r"(?:de |het |mijn |onze )?(\p{L}{4,80}(?:-\p{L}{2,40})?)";
-const COMPLETION: &str = r"(?:al )?(?:gelukt|klaar|af|gereed|uitgevoerd)";
+const COMPLETION: &str = r"(?:nu |nou )?(?:al )?(?:gelukt|klaar|af|gereed|uitgevoerd)";
 
 #[pyfunction]
 fn task_status_pattern() -> String {
-    // Rust and the display must extract exactly one subject. Keep the whole
-    // question anchored so a subsequent correction or action stays intact.
+    // A previous reference has no topic capture. The browser only defers to
+    // Core; it never supplies a subject or decides who may read a result.
     format!(
-        r"(?:(?:hé |hey )?eva,? )?(?:is {TOPIC} {COMPLETION}|(?:is (?:het|dat|dit) {COMPLETION} met|hoe (?:staat het|ver ben je) met|wat is de status van) {TOPIC})"
+        r"(?:(?:hé |hey )?eva,? )?(?:is {TOPIC} {COMPLETION}|(?:is (?:het|dat|dit) {COMPLETION} met|hoe (?:staat het|ver ben je) met|wat is de status van) {TOPIC}|(?:en )?(?:is (?:het|dat|dit) {COMPLETION}|ben je (?:al )?(?:klaar|eruit)|hoe ver ben je|hoe staat het ermee))"
     )
 }
 
@@ -35,22 +35,25 @@ fn status_words(text: &str) -> String {
 }
 
 #[pyfunction]
-pub(crate) fn named_task_topic(text: &str) -> Option<String> {
-    static NAMED: LazyLock<Regex> = LazyLock::new(|| full(&format!("(?i){}", task_status_pattern())));
+fn task_status_request(text: &str) -> Option<(bool, Option<String>)> {
+    static STATUS: LazyLock<Regex> = LazyLock::new(|| full(&format!("(?i){}", task_status_pattern())));
     if text.contains(['\n', '\r']) || text.chars().count() > 400 {
         return None;
     }
     let words = status_words(text);
-    let captures = NAMED.captures(words.trim_end_matches(['?', '.', '!']))?;
-    captures.get(1).or_else(|| captures.get(2)).map(|m| m.as_str().to_owned())
+    let captures = STATUS.captures(words.trim_end_matches(['?', '.', '!']))?;
+    let topic = captures.get(1).or_else(|| captures.get(2)).map(|m| m.as_str().to_owned());
+    Some((topic.is_none(), topic))
+}
+
+#[pyfunction]
+pub(crate) fn named_task_topic(text: &str) -> Option<String> {
+    task_status_request(text)?.1
 }
 
 #[pyfunction]
 fn previous_task_status(text: &str) -> bool {
-    static PREVIOUS: LazyLock<Regex> = LazyLock::new(|| {
-        full(&format!("(?i)(?:is (?:het|dat|dit) {COMPLETION}|ben je (?:al )?(?:klaar|eruit)|hoe ver ben je|hoe staat het ermee)"))
-    });
-    PREVIOUS.is_match(status_words(text).trim_end_matches(['?', '.', '!']))
+    matches!(task_status_request(text), Some((true, _)))
 }
 
 static INTRO: LazyLock<fancy_regex::Regex> = LazyLock::new(|| {
@@ -576,6 +579,7 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(voice_room, m)?)?;
     m.add_function(wrap_pyfunction!(voice_read, m)?)?;
     m.add_function(wrap_pyfunction!(task_status_pattern, m)?)?;
+    m.add_function(wrap_pyfunction!(task_status_request, m)?)?;
     m.add_function(wrap_pyfunction!(named_task_topic, m)?)?;
     m.add_function(wrap_pyfunction!(previous_task_status, m)?)?;
     Ok(())

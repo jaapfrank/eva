@@ -451,7 +451,7 @@ def test_admitted_dashboard_task_uses_one_read_without_model(case, question, mon
     assert reply.provider == "core:private-task" and reply.text == work.result.output
     assert reply.model_usage.model_attempts == reply.model_usage.input_tokens == reply.model_usage.output_tokens == 0
     case.model.assert_not_called()
-    lookup.assert_called_once_with(service, turn, "tekening", (PRIVATE.conversation_id,))
+    lookup.assert_called_once_with(service, turn, "tekening", (PRIVATE.conversation_id,), before=None)
     case.journal.commit_reply.assert_called_once_with(turn, reply)
     with private_voice_effect_scope(turn, lambda: None):
         assert case.run(turn) == ANSWER
@@ -459,23 +459,95 @@ def test_admitted_dashboard_task_uses_one_read_without_model(case, question, mon
     assert lookup.call_count == 1
 
 
-def _task_history(turn, request, *, message_id="status", response="De opdracht staat in de wachtrij.", provider="core:private-task",
-                  ingress_change=None, reply_change=None):
-    """Project the same committed rows the private dashboard supplies to the shared router."""
-    from types import SimpleNamespace
+def _task_rows(request, *, message_id="dashboard:status", response="De opdracht staat in de wachtrij.",
+               provider="core:private-task", ingress_change=None, reply_change=None):
+    """Two committed events in the order selected by the private dashboard."""
+    from uuid import uuid4
+    from eva.adapters.postgres.operational_timeline import CheckpointState, TimelineEvent
     from eva.application.conversation import ConversationModelUsage, GroundedReply
     from eva.application.task_runtime import engine
+    from eva.contracts.canonical_json import canonical_sha256
 
     at = "2026-12-18T10:00:15Z"
     prior = replace(PRIVATE, message_id=message_id, text=request, occurred_at=at)
     reply = GroundedReply(prior.conversation_id, prior.message_id, response, (), at, provider,
                           ConversationModelUsage("measured", 0, 0, 0, 0))
     native = engine()
-    rows = [SimpleNamespace(event_type=kind, occurred_at=datetime.fromisoformat(at),
-                            payload={"data": native.conversation_journal_data(prior, value) | (change or {})})
-            for kind, value, change in (("REPLY_COMMITTED", reply, reply_change),
-                                        ("INGRESS_COMMITTED", None, ingress_change))]
-    return native.conversation_recent(None, turn, rows, 12, turn.message_id)
+    thread = f"conversation:{message_id}"
+    stamp = datetime.fromisoformat(at)
+
+    def event(sequence, kind, suffix, phase, status, value, change):
+        checkpoint = f"{thread}:{suffix}"
+        state = CheckpointState(thread, checkpoint, None, phase, status, 0, None, None, sequence, stamp)
+        payload = native.timeline_payload(state, native.conversation_journal_data(prior, value) | (change or {}))
+        return TimelineEvent(uuid4(), thread, sequence, checkpoint, None, kind, payload, canonical_sha256(payload), stamp)
+
+    return (event(2, "REPLY_COMMITTED", "reply", "reply_committed", "completed", reply, reply_change),
+            event(1, "INGRESS_COMMITTED", "ingress", "admitted", "active", None, ingress_change))
+
+
+def _task_history(turn, request, *, message_id="status", **changes):
+    from eva.application.task_runtime import engine
+    rows = _task_rows(request, message_id=message_id, **changes)
+    return engine().conversation_recent(None, turn, rows, 12, turn.message_id)
+
+
+def test_previous_task_requires_the_same_dashboard_modality_and_speaker():
+    from eva.application.private_voice_effects import private_voice_effect_scope
+    from eva.application.task_runtime import engine
+    from tests.model.test_completed_spoken_knowledge import DEVICE, LABEL
+
+    resolve = engine().conversation_previous_task
+    question = "Hoe staat het met de begroting?"
+    turn = replace(PRIVATE, message_id="dashboard:next", text="Is het al gelukt?")
+    spoken = replace(turn, text=DEVICE + LABEL.replace("83%", "95%") + turn.text)
+    typed_rows = _task_rows(question, response="De andere opdracht heet ontwerp.")
+    voice_rows = _task_rows(DEVICE + LABEL + question)
+    assert resolve(turn, typed_rows) == resolve(spoken, voice_rows) == "begroting"
+    assert resolve(turn, voice_rows) is None and resolve(spoken, typed_rows) is None
+    assert resolve(replace(spoken, text=spoken.text.replace("Fictief", "Andere")), voice_rows) is None
+    assert resolve(spoken, _task_rows(DEVICE + LABEL + UNBOUND_TURN + question)) is None
+    with private_voice_effect_scope(turn, lambda: None):
+        assert resolve(turn, typed_rows) is None
+    assert resolve(replace(turn, occurred_at="2026-12-18T10:05:15Z"), typed_rows) == "begroting"
+    for changed in (
+        replace(turn, occurred_at="2026-12-18T10:05:16Z"), replace(turn, occurred_at="2026-12-18T10:00:15Z"),
+        replace(turn, conversation_id="household:guest:example"), replace(turn, conversation_id="telegram:101"),
+        replace(turn, message_id="dashboard:status"), replace(turn, message_id="other:next"),
+        replace(turn, text=UNBOUND_TURN + turn.text), replace(turn, text="Is de planning al klaar?"),
+        replace(turn, text=turn.text + " Stuur die door."), replace(turn, text="Nee, ik bedoelde de planning."),
+    ):
+        assert resolve(changed, typed_rows) is None
+
+
+def test_previous_task_never_skips_an_uncertain_erased_or_mismatched_exchange():
+    from eva.application.task_runtime import engine
+    from eva.application.work_result_presentation import UNCONFIRMED_WORK
+
+    resolve = engine().conversation_previous_task
+    turn = replace(PRIVATE, message_id="dashboard:next", text="Hoe ver ben je?")
+    question = "Is de offerte klaar?"
+    reply, ingress = _task_rows(question)
+    assert resolve(turn, (reply, ingress)) == "offerte"
+    for rows in (
+        (), (reply,), (ingress, reply), (reply, ingress, ingress),
+        (replace(reply, payload_sha256="b" * 64), ingress), (reply, replace(ingress, payload_sha256="a" * 64)),
+        (replace(reply, thread_id="conversation:other"), ingress), (reply, replace(ingress, sequence=3)),
+        (replace(reply, event_type="DRAFT"), ingress), (reply, replace(ingress, event_type="DRAFT")),
+        (replace(reply, occurred_at=datetime.fromisoformat("2026-12-18T10:00:14Z")), ingress),
+        _task_rows(question, response=UNCONFIRMED_WORK), _task_rows(question, response="Welke? Kies een versie."),
+        _task_rows(question, response="Deel [Fragment; overige tekst niet opgenomen.]"),
+        _task_rows(question, provider="model"), _task_rows(question, message_id="other"),
+        _task_rows(question, ingress_change={"content_erasure": {}}),
+        _task_rows(question, reply_change={"content_compaction": {}}),
+        _task_rows(question, reply_change={"response_mode": "silent"}),
+        _task_rows(question, reply_change={"text_sha256": "c" * 64}),
+        _task_rows(question, ingress_change={"principal_id": "other"}),
+        _task_rows(question, ingress_change={"media_context_sha256": "c" * 64}),
+        _task_rows(question, reply_change={"message_id": "other"}),
+        _task_rows("Is het gelukt?"), _task_rows("Nee, ik bedoel de planning."), _task_rows(question + " Stop die."),
+    ):
+        assert resolve(turn, rows) is None
 
 
 @pytest.mark.parametrize("question, framed", [
