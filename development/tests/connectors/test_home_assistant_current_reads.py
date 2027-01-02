@@ -2,7 +2,9 @@
 
 from contextlib import nullcontext
 from dataclasses import replace
+from datetime import UTC, datetime
 from hashlib import sha256
+import json
 from unittest.mock import Mock
 
 import pytest
@@ -17,6 +19,16 @@ from tests.connectors.test_home_assistant_device_context import connected
 
 def turn(text="Hoe warm is het in het atelier?", *, channel="dashboard:fixture", who="owner"):
     return ConversationTurn.private("tenant", "fixture", who, channel, "question", text, "2026-03-15T10:00:00Z")
+
+
+def _observations(capsys):
+    events = [json.loads(line) for line in capsys.readouterr().out.splitlines() if "eva_room_read" in line]
+    for event in events:
+        assert set(event) == {"event", "source", "status", "checked_at", "before_read_ms", "duration_ms"}
+        assert event["event"] == "eva_room_read"
+        assert datetime.fromisoformat(event["checked_at"]).tzinfo == UTC
+        assert event["duration_ms"] >= 0 and event["before_read_ms"] >= 0
+    return [(e["source"], e["status"]) for e in events]
 
 
 @pytest.fixture
@@ -141,13 +153,14 @@ def test_status_and_climate_use_current_stream_then_fresh_rest_on_timeout(home, 
     fresh.assert_called_once_with("GET", "/api/states/light.yard")
 
 
-def test_stale_stream_never_supplies_a_room_answer(home, monkeypatch):
+def test_stale_stream_never_supplies_a_room_answer(home, monkeypatch, capsys):
     runtime, provider, _, socket = home
     socket.pongs = False
     fresh = Mock(return_value=[])
     monkeypatch.setattr(provider, "_fetch_states", fresh)
     assert room_answer(runtime, turn(), turn().text) is None
     fresh.assert_called_once_with()
+    assert _observations(capsys) == [("ha_subscribe_entities", "timeout"), ("ha_rest_states", "unavailable")]
 
 
 def test_registered_area_beats_a_thermostat_named_after_another_room(home):
@@ -260,11 +273,13 @@ def test_climate_write_and_independent_readback_units(home, monkeypatch, source,
 
 
 @pytest.mark.parametrize("channel", ["dashboard:fixture", "voice:room:owner"])
-def test_room_followup_fences_new_measurement_and_never_reuses_previous_value(home, channel):
+def test_room_followup_fences_new_measurement_and_never_reuses_previous_value(home, channel, capsys, monkeypatch):
     from eva.application.conversation import RecentConversationMessage
     from tests.model.test_completed_spoken_knowledge import LABEL
 
-    runtime, _, _, socket = home
+    runtime, _, context, socket = home
+    fenced = Mock(wraps=context._read)
+    monkeypatch.setattr(context, "_read", fenced)
     label = LABEL if channel.startswith("voice:") else ""
     first = "Hoe warm is het in het atelier?"
     request = turn(label + first, channel=channel)
@@ -286,9 +301,12 @@ def test_room_followup_fences_new_measurement_and_never_reuses_previous_value(ho
         assert room_answer(runtime, changed, words, recent) is None
     socket.delta({"r": ["sensor.t"]})
     assert room_answer(runtime, followup, words, recent) is None
+    assert fenced.call_count == 3  # Neither a guest nor a speaker switch reads another turn's room.
+    assert _observations(capsys) == [("ha_subscribe_entities", "measured")] * 2 + [
+        ("ha_subscribe_entities", "unavailable")]
 
 
-def test_fallback_thermostat_requires_unique_binding_and_never_admits_sensors(home):
+def test_fallback_thermostat_requires_unique_binding_and_never_admits_sensors(home, capsys):
     from types import SimpleNamespace
 
     runtime, provider, _, _ = home
@@ -306,8 +324,13 @@ def test_fallback_thermostat_requires_unique_binding_and_never_admits_sensors(ho
     rows.append(dict(rows[-1]))
     assert room_answer(runtime, request, request.text) is None
     rows.pop()
+    rows[-1]["state"] = " Unavailable "
+    assert room_answer(runtime, request, request.text) is None
+    rows[-1]["state"] = "heat"
     data["_search_aliases"]["areas"].clear()
     assert room_answer(runtime, request, request.text) is None
+    assert _observations(capsys) == [("ha_inventory", status) for status in
+        ("unavailable", "measured", "unavailable", "unavailable", "unavailable")]
 
 
 @pytest.mark.parametrize("units, expected", [
@@ -337,3 +360,48 @@ def test_inventory_thermostat_preserves_declared_units_before_fallback(units, ex
         assert attrs[key] == (value if isinstance(value, str) else None)
     assert _thermostat(None, "atelier", False, lambda: data) == expected
     assert _thermostat(None, "atelier", True, lambda: data) == 47
+
+
+def test_room_timeout_separates_preparation_from_one_fresh_rest_read(home, capsys, monkeypatch):
+    from eva.bootstrap import room_facts
+
+    runtime, provider, context, _ = home
+    stale = Mock(side_effect=TimeoutError("private source detail"))
+    fresh = Mock(return_value=[{"entity_id": "climate.atelier", "state": "off",
+                                "attributes": {"current_temperature": 0}}])
+    monkeypatch.setattr(context, "room_measurement", stale)
+    monkeypatch.setattr(provider, "_fetch_states", fresh)
+    monkeypatch.setattr(room_facts, "monotonic", iter([1., 1.1, 1.75, 1.75, 1.81]).__next__)
+    assert room_answer(runtime, turn(), turn().text) == "Daar is het nu 0 graden."
+    stale.assert_called_once()
+    fresh.assert_called_once_with()
+    events = [json.loads(line) for line in capsys.readouterr().out.splitlines() if "eva_room_read" in line]
+    assert [(e["source"], e["status"], e["before_read_ms"], e["duration_ms"]) for e in events] == [
+        ("ha_subscribe_entities", "timeout", 100, 650), ("ha_rest_states", "measured", 750, 60)]
+    assert "private source detail" not in repr(events)
+
+
+def test_interrupted_room_read_never_counts_as_a_measurement_or_retries(home, monkeypatch, capsys):
+    from eva.application.cancellation import WorkInterrupted
+    from eva.application.conversation import ConversationConflict
+
+    runtime, _, context, _ = home
+    for error in (WorkInterrupted, ConversationConflict):
+        read = Mock(side_effect=error("private"))
+        monkeypatch.setattr(context, "room_measurement", read)
+        with pytest.raises(error):
+            room_answer(runtime, turn(), turn().text)
+        read.assert_called_once()
+        assert _observations(capsys) == [("ha_subscribe_entities", "interrupted")]
+
+
+def test_invalid_live_area_identity_cannot_fall_back_to_a_label(home, capsys, monkeypatch):
+    runtime, provider, context, _ = home
+    with context._lock:
+        context._registries["areas"].append({"area_id": "a", "name": "Andere"})
+    rest = Mock(return_value=[{"entity_id": "climate.atelier", "state": "off",
+                               "attributes": {"current_temperature": 20}}])
+    monkeypatch.setattr(provider, "_fetch_states", rest)
+    assert room_answer(runtime, turn(), turn().text) is None
+    rest.assert_not_called()
+    assert _observations(capsys) == [("ha_subscribe_entities", "failed")]

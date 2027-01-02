@@ -11,6 +11,44 @@ from eva.application import holostage
 from eva.operations import sherpa_speaker_bridge as sherpa, wall_task_audio as wall
 
 
+def test_standby_starts_both_local_loaders_once_before_the_worker_lookup(monkeypatch, tmp_path):
+    from eva.operations.voice_core_session import prepare_standby
+
+    (tmp_path / "conf").mkdir()
+    manager = Mock()
+    monkeypatch.setattr(holostage, "HoloStageManager", lambda _: manager)
+    monkeypatch.setattr("eva.operations.display_speech.configured", lambda: True)
+    monkeypatch.setattr(wall, "_model", None)
+    monkeypatch.setattr(wall, "_loading", None)
+    monkeypatch.setattr(wall, "_failed", None)
+    monkeypatch.setattr(wall, "_model_path", lambda _: tmp_path)
+    jobs = []
+
+    def thread(*, target, args, **_):
+        return SimpleNamespace(start=lambda: jobs.append((target, args)))
+
+    def worker(*_, **kwargs):
+        assert kwargs["target_count"] == 1
+        assert jobs == [(wall._load, (tmp_path,)), (wall._prepare_speaker, (service,))]
+        assert wall._loading == tmp_path
+
+    monkeypatch.setattr(wall, "threading", SimpleNamespace(Thread=thread))
+    service = SimpleNamespace(
+        _load_state=lambda: {}, runtime_root=tmp_path, dry_run_apply=False,
+        codex_auth_file=SimpleNamespace(is_file=lambda: True), _model_providers_dir=lambda: tmp_path,
+        _realtime_hub=SimpleNamespace(warm_standby_async=worker),
+    )
+    assert prepare_standby(service)["ok"]
+    # A simultaneous WebRTC offer reuses both outstanding loads.
+    assert wall.warm(service)
+    assert len(jobs) == 2
+    prepare = manager.biometrics.speaker.prepare_models
+    prepare.assert_not_called()
+    target, args = jobs[1]
+    target(*args)
+    prepare.assert_called_once_with()
+
+
 def test_wall_idle_releases_model_outside_lock(monkeypatch, tmp_path):
     class Model:
         pass
@@ -23,8 +61,6 @@ def test_wall_idle_releases_model_outside_lock(monkeypatch, tmp_path):
         refs.append(weakref.ref(handle))
         return handle
 
-    monkeypatch.setattr(holostage, "HoloStageManager", lambda _: SimpleNamespace(
-        biometrics=SimpleNamespace(speaker=SimpleNamespace(prepare_models=lambda: None))))
     monkeypatch.setattr(wall, "import_module", lambda _: SimpleNamespace(SetLogLevel=lambda _: None, KaldiRecognizer=allocate))
     monkeypatch.setattr(wall, "_model", None)
     monkeypatch.setattr(wall, "_loading", tmp_path)
@@ -52,7 +88,7 @@ def test_wall_idle_releases_model_outside_lock(monkeypatch, tmp_path):
     monkeypatch.setattr(wall, "_wall_model", allocate)
     monkeypatch.setattr(condition, "wait", wait)
     monkeypatch.setattr(wall, "trim_native_heap", trim)
-    wall._load(tmp_path, SimpleNamespace(_model_providers_dir=lambda: tmp_path))
+    wall._load(tmp_path)
     assert trimmed == [True] and wall._loading is None
 
 
@@ -62,8 +98,7 @@ def test_prepared_decoder_is_unused_until_claimed_and_never_recycled(monkeypatch
     first, second = Mock(), Mock()
     new_decoder = Mock(side_effect=([RuntimeError()] if fail_first else []) + [first, second])
     vosk = SimpleNamespace(SetLogLevel=Mock(), KaldiRecognizer=new_decoder)
-    service = SimpleNamespace(_model_providers_dir=lambda: tmp_path)
-    monkeypatch.setattr(holostage, "HoloStageManager", lambda _: Mock())
+    service = object()
     monkeypatch.setattr(wall, "import_module", lambda _: vosk)
     monkeypatch.setattr(wall, "_model_path", lambda _: tmp_path)
     monkeypatch.setattr(wall, "_wall_model", lambda *_: model)
@@ -93,7 +128,7 @@ def test_prepared_decoder_is_unused_until_claimed_and_never_recycled(monkeypatch
         clock.now += delay
 
     monkeypatch.setattr(condition, "wait", wait)
-    wall._load(tmp_path, service)
+    wall._load(tmp_path)
     assert wall._model is None and wall._first_decoder is None
 
 

@@ -1778,25 +1778,22 @@ class PostgresDelegatedWorkStore(PostgresScopedRole):
         owner_principal_id: UUID,
         principal_binding_id: UUID,
     ) -> None:
-        binding_owner = connection.scalar(
-            sa.select(principal_bindings.c.principal_id)
-            .where(
-                principal_bindings.c.tenant_id == self._scope_value.tenant_id,
-                principal_bindings.c.principal_binding_id == principal_binding_id,
-                principal_bindings.c.status == "verified",
-            )
+        # Check both live rows in one snapshot. FOR SHARE covers the binding
+        # and the principal until this operation finishes, including readback.
+        binding, person = principal_bindings.c, principals.c
+        current = connection.scalar(
+            sa.select(binding.principal_id)
+            .select_from(principal_bindings.join(principals, sa.and_(
+                person.tenant_id == binding.tenant_id,
+                person.principal_id == binding.principal_id,
+            )))
+            .where(binding.tenant_id == self._scope_value.tenant_id,
+                   binding.principal_binding_id == principal_binding_id,
+                   binding.principal_id == owner_principal_id,
+                   binding.status == "verified", person.status == "active")
             .with_for_update(read=True)
         )
-        principal_exists = connection.scalar(
-            sa.select(principals.c.principal_id)
-            .where(
-                principals.c.tenant_id == self._scope_value.tenant_id,
-                principals.c.principal_id == owner_principal_id,
-                principals.c.status == "active",
-            )
-            .with_for_update(read=True)
-        )
-        if binding_owner != owner_principal_id or principal_exists != owner_principal_id:
+        if current is None or current != owner_principal_id:
             raise DelegatedWorkConflict("workboard owner binding is not current")
 
     def _load_locked(

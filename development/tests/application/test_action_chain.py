@@ -652,3 +652,58 @@ def test_native_catalog_rejects_malformed_authority(
     snapshot["catalog_sha256"] = canonical_sha256(rows)
     with pytest.raises(ActionChainValidationError, match=error):
         action_chain_module._validate_authority_snapshot(snapshot)
+
+
+@pytest.mark.parametrize("nested", [
+    {"Api-Key": "example"}, {"nested": [{"sessionToken": "example"}]},
+    "  custom+app:action", "run PYTHON3.12.EXE", "run $(example)", "see https://example.invalid",
+])
+def test_plan_and_durable_admission_both_reject_unsafe_nested_values(nested: JsonValue) -> None:
+    action = _read().model_copy(update={"arguments": {"target": [nested]}})
+    decision = _decision(action, decision="request_read")
+    catalog = _catalog(_policy())
+    with pytest.raises(ActionChainValidationError, match="model plan may not carry"):
+        _validate(decision, catalog=catalog)
+    with pytest.raises(ActionChainValidationError, match="model plan may not carry"):
+        action_chain_module.validate_action_chain_requests(decision, catalog)
+
+
+def test_validate_request_keeps_host_exceptions_and_command_word_boundaries() -> None:
+    catalog = _catalog(_policy())
+    safe = _read().model_copy(update={"arguments": {"target": "cat.lamp and python3-mode"}})
+    _validate(_decision(safe, decision="request_read"), catalog=catalog)
+    wrong = _read().model_copy(update={"resource": "other-room"})
+    with pytest.raises(ActionChainValidationError, match="admitted request differs") as failure:
+        action_chain_module.validate_action_chain_requests(_decision(wrong, decision="request_read"), catalog)
+    assert isinstance(failure.value.__cause__, ValueError)
+    assert str(failure.value.__cause__) == "resource differs"
+
+
+def test_invalid_proof_is_blocked_at_admission_and_snapshot_reload() -> None:
+    from dataclasses import replace
+    from eva.application.effect_verification import EffectVerificationError
+
+    tools = list(_catalog(_policy())._descriptors)
+    bad = EffectVerificationProjection((EffectVerificationField("field", "arguments", "/missing", "/value"),))
+    tools[-1] = replace(tools[-1], effect_verification=bad)
+    catalog = ActionToolCatalog(tuple(tools))
+    with pytest.raises(ActionChainValidationError, match="expected proof") as failure:
+        action_chain_module.validate_action_chain_requests(_valid_decision(), catalog)
+    assert isinstance(failure.value.__cause__, EffectVerificationError)
+    snapshot = catalog.authority_snapshot()
+    rows = snapshot["descriptors"]
+    assert isinstance(rows, list) and isinstance(rows[-1], dict)
+    rows[-1]["effect_verification"] = {"contract": "EffectVerificationProjection/v1", "fields": []}
+    with pytest.raises(ActionChainValidationError, match="authority effect verification") as reload_error:
+        action_chain_module._validate_authority_snapshot(snapshot)
+    assert isinstance(reload_error.value.__cause__, EffectVerificationError)
+
+
+def test_catalog_requires_a_real_boolean_flag_and_unique_operations() -> None:
+    from dataclasses import replace
+
+    tool = _catalog(_policy()).require("ha.state.read")
+    with pytest.raises(ValueError, match="enabled flag"):
+        replace(tool, enabled=1)
+    with pytest.raises(ValueError, match="unique"):
+        ActionToolCatalog((tool, tool))

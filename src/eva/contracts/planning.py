@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from importlib import import_module
 from typing import Annotated, Literal
 
 from pydantic import Field, model_validator
@@ -34,6 +35,16 @@ from .identity import IdentityPack
 from .memory import RelationshipBinding
 
 ModelPurpose = Literal["plan", "document_draft", "reply"]
+
+
+def _plan_rule(contract: str):
+    """Run cross-field rules only after strict field and wire validation."""
+    @model_validator(mode="after")
+    def check(self):
+        import_module("eva_dialogue_rs").plan_validate(contract, self)
+        return self
+
+    return check
 
 
 class ConfirmedFact(ContractModel):
@@ -112,32 +123,7 @@ class PresenceContext(Version1Contract):
     missing_human_choice: MissingHumanChoice | None
     token_budget: int = Field(ge=1, le=100_000)
 
-    @model_validator(mode="after")
-    def _embedded_authority_is_exactly_bound(self) -> "PresenceContext":
-        if canonical_sha256(self.identity_pack) != self.identity_pack_sha256:
-            raise ValueError(
-                "identity_pack_sha256 must bind the embedded current IdentityPack"
-            )
-        if any(
-            relationship.tenant_id != self.tenant_id
-            or relationship.principal_id != self.principal_id
-            or relationship.identity_id != self.identity_pack.identity_id
-            for relationship in self.relationships
-        ):
-            raise ValueError(
-                "relationship context must match tenant, principal and identity"
-            )
-        if any(
-            grant.tenant_id != self.tenant_id
-            or grant.principal_id != self.principal_id
-            or grant.episode_id != self.episode_id
-            or grant.generation != self.generation
-            for grant in self.valid_consent_grants
-        ):
-            raise ValueError(
-                "consent context must match tenant, principal, episode and generation"
-            )
-        return self
+    _validate_plan = _plan_rule("PresenceContext")
 
 
 class ContextSelection(Version1Contract):
@@ -190,52 +176,7 @@ class ModelDecision(Version1Contract):
     wait_reason: ShortText | None
     uncertainty_basis_points: int = Field(ge=0, le=10_000)
 
-    @model_validator(mode="after")
-    def _coherent_decision(self) -> "ModelDecision":
-        if self.decision == "clarify":
-            if (
-                self.clarification_question is None
-                or self.wait_reason is not None
-                or self.actions
-            ):
-                raise ValueError("clarify requires one question and no actions")
-        elif self.decision == "wait":
-            if (
-                self.wait_reason is None
-                or self.clarification_question is not None
-                or self.actions
-            ):
-                raise ValueError("wait requires a reason and no actions")
-        elif (
-            self.clarification_question is not None
-            or self.wait_reason is not None
-            or not self.actions
-        ):
-            raise ValueError(
-                "read/effect decisions require actions and no question or wait reason"
-            )
-        elif self.decision == "request_read" and any(
-            action.kind != "request_read" for action in self.actions
-        ):
-            raise ValueError("request_read may contain only read actions")
-        elif self.decision == "propose_effect" and not any(
-            action.kind == "propose_effect" for action in self.actions
-        ):
-            raise ValueError("propose_effect requires at least one proposed effect")
-        identifiers = [action.action_id for action in self.actions]
-        if len(identifiers) != len(set(identifiers)):
-            raise ValueError("model action IDs must be unique")
-        known: set[str] = set()
-        for action in self.actions:
-            if len(action.depends_on) != len(set(action.depends_on)):
-                raise ValueError("model action dependencies must be unique")
-            if not set(action.depends_on).issubset(known):
-                raise ValueError(
-                    "model actions must be topologically ordered and reference "
-                    "earlier actions"
-                )
-            known.add(action.action_id)
-        return self
+    _validate_plan = _plan_rule("ModelDecision")
 
 
 class ValidatedStep(ContractModel):
@@ -262,19 +203,7 @@ class ValidatedPlan(Version1Contract):
     maximum_visible_deliveries: int = Field(ge=0, le=8)
     deadline: Timestamp
 
-    @model_validator(mode="after")
-    def _validate_dag(self) -> "ValidatedPlan":
-        identifiers = [step.step_id for step in self.steps]
-        if len(identifiers) != len(set(identifiers)):
-            raise ValueError("plan step IDs must be unique")
-        known: set[str] = set()
-        for step in self.steps:
-            if not set(step.depends_on).issubset(known):
-                raise ValueError(
-                    "steps must be topologically ordered and reference earlier steps"
-                )
-            known.add(step.step_id)
-        return self
+    _validate_plan = _plan_rule("ValidatedPlan")
 
 
 class ModelAttempt(Version1Contract):
@@ -305,6 +234,7 @@ class ModelAttempt(Version1Contract):
     provider_cost_euro_micros: int | None = Field(ge=0, le=1_000_000_000)
     created_at: Timestamp
 
+    # Standalone portable restore validates redacted attempts without the dialogue extension.
     @model_validator(mode="after")
     def _second_attempt_is_only_the_sealed_plan_recovery(self) -> "ModelAttempt":
         if self.ordinal == 2 and self.purpose != "plan":
@@ -361,16 +291,7 @@ class StepOutcome(ContractModel):
     evidence_refs: list[Identifier] = Field(max_length=64)
     unresolved_refs: list[Identifier] = Field(max_length=64)
 
-    @model_validator(mode="after")
-    def _evidence_matches_status(self) -> "StepOutcome":
-        if self.status == "completed" and not self.evidence_refs:
-            raise ValueError("completed step requires evidence")
-        if (
-            self.status in {"ambiguous", "blocked", "failed"}
-            and not self.unresolved_refs
-        ):
-            raise ValueError("non-conclusive step requires an unresolved reference")
-        return self
+    _validate_plan = _plan_rule("StepOutcome")
 
 
 class OutcomeView(Version1Contract):
@@ -388,25 +309,13 @@ class OutcomeView(Version1Contract):
     ]
     created_at: Timestamp
 
-    @model_validator(mode="after")
-    def _overall_state_matches_steps(self) -> "OutcomeView":
-        states = {step.status for step in self.steps}
-        if self.overall_status == "completed" and states != {"completed"}:
-            raise ValueError("completed outcome requires every step to be completed")
-        if self.overall_status == "partially_completed" and (
-            "completed" not in states or states == {"completed"}
-        ):
-            raise ValueError(
-                "partial outcome requires both completed and incomplete work"
-            )
-        return self
+    _validate_plan = _plan_rule("OutcomeView")
 
 
-def _require_exact_context_hash(
-    presence_context: PresenceContext, context_sha256: str
-) -> None:
-    if canonical_sha256(presence_context) != context_sha256:
+def _require_exact_context_hash(self: PurposeModelInput) -> PurposeModelInput:
+    if canonical_sha256(self.presence_context) != self.context_selection.context_sha256:
         raise ValueError("context selection hash must bind the complete PresenceContext")
+    return self
 
 
 class PlanModelInput(Version1Contract):
@@ -419,12 +328,7 @@ class PlanModelInput(Version1Contract):
     allowed_operations: list[Identifier] = Field(min_length=1, max_length=64)
     maximum_steps: int = Field(ge=1, le=64)
 
-    @model_validator(mode="after")
-    def _context_hash_is_exact(self) -> "PlanModelInput":
-        _require_exact_context_hash(
-            self.presence_context, self.context_selection.context_sha256
-        )
-        return self
+    _context_hash_is_exact = model_validator(mode="after")(_require_exact_context_hash)
 
 
 class DocumentDraftModelInput(Version1Contract):
@@ -441,12 +345,7 @@ class DocumentDraftModelInput(Version1Contract):
     owner_principal_id: Identifier
     retention_until: Timestamp
 
-    @model_validator(mode="after")
-    def _context_hash_is_exact(self) -> "DocumentDraftModelInput":
-        _require_exact_context_hash(
-            self.presence_context, self.context_selection.context_sha256
-        )
-        return self
+    _context_hash_is_exact = model_validator(mode="after")(_require_exact_context_hash)
 
 
 class ReplyModelInput(Version1Contract):
@@ -459,12 +358,7 @@ class ReplyModelInput(Version1Contract):
     outcome_view: OutcomeView
     allowed_claim_refs: list[Identifier] = Field(max_length=128)
 
-    @model_validator(mode="after")
-    def _context_hash_is_exact(self) -> "ReplyModelInput":
-        _require_exact_context_hash(
-            self.presence_context, self.context_selection.context_sha256
-        )
-        return self
+    _context_hash_is_exact = model_validator(mode="after")(_require_exact_context_hash)
 
 
 PurposeModelInput = Annotated[
@@ -516,12 +410,4 @@ class PresenceReply(Version1Contract):
     language: LanguageTag
     created_at: Timestamp
 
-    @model_validator(mode="after")
-    def _candidate_or_fallback(self) -> "PresenceReply":
-        if (self.reply_candidate_sha256 is None) == (self.fallback_reason is None):
-            raise ValueError(
-                "exactly one of reply_candidate_sha256 or fallback_reason is required"
-            )
-        if "\u2013" in self.text or "\u2014" in self.text:
-            raise ValueError("PresenceReply text may not contain en or em dashes")
-        return self
+    _validate_plan = _plan_rule("PresenceReply")

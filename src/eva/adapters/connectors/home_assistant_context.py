@@ -16,6 +16,8 @@ import time
 from uuid import uuid4
 
 from eva.adapters.local_tokenizer import native_text
+from eva.application.cancellation import WorkInterrupted
+from eva.application.conversation import ConversationConflict
 from eva.application.task_runtime import engine
 
 
@@ -196,9 +198,17 @@ class HomeAssistantDeviceContext:
 
     def room_measurement(self, room: str, humidity: bool, *, allow_sensor: bool) -> float | None:
         """Fence queued HA updates and project only the requested measurement."""
-        return self._read(lambda: native_text().ha_room_measurement(
-            self._registries, self._states, room, humidity, allow_sensor,
-        ), timeout=0.65)
+        def project():
+            try:
+                return native_text().ha_room_measurement(
+                    self._registries, self._states, room, humidity, allow_sensor)
+            except (WorkInterrupted, ConversationConflict):
+                raise
+            except RuntimeError as exc:
+                # A malformed live registry must never retry by REST label alone.
+                raise ValueError("Invalid HA room projection") from exc
+
+        return self._read(project, timeout=0.65)
 
     def read_entity(self, entity_id: str) -> dict | None:
         """Read one exact entity only, never for effect verification."""

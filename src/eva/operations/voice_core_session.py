@@ -49,13 +49,13 @@ def prepare_standby(service) -> dict[str, bool]:
         # Opt-in alone does not mean that the dial has a usable direct key.
         if (not live_choice(state)["model"].startswith("gemini")
                 and not (paid and direct_openai_key(service._find_realtime_api_key("openai")))):
-            service._realtime_hub.warm_standby_async(lease, service.codex_auth_file, target_count=1)
             from eva.operations.display_speech import configured
             if configured():
                 # Load the installed recognizer asynchronously. No capture, audio
                 # or per-turn state until an admitted microphone actually connects.
                 from eva.operations.wall_task_audio import warm
                 warm(service)
+            service._realtime_hub.warm_standby_async(lease, service.codex_auth_file, target_count=1)
     return {"ok": True}
 
 
@@ -294,8 +294,6 @@ def _validated_input(service, payload: Mapping[str, Any]):
 
 def prepare_voice_audio(service, payload: Mapping[str, Any]) -> dict[str, Any]:
     """Local microphone hints do not authorize any action."""
-    from eva.operations.local_voice_preview import recognize
-    from eva.operations.public_computation import compute_public
     from eva.operations.voice_speaker_routing import require_live_microphone
 
     call, turns = microphone(service._realtime_hub, payload)
@@ -316,7 +314,11 @@ def prepare_voice_audio(service, payload: Mapping[str, Any]) -> dict[str, Any]:
         def open_reader():
             from eva.operations.display_stream import prepare_task_reader
 
+            # A cold decoder may have become ready while the tail was captured.
             require_live_microphone(service, call)
+            with turns.lock:
+                if turns.current != previous or turn_id in turns.seen:
+                    raise InactiveTurn()
             prepare_task_reader(service, call, turns, turn_id, previous)
 
         words = process(service, turns, turn_id, sample, payload.get("offset"), payload.get("final"), open_reader)
@@ -336,6 +338,9 @@ def prepare_voice_audio(service, payload: Mapping[str, Any]) -> dict[str, Any]:
     with turns.lock:
         if not turns.local or not turns.seen.audio(turn_id):
             raise InactiveTurn()
+    from eva.operations.local_voice_preview import recognize
+    from eva.operations.public_computation import compute_public
+
     words = recognize(sample)
     require_live_microphone(service, call)
     with turns.lock:

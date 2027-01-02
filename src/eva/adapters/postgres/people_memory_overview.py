@@ -20,7 +20,6 @@ from eva.adapters.postgres.memory_outbox import (
 )
 from eva.adapters.postgres.operational_timeline import (
     CheckpointState,
-    OperationalTimelineError,
     PostgresOperationalTimeline,
     TimelineEvent,
     TimelineScope,
@@ -38,9 +37,9 @@ from eva.application.cron_schedule import configured_timezone
 from eva.application.task_runtime import engine as memory_engine
 from eva.application.memory import ConversationMemoryDocument, RecallCurrentFacts
 from eva.application.memory_source_lifecycle import (
-    CompactedPrivateMemorySource, compacted_private_memory_source_from_data,
+    CompactedPrivateMemorySource,
 )
-from eva.application.memory_audience import MemoryAudience, memory_audience_from_wire
+from eva.application.memory_audience import MemoryAudience
 from eva.application.human_understanding import (
     MAX_LEARNING_RECORDS, is_human_understanding_reference,
 )
@@ -817,49 +816,11 @@ class _ErasedMemoryStatusSource:
 
 
 def _memory_status_timestamp(value: object) -> datetime:
-    try:
-        result = _parse_utc_second_text(value, "memory status timestamp is malformed")
-    except RuntimeError as error:
-        raise PeopleMemoryOverviewError(str(error)) from error
-    if result.strftime("%Y-%m-%dT%H:%M:%SZ") != value:
-        raise PeopleMemoryOverviewError("memory status timestamp is not canonical")
-    return result
+    return memory_engine().people_memory_timestamp(value)
 
 
 def _erased_memory_status_source(data: dict):
-    """Validate the existing authorized erasure receipt, without inventing content.
-
-    The original content hash cannot be recalculated after deliberate erasure.
-    Preserved historical receipts remain structurally and identity checked.
-    """
-    try:
-        proof, _, _ = memory_engine().memory_source_erasure(data)
-    except RuntimeError as error:
-        raise PeopleMemoryOverviewError(str(error)) from error
-    # The status projection additionally requires canonical UTC spellings.
-    occurred = _memory_status_timestamp(data["occurred_at"])
-    _memory_status_timestamp(proof["erased_at"])
-    if "content_compaction" in data:
-        # The compaction identity hash predates the later erasure marker.
-        return compacted_private_memory_source_from_data({key: value for key, value in data.items()
-                                                         if key != "content_erasure"})
-    if "audience" in data:
-        audience = memory_audience_from_wire(data["audience"])
-    elif data["conversation_id"].startswith("telegram:-"):
-        raise PeopleMemoryOverviewError("erased group memory lacks its original audience")
-    else:
-        audience = MemoryAudience.private_person(principal_id=data["principal_id"])
-    mode = data.get("retention_mode", "immediate")
-    if not isinstance(mode, str):
-        raise PeopleMemoryOverviewError("erased memory source scope is invalid")
-    try:
-        memory_engine().memory_source_scope(data, audience, mode, occurred)
-    except RuntimeError as error:
-        raise PeopleMemoryOverviewError(str(error)) from error
-    if data.get("retention_until") is not None:
-        _memory_status_timestamp(data["retention_until"])
-    return _ErasedMemoryStatusSource(data["tenant_id"], data["installation_id"], data["document_id"], mode,
-                                     data["principal_id"], audience)
+    return memory_engine().people_memory_erased(data, True)
 
 
 class PostgresPeopleMemoryOverview:
@@ -875,18 +836,7 @@ class PostgresPeopleMemoryOverview:
     def snapshot(
         self, *, now: datetime, hindsight_state: HindsightState
     ) -> PeopleMemoryOverview:
-        if now.tzinfo is None or now.utcoffset() != UTC.utcoffset(now):
-            raise ValueError("people and memory snapshot time must be UTC")
-        if now.microsecond:
-            raise ValueError("people and memory snapshot time must use whole seconds")
-        memory_flow, memory_diagnostic = self._memory_flow_status()
-        return PeopleMemoryOverview(
-            memory_diagnostic=memory_diagnostic,
-            dynamic_account=self._safe_dynamic_account(),
-            group_sharing=self._safe_group_sharing(now),
-            memory_flow=memory_flow,
-            hindsight=hindsight_state,
-        )
+        return memory_engine().people_memory_snapshot(self, now, hindsight_state)
 
     def _validated_threads(
         self, prefix: str
@@ -984,32 +934,7 @@ class PostgresPeopleMemoryOverview:
                 transaction.rollback()
 
     def _memory_flow_status(self) -> tuple[MemoryFlowState, MemoryFlowDiagnostic | None]:
-        try:
-            if self._timeline.list_checkpoints(thread_prefix="memory-dream:",
-                    statuses=("needs_help",), limit=1):
-                return "needs_help", None
-            storage_digest = self._memory_retain_storage_digest()
-            if (
-                storage_digest is not None
-                and self.__dict__.get("_last_memory_flow_digest") == storage_digest
-                and "_last_memory_flow_result" in self.__dict__
-            ):
-                return self.__dict__["_last_memory_flow_result"]
-            threads = self._timeline.iter_threads(thread_prefix="memory-retain:")
-            cache = self.__dict__.setdefault("_validated_retain_cache", {})
-            result = memory_engine().retention_flow(self, threads, cache)
-            if result[1] is not None:
-                return result
-            if storage_digest is not None:
-                self.__dict__["_last_memory_flow_digest"] = storage_digest
-                self.__dict__["_last_memory_flow_result"] = result
-            return result
-        except OperationalTimelineError as error:
-            if str(error) == "timeline time moved backwards":
-                return "unavailable", "historical_timeline_attention"
-            return "unavailable", None
-        except Exception:
-            return "unavailable", None
+        return memory_engine().people_memory_flow(self)
 
     def _isolated_historical_chronology(
         self, state: CheckpointState, events: tuple[TimelineEvent, ...]
@@ -1022,13 +947,7 @@ class PostgresPeopleMemoryOverview:
 
     def _bound_reconciled_history(self, state, events) -> bool:
         """Diagnose a bound legacy result without accepting its invalid history."""
-        if len(events) < 2 or events[-1].event_type != "MEMORY_RETAIN_RESULT_RECONCILED":
-            return False
-        try:
-            memory_engine().retention_timeline(self, state, events, True)
-            return True
-        except Exception:
-            return False
+        return memory_engine().people_memory_reconciled(self, state, events)
 
     def _validate_memory_timeline(
         self, state: CheckpointState, events: tuple[TimelineEvent, ...]

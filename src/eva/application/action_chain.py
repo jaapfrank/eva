@@ -4,14 +4,10 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-import re
 from typing import Any, Literal
 
 from eva.application.task_runtime import engine
-from eva.application.effect_verification import (
-    EffectVerificationError,
-    EffectVerificationProjection,
-)
+from eva.application.effect_verification import EffectVerificationProjection
 from eva.contracts.base import JsonValue, validate_json_value
 from eva.contracts.canonical_json import canonical_sha256
 from eva.contracts.identity import PolicyPack
@@ -23,30 +19,6 @@ from eva.contracts.planning import (
     ValidatedStep,
 )
 
-
-_IDENTIFIER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9:._/@+\-=]{0,191}$")
-_SHA256 = re.compile(r"^[0-9a-f]{64}$")
-_URI_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]{0,31}:")
-_EXECUTABLE_TEXT = re.compile(
-    r"(?<![A-Za-z0-9_.-])(?:bash|cat|chmod|chown|cmd|cp|curl|docker|eval|exec|"
-    r"kubectl|mv|node(?:\d+(?:\.\d+)*)?|powershell|pwsh|"
-    r"python(?:\d+(?:\.\d+)*)?|rm|scp|sftp|sh|ssh|sudo|wget|zsh)"
-    r"(?:\.exe)?(?![A-Za-z0-9_.-])|\$\(|`",
-    re.IGNORECASE,
-)
-_FORBIDDEN_ARGUMENT_PARTS = {
-    "api_key",
-    "authorization",
-    "command",
-    "cookie",
-    "credential",
-    "executable",
-    "password",
-    "script",
-    "secret",
-    "shell",
-    "token",
-}
 
 ToolEffectClass = Literal["read", "effect"]
 RequestValidator = Callable[[str, dict[str, JsonValue]], None]
@@ -73,28 +45,7 @@ class ActionToolDescriptor:
     effect_verification: EffectVerificationProjection | None = None
 
     def __post_init__(self) -> None:
-        for name, value in (
-            ("operation", self.operation),
-            ("permission_class", self.permission_class),
-        ):
-            if not _IDENTIFIER.fullmatch(value):
-                raise ValueError(f"action tool {name} is invalid")
-        if self.effect_class not in {"read", "effect"}:
-            raise ValueError("action tool effect class is invalid")
-        for name, value in (
-            ("input_schema_sha256", self.input_schema_sha256),
-            ("output_schema_sha256", self.output_schema_sha256),
-            ("validator_sha256", self.validator_sha256),
-            ("policy_scope_sha256", self.policy_scope_sha256),
-        ):
-            if not _SHA256.fullmatch(value):
-                raise ValueError(f"action tool {name} is invalid")
-        if not self.proof_floor.strip() or len(self.proof_floor) > 512:
-            raise ValueError("action tool proof floor is invalid")
-        if not callable(self.validate_request):
-            raise ValueError("action tool request validator is missing")
-        if self.effect_class == "read" and self.effect_verification is not None:
-            raise ValueError("a read tool cannot define effect verification")
+        engine().action_descriptor(self)
 
     def authority_payload(self) -> dict[str, JsonValue]:
         payload = self._manifest_payload()
@@ -129,15 +80,7 @@ class ActionToolCatalog:
     """Immutable per-turn allowlist; model output cannot add a capability."""
 
     def __init__(self, descriptors: tuple[ActionToolDescriptor, ...]) -> None:
-        if not descriptors or len(descriptors) > 64:
-            raise ValueError("action tool catalog must contain 1..64 tools")
-        names = [descriptor.operation for descriptor in descriptors]
-        if len(names) != len(set(names)):
-            raise ValueError("action tool catalog operations must be unique")
-        self._descriptors = tuple(sorted(descriptors, key=lambda item: item.operation))
-        self._by_operation = {
-            descriptor.operation: descriptor for descriptor in self._descriptors
-        }
+        self._descriptors, self._by_operation = engine().action_catalog(descriptors)
 
     @property
     def sha256(self) -> str:
@@ -160,15 +103,7 @@ class ActionToolCatalog:
         return {"catalog_sha256": canonical_sha256(descriptors), "descriptors": descriptors}
 
     def require(self, operation: str) -> ActionToolDescriptor:
-        try:
-            descriptor = self._by_operation[operation]
-        except KeyError as error:
-            raise ActionChainValidationError(
-                "model plan requested a tool outside the active catalog"
-            ) from error
-        if not descriptor.enabled:
-            raise ActionChainValidationError("model plan requested a disabled tool")
-        return descriptor
+        return engine().action_require(self, operation)
 
     def plan_capability_manifest_id(self, operation: str) -> str:
         """Bind a chosen descriptor and the complete active catalog into one ID."""
@@ -258,79 +193,13 @@ def validate_action_chain_requests(
 ) -> None:
     """Recheck exact request arguments at the durable admission boundary."""
 
-    for action in decision.actions:
-        descriptor = catalog.require(action.operation)
-        expected_kind = "read" if action.kind == "request_read" else "effect"
-        if descriptor.effect_class != expected_kind:
-            raise ActionChainValidationError(
-                "admitted request kind differs from the host tool descriptor"
-            )
-        _validate_request(action, descriptor, True)
-
-
-def _validate_request(
-    action: ProposedAction, descriptor: ActionToolDescriptor, admitted: bool,
-) -> None:
-    _reject_unsafe_plan_input(action.resource)
-    _reject_unsafe_plan_input(action.arguments)
-    try:
-        descriptor.validate_request(action.resource, action.arguments)
-    except Exception as error:
-        raise ActionChainValidationError(
-            "admitted request differs from the tool schema or resource scope"
-            if admitted else "model request differs from the admitted schema or resource scope"
-        ) from error
-    if descriptor.effect_class == "effect":
-        if descriptor.effect_verification is None:
-            raise ActionChainValidationError(
-                "effect tool lacks independent verification projection"
-            )
-        try:
-            descriptor.effect_verification.project_expected(action.resource, action.arguments)
-        except EffectVerificationError as error:
-            raise ActionChainValidationError(
-                "effect request cannot produce its expected proof"
-            ) from error
-
-
-def _validate_projection(value: JsonValue) -> None:
-    try:
-        EffectVerificationProjection.from_authority_payload(value)
-    except EffectVerificationError as error:
-        raise ActionChainValidationError("authority effect verification is invalid") from error
+    engine().chain_requests(decision, catalog)
 
 
 def _validate_authority_snapshot(
     snapshot: dict[str, JsonValue],
 ) -> tuple[dict[str, dict[str, Any]], str]:
     return engine().chain_authority(snapshot)
-
-
-def _reject_unsafe_plan_input(value: JsonValue) -> None:
-    validate_json_value(value)
-    if isinstance(value, str):
-        normalized = value.strip()
-        if (
-            "://" in normalized
-            or _URI_SCHEME.match(normalized)
-            or _EXECUTABLE_TEXT.search(normalized)
-        ):
-            raise ActionChainValidationError(
-                "model plan may not carry an external URI or executable instruction"
-            )
-        return
-    if isinstance(value, list):
-        for item in value:
-            _reject_unsafe_plan_input(item)
-        return
-    if isinstance(value, dict):
-        for key, item in value.items():
-            normalized = key.casefold().replace("-", "_")
-            if any(part in normalized for part in _FORBIDDEN_ARGUMENT_PARTS):
-                raise ActionChainValidationError(
-                    "model plan may not carry secrets or executable instructions"
-                )
-            _reject_unsafe_plan_input(item)
 
 
 __all__ = [

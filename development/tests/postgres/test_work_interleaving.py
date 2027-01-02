@@ -206,6 +206,35 @@ def test_private_tasks_keep_their_own_result_and_stop_target(delegated_engine):
     assert service.research_id(first) is None
 
 
+def test_owner_proof_checks_and_locks_both_live_rows_in_one_read(delegated_engine):
+    import sqlalchemy as sa
+    from eva.adapters.postgres.delegated_work import principal_bindings, principals
+
+    _, service, *_ = _private_work_fixture(delegated_engine, "work-proof-lock")
+    store = service.store
+    with delegated_engine.connect() as current, delegated_engine.connect() as other:
+        store._scope(current)
+        statements = []
+        sa.event.listen(current, "before_cursor_execute", lambda *args: statements.append(args[2]))
+        store._validate_owner_binding(current, **service._owner)
+        assert len(statements) == 1
+        locks = (
+            sa.select(principals.c.principal_id).where(
+                principals.c.principal_id == service.owner_principal_id).with_for_update(nowait=True),
+            sa.select(principal_bindings.c.principal_id).where(
+                principal_bindings.c.principal_binding_id == service.principal_binding_id).with_for_update(nowait=True),
+        )
+        for lock in locks:
+            store._scope(other)
+            with pytest.raises(sa.exc.OperationalError) as failure:
+                other.execute(lock)
+            assert getattr(failure.value.orig, "sqlstate", None) == "55P03"
+            other.rollback()
+        current.rollback()
+        store._scope(other)
+        assert all(other.scalar(lock) == service.owner_principal_id for lock in locks)
+
+
 def test_wall_follows_only_a_unique_current_owner_task_from_another_channel(delegated_engine):
     from types import SimpleNamespace
 

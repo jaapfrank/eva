@@ -86,6 +86,43 @@ test('the first native snapshot can warm but cannot start a call, hidden and bus
   assert.equal(calls,1);
 });
 
+test('only a real native activation can rewarm an idle local decoder within the worker lifetime',async()=>{
+  const posts=[], rt={ready:true,model:'gpt-realtime-2.1'};
+  const {window,document,advance}=standbyFixture(async(url,options)=>{
+    posts.push(options);
+    return {ok:true,json:async()=>({ok:true})};
+  });
+  const events={};
+  const addEventListener=(name,fn)=>{events[name]=fn;};
+  const orb={addEventListener,classList:{contains:()=>true,toggle(){}}};
+  document.getElementById=()=>orb;
+  document.addEventListener=addEventListener;
+  window.evaBindWallTalk({idle:()=>rt,toggle:()=>{}});
+  window.evaWallBoot(rt);
+  await new Promise(setImmediate);
+  advance(54000);
+  window.evaWallStandby(rt,true);
+  advance(7000);
+  window.evaWallBoot(rt);
+  window.evaWallInputState(rt,true);
+  events.visibilitychange();
+  assert.equal(posts.length,1);
+  events.pointerdown({button:0,isPrimary:true});
+  window.evaWallStandby(rt,true);
+  await new Promise(setImmediate);
+  assert.equal(posts.length,2);
+  advance(61000);
+  const mic=window.evaNativeMic;
+  delete window.evaNativeMic;
+  window.navigator={mediaDevices:{getUserMedia(){}}};
+  window.evaWallStandby(rt,true);
+  assert.equal(posts.length,2);
+  window.evaNativeMic=mic;
+  window.evaWallStandby(rt,true);
+  assert.equal(posts.length,3);
+  assert.ok(posts.every(req=>req.body===undefined));
+});
+
 test('the stage overlay shares an active wall session and does not reload on return',()=>{
   const {window,document}=standbyFixture(()=>assert.fail('standby'));
   let pushed=0, prevented=0;

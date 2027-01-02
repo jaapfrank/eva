@@ -51,16 +51,18 @@ def _wall_model(vosk, path: Path):
         return vosk.Model(str(base))
 
 
-def _load(path: Path, service) -> None:
-    global _model, _first_decoder, _loading, _failed, _last_use
-    # The first live speaker check should not have to load both ONNX models.
-    # This local preparation does not create a probe or retain any audio.
+def _prepare_speaker(service) -> None:
+    # Only load installed models. No probe, samples or speaker decision.
     try:
         from eva.application.holostage import HoloStageManager
 
         HoloStageManager(service._model_providers_dir()).biometrics.speaker.prepare_models()
     except Exception:
         pass
+
+
+def _load(path: Path) -> None:
+    global _model, _first_decoder, _loading, _failed, _last_use
     try:
         vosk = import_module("vosk")
         vosk.SetLogLevel(-1)
@@ -69,6 +71,7 @@ def _load(path: Path, service) -> None:
         with _LOCK:
             _loading = None
             _failed = path
+            _LOCK.notify_all()
         return
     # Construct one pristine decoder in the existing loader. No samples,
     # turn state or timer until an admitted packet claims it under the lock.
@@ -82,6 +85,7 @@ def _load(path: Path, service) -> None:
         del decoder
         _loading = None
         _last_use = time.monotonic()
+        _LOCK.notify_all()
         # The loading thread also retires the idle model. No permanent worker.
         while (remaining := 60 - (time.monotonic() - _last_use)) > 0:
             _LOCK.wait(remaining)
@@ -111,10 +115,16 @@ def warm(service) -> bool:
             return False
         _loading = path
         try:
-            threading.Thread(target=_load, args=(path, service), daemon=True, name="eva-wall-stt").start()
+            threading.Thread(target=_load, args=(path,), daemon=True, name="eva-wall-stt").start()
         except RuntimeError:
             _loading = None
             return False
+        # The first PCM packet needs Kaldi before the first speaker check.
+        # Start ONNX independently once per cold load, never once per packet.
+        try:
+            threading.Thread(target=_prepare_speaker, args=(service,), daemon=True, name="eva-wall-speaker").start()
+        except RuntimeError:
+            pass  # The normal speaker check can still load its own models.
         return True
 
 
@@ -185,9 +195,17 @@ def process(service, turns, turn_id, pcm, offset, final, on_active=None) -> str 
         data, quiet = native_text().pcm_task_chunk(pcm, offset)
         samples = len(data) // 2
         can_start = offset == 0 and warm(service)
+        opening = offset == 0 and samples >= 5120 and quiet < samples
         with _LOCK:
             clip = _clips.get(id(turns))
             if clip is None and can_start:
+                # The sender only sends each suffix once. Losing offset zero
+                # loses the whole local turn. Use at most the quiet frames
+                # still needed for a final, never wait on a completed clip.
+                if opening and not final and quiet < _QUIET and _loading is not None and len(_clips) < 2:
+                    _LOCK.wait_for(lambda: _loading is None, timeout=(_QUIET - quiet) / _RATE)
+                    if id(turns) in _clips:
+                        return None
                 clip = _start(service, turns, turn_id)
             if clip is not None:
                 if clip.busy or clip.turn_id != turn_id or clip.samples != offset:
@@ -199,7 +217,7 @@ def process(service, turns, turn_id, pcm, offset, final, on_active=None) -> str 
                 clip.quiet = clip.quiet + quiet if quiet == samples else quiet
         # The ordinary handoff still needs a muted reader when the decoder
         # is cold or occupied. Only a validated, voiced opening can request it.
-        if on_active and offset == 0 and samples >= 5120 and quiet < samples:
+        if on_active and opening:
             on_active()
         if clip is None:
             return None

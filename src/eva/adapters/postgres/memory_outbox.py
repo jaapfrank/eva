@@ -1250,46 +1250,7 @@ def _validate_retain_event_envelope(event: TimelineEvent) -> tuple[dict[str, obj
 def _validate_erased_queued_data(
     data: dict[str, object],
 ) -> tuple[str, str, str, str, MemoryAudience, str, str | None, str | None, datetime, dict[str, object]]:
-    proof, occurred, erased_at = engine().memory_source_erasure(data)
-    if "content_compaction" in data:
-        compacted = compacted_private_memory_source_from_data(
-            {key: value for key, value in data.items() if key != "content_erasure"}
-        )
-        return (
-            compacted.tenant_id,
-            compacted.installation_id,
-            compacted.document_id,
-            compacted.principal_id,
-            compacted.audience,
-            compacted.retention_mode,
-            compacted.content_compaction.content_sha256,
-            compacted.content_compaction.source_payload_sha256,
-            erased_at,
-            proof,
-        )
-    conversation_id = str(data["conversation_id"])
-    principal_id = str(data["principal_id"])
-    if "audience" in data:
-        audience = memory_audience_from_wire(data["audience"])
-    elif conversation_id.startswith("telegram:-"):
-        raise RuntimeError("erased group memory lacks its original audience")
-    else:
-        audience = MemoryAudience.private_person(principal_id=principal_id)
-    mode = str(data.get("retention_mode", "immediate"))
-    engine().memory_source_scope(data, audience, mode, occurred)
-    document_id = str(data["document_id"])
-    return (
-        str(data["tenant_id"]),
-        str(data["installation_id"]),
-        document_id,
-        principal_id,
-        audience,
-        mode,
-        None,
-        None,
-        erased_at,
-        proof,
-    )
+    return engine().people_memory_erased(data, False)
 
 
 def memory_retain_records(prefix: tuple[TimelineEvent, ...], queued_data: dict):

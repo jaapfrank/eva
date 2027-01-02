@@ -3,7 +3,10 @@ from __future__ import annotations
 import copy
 import hashlib
 import os
+import subprocess
+import sys
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -94,6 +97,22 @@ def test_model_attempt_is_restored_only_as_terminal_secretless_history() -> None
     assert restored["payload"]["response_sha256"] is None
     assert "legacy-secret" not in canonical_json_bytes(restored).decode("utf-8")
     assert restored["credential_grant_payload"]["secret_descriptor_id"].startswith("portable-restore-redacted:")
+
+
+def test_standalone_restore_decodes_model_history_without_eva_extensions() -> None:
+    script = """
+import json
+import sys
+sys.modules["eva_dialogue_rs"] = sys.modules["eva_text_rs"] = None
+from tools.portable_restore import decode_ambiguous_model_attempt
+from tools.postgres_portable_export import CANONICAL_EXPORT_SPECS
+row = decode_ambiguous_model_attempt(json.load(sys.stdin), table_specs=CANONICAL_EXPORT_SPECS)
+assert row["state"] == "ambiguous" and row["payload"]["response_sha256"] is None
+"""
+    subprocess.run(
+        [sys.executable, "-c", script], input=canonical_json_bytes(_record()),
+        cwd=Path(__file__).resolve().parents[3] / "src", check=True,
+    )
 
 
 def test_model_attempt_rejects_changed_redacted_grant() -> None:
