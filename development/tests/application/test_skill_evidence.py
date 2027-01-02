@@ -381,14 +381,26 @@ def test_private_storage_read_confirms_only_the_code_and_never_completes_the_tas
     assert not completed_tool_evidence([first, read])
 
 
-def test_inspection_is_scoped_to_one_adjacent_exact_read_and_never_bypasses_the_worker_gate():
+def test_inspection_is_scoped_to_one_adjacent_exact_read_and_never_bypasses_the_worker_gate(monkeypatch):
+    from eva.application import skill_evidence, skill_sources
     from eva.application.tool_followthrough import ToolReview
 
     first = durable_build("write", create(), READBACK_FAILED)
     read = durable_build("read", INSPECT, STORED)
     review = ToolReview(True)
     assert "action=inspect" in review.instructions(first, [first])[0]
+    decoded = []
+    original = skill_sources._request
+
+    def counted(call):
+        if call is read.call:
+            decoded.append(call)
+        return original(call)
+
+    monkeypatch.setattr(skill_sources, "_request", counted)
+    monkeypatch.setattr(skill_evidence, "_request", counted)
     assert review.allows([first], read.call)
+    assert decoded == [read.call]
     for other in (
         durable_build("read", INSPECT, STORED, nested=False),
         durable_build("read", INSPECT, STORED, connector="configured-catalog-" + "1" * 32),

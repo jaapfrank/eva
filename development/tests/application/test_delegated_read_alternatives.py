@@ -102,6 +102,28 @@ def test_no_access_or_rate_limit_bypass(status):
     assert alternative_read([denied], (INVENTORY,)) is None
 
 
+def test_read_fallback_keeps_the_exact_selector_and_canonical_call_id():
+    from eva.application.read_alternative import failed_state_target
+    from eva.contracts.canonical_json import canonical_sha256
+
+    error = failure(Call("first", API, GET))
+    selected = alternative_read([error], (INVENTORY,))
+    assert selected and selected.call_id == "eva_alt_" + canonical_sha256(
+        ["first", INVENTORY, selected.arguments])[:32]
+    assert failed_state_target(error) == ENTITY
+    for extra in ({"offset": False}, {"limit": True}, {"limit": 51}, {"extra": "ignored"}):
+        assert not failed_state_target(failure(Call("first", API, GET | extra)))
+    refused = Receipt(error.call, {"status": "verified", "result": {
+        "success": False, "http_status": 503, "request_sent": False}})
+    assert not failed_state_target(refused)
+    earlier = Receipt(Call("past", API, GET | {"response_pointer": ""}), {"status": "verified"})
+    inventory = failure(Call("inv", INVENTORY, selected.arguments), "home_assistant_inventory_read_error")
+    assert alternative_read([inventory], (API,)).arguments == GET
+    assert alternative_read([earlier, inventory], (API,)) is None
+    assert alternative_read([failure(Call("inv", INVENTORY, selected.arguments | {"offset": False}),
+                                     "home_assistant_inventory_read_error")], (API,)) is None
+
+
 def test_discovery_uses_host_binding_not_error_text_and_does_not_finish_task():
     connector = str(UUID(int=4))
     call = Call("first", "use_connector_tool", {"tool_id": "read", "arguments_json": "{}"})

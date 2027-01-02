@@ -150,6 +150,20 @@ def test_generic_field_learns_only_verified_route_then_reads_again(provider, tmp
     assert "Beta" in asyncio.run(facts._ranked(fact, t))[0]
 
 
+def test_one_fresh_witness_cannot_change_a_previously_verified_answer():
+    from hashlib import sha256
+
+    select = facts.native().public_fact_witnesses
+    old = ("Oefenstad", ["article"], 0.1)
+    new = ("Andere stad", ["data"], 0.2)
+    hint = {"proof": sha256(old[0].encode()).hexdigest()}
+    assert select("P36", hint, new, None) is None
+    assert select("P36", hint, None, old) == old[:2]
+    assert select("P36", hint, new, old) is None
+    assert select("P36", None, new, None) == new[:2]
+    assert select("P4242", None, new, None) is None
+
+
 def test_infobox_does_not_accept_ambiguous_values_or_page_prose():
     row = "<tr><th>Label</th><td><a>Test</a></td></tr>"
     frame = '<table class="infobox"><tbody>{}</tbody></table>'

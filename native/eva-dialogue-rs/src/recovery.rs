@@ -19,6 +19,10 @@ fn get<'p>(args: &Obj<'p>, field: &str) -> PyResult<Obj<'p>> {
 fn invalid_build_checks(py: Python<'_>, call: &Obj<'_>) -> PyResult<bool> {
     let api = py.import(API)?;
     let request = api.call_method1("_request", (call,))?;
+    invalid_checks(&api, &request)
+}
+
+pub(crate) fn invalid_checks(api: &Bound<'_, PyModule>, request: &Obj<'_>) -> PyResult<bool> {
     if request.is_none() || !request.get_item(0)?.eq(api.getattr("_BUILD")?)? {
         return Ok(false);
     }
@@ -36,6 +40,16 @@ pub(crate) fn skill_followup_allowed<'p>(
     call: &Obj<'p>,
     recovering: bool,
 ) -> PyResult<bool> {
+    followup(py, receipts, call, recovering, None)
+}
+
+pub(crate) fn followup<'p>(
+    py: Python<'p>,
+    receipts: &Obj<'p>,
+    call: &Obj<'p>,
+    recovering: bool,
+    decoded: Option<Obj<'p>>,
+) -> PyResult<bool> {
     let api = py.import(API)?;
     let attempts = PyList::empty(py);
     let state = api.call_method1("_pending", (receipts, &attempts))?;
@@ -47,7 +61,10 @@ pub(crate) fn skill_followup_allowed<'p>(
         }
     }
 
-    let request = api.call_method1("_request", (call,))?;
+    let request = match decoded {
+        Some(request) => request,
+        None => api.call_method1("_request", (call,))?,
+    };
     if !request.is_none() && !sources.call_method1("permits", (&request,))?.is_truthy()? {
         return Ok(false);
     }

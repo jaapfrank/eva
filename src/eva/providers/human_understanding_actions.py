@@ -10,7 +10,10 @@ from eva.application.background_execution import authorize_background_dispatch, 
 from eva.application.conversation import ConversationActionCall, ConversationActionReceipt, ConversationActionInputRejected, ConversationConflict, ConversationToolDescriptor
 from eva.application.guest_conversation import guest_turn
 from eva.application.preference_feedback import local_preference
-from eva.application.human_understanding import build_human_understanding_document, parse_human_understanding_record, MAX_LEARNING_RECORDS
+from eva.application.human_understanding import (
+    MAX_LEARNING_RECORDS, build_document_and_record, build_human_understanding_document,
+    parse_human_understanding_record,
+)
 from eva.application.memory import RecallCurrentFacts
 from eva.contracts.canonical_json import canonical_sha256
 
@@ -115,8 +118,7 @@ class HumanUnderstandingActions:
             raise ConversationActionInputRejected(("learning_record",),
                 prompt="Pas dit direct toe binnen de bedoelde situatie. Bewaar geen vaste persoonsvoorkeur.")
         try:
-            doc = build_human_understanding_document(turn, call.arguments, replay_version=replay_version)
-            record = parse_human_understanding_record(doc.content, evidence_ref=doc.evidence_ref)
+            doc, record = build_document_and_record(turn, call.arguments, replay_version=replay_version)
         except ValueError:
             raise ConversationActionInputRejected(("learning_record",),
                 prompt="Gebruik geldige voorlopige leerrecordvelden en de echte bronverwijzingen.") from None

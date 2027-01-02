@@ -227,6 +227,53 @@ def test_conditional_silence_preserves_available_tools_and_real_prohibitions(cha
         assert ToolReview.for_turn(explain, private=True).authorized((FIND, USE)) == (FIND,)
 
 
+def test_only_the_inactive_conditional_branch_can_be_ignored():
+    from eva.application.tool_followthrough import ToolReview
+
+    rights = (FIND, USE)
+    for text, expected in (
+        ("Één controle als de pomp draait, anders niets doen.", rights),
+        ("If active, inspect it; otherwise do nothing.", rights),
+        ("Één controle als de pomp draait, anders niets doen. Niets wijzigen.", (FIND,)),
+        ("Controleer de bron, anders niets doen.", (FIND,)),
+    ):
+        review = ToolReview.for_turn(replace(TASK, text=text), private=True)
+        assert review.authorized(rights) == expected
+
+
+def test_rejected_build_is_decoded_once_and_can_only_retry_once(monkeypatch):
+    from eva.application import skill_evidence, skill_sources
+    from eva.application.conversation import ConversationModelResult
+    from eva.application.tool_followthrough import ToolReview
+
+    name = "build_and_run_capability"
+    args = {"action": "create_or_update", "service_id": "", "capability_id": "test",
+            "params_json": '{"value":1}', "python_code": "def run_capability(ctx, params): return {}"}
+    first = Receipt(Call("first", name, args), {"status": "verified",
+        "result": {"ok": False, "status": "checks_required", "capability_id": "test", "retry_safe": True}})
+    candidate = Call("next", name, {**args, "python_code": args["python_code"] + "\n"})
+    review = ToolReview(True)
+    review.instructions(first, [first])
+    assert review.gap and review.gap.retry_safe
+    decoded = []
+    original = skill_sources._request
+
+    def counted(call):
+        if call is candidate:
+            decoded.append(call)
+        return original(call)
+
+    monkeypatch.setattr(skill_sources, "_request", counted)
+    monkeypatch.setattr(skill_evidence, "_request", counted)
+    assert not review.allows([first], candidate)
+    assert decoded == [candidate] and review.retry_source()
+    assert not review.allows([first], candidate)
+    assert decoded == [candidate, candidate] and not review.retry_source()
+    result = review.unconfirmed(ConversationModelResult(None, "fixture", candidate))
+    assert result.action_call is None and result.text_phase is None
+    assert "geen betrouwbare uitkomst" in result.text
+
+
 def test_explanation_stays_read_only_even_during_reconsideration():
     task = replace(TASK, text="Kan je de pomp bedienen? Niets doen, alleen uitleggen.")
     actions = Meter()

@@ -1,13 +1,15 @@
 //! Validate every revision and predecessor before projecting a single head.
 use super::*;
+use pyo3::types::PyBytes;
 
 const PREFIX:&str = "human-understanding:";
+const CONTENT: &str = "Eva human understanding v1\n";
 const RECORD:&[&str] = &["kind","interpretation","uncertainty_reason","review_at","outcome",
     "previous_source_ref","previous_evidence_ref","version","source_text_sha256","recorded_at"];
 
 pub(super) fn register(m:&Bound<'_,PyModule>) -> PyResult<()> {
     expose!(m, learning_feedback, learning_reference, learning_timestamp, learning_record,
-        learning_context, learning_entry, current_learning_chain);
+        learning_encode, learning_parse, learning_document_id, learning_context, learning_entry, current_learning_chain);
     Ok(())
 }
 
@@ -115,6 +117,55 @@ fn learning_record<'p>(p:&Obj<'p>) -> PyResult<Obj<'p>> {
     p.call_method0("copy")
 }
 
+// A single canonical encoding is both the stored wire payload and the exact
+// input to the evidence hash. The enclosing document has a separate identity.
+fn record_bytes<'p>(record: &Obj<'p>) -> PyResult<(Bound<'p, PyBytes>, String)> {
+    let py = record.py();
+    let bytes = py.import("eva.contracts.canonical_json")?
+        .call_method1("canonical_json_bytes", (record,))?.cast_into::<PyBytes>()?;
+    let hash = py.import("hashlib")?.call_method1("sha256", (&bytes,))?.call_method0("hexdigest")?;
+    Ok((bytes, format!("{PREFIX}{hash}")))
+}
+
+#[pyfunction]
+fn learning_encode<'p>(payload: &Obj<'p>) -> PyResult<(Obj<'p>, String, String)> {
+    let record = learning_record(payload)?;
+    let (bytes, evidence) = record_bytes(&record)?;
+    let text = bytes.call_method0("decode")?.extract::<String>()?;
+    Ok((record, format!("{CONTENT}{text}"), evidence))
+}
+
+#[pyfunction]
+pub(crate) fn learning_parse<'p>(content: &Obj<'p>, evidence: &Obj<'p>) -> PyResult<Obj<'p>> {
+    let py = content.py();
+    let raw = content.extract::<&str>().ok()
+        .filter(|text| text.len() <= 16384 && learning_reference(evidence))
+        .and_then(|text| text.strip_prefix(CONTENT))
+        .ok_or_else(|| PyValueError::new_err("learning source envelope differs"))?;
+    let json = py.import("json")?;
+    let record = match json.call_method1("loads", (raw,)).and_then(|payload| learning_record(&payload)) {
+        Err(err) if err.is_instance_of::<PyTypeError>(py) || err.matches(py, json.getattr("JSONDecodeError")?)? => {
+            return Err(PyValueError::new_err("learning source JSON differs"));
+        }
+        other => other?,
+    };
+    let (bytes, expected) = record_bytes(&record)?;
+    require(raw.as_bytes() == bytes.as_bytes() && evidence.eq(&expected)?,
+        "learning source bytes or evidence hash differ")?;
+    Ok(record)
+}
+
+#[pyfunction]
+pub(crate) fn learning_document_id(
+    tenant_id: &Obj<'_>, installation_id: &Obj<'_>, principal_id: &Obj<'_>,
+    conversation_id: &Obj<'_>, source_ref: &Obj<'_>, evidence_ref: &Obj<'_>,
+) -> PyResult<String> {
+    let key = PyList::new(tenant_id.py(), [
+        tenant_id, installation_id, principal_id, conversation_id, source_ref, evidence_ref,
+    ])?;
+    Ok(format!("{PREFIX}{}", digest(key.as_any())?))
+}
+
 fn validate<'p>(context:&Obj<'p>, source:&Obj<'p>, evidence:&Obj<'p>, maximum:usize) -> PyResult<Obj<'p>> {
     require(fields(context,&["contract","records"])? && context.get_item("contract")?.eq("EvaHumanUnderstandingContext/v1")?,
         "learning context differs")?;
@@ -129,7 +180,7 @@ fn validate<'p>(context:&Obj<'p>, source:&Obj<'p>, evidence:&Obj<'p>, maximum:us
         let r=learning_record(&item.get_item("record")?)?;
         let src=item.get_item("source_ref")?;
         let ev=item.get_item("evidence_ref")?;
-        let expected=format!("{PREFIX}{}",digest(&r)?);
+        let (_, expected) = record_bytes(&r)?;
         require(!string(&src).trim().is_empty() && src.len()?<=1024 && ev.eq(&expected)?
             && seen.insert((string(&src),expected)),"learning context chain differs")?;
         if let Some(next)=child {

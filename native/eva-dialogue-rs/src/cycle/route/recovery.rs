@@ -133,10 +133,9 @@ impl<'py> Cycle<'py> {
                 return Ok(Recovery::Action(RecoveryKind::Read, action));
             }
         }
-        let reads = self.py.import("eva.application.read_alternative")?;
-        let mut call = reads.call_method1("alternative_read", (&self.receipts, &self.names))?;
+        let mut call = crate::evidence::alternative_read(self.receipts.as_any(), &self.names)?;
         if call.is_none() {
-            call = reads.call_method1("verification_read", (&self.turn, &self.receipts, &self.names))?;
+            call = crate::evidence::verification_read(&self.turn, self.receipts.as_any(), &self.names)?;
         }
         Ok(if call.is_none() { Recovery::None } else { Recovery::Action(RecoveryKind::Read, call) })
     }

@@ -49,17 +49,6 @@ _ELSE = re.compile(r"\b(?:anders|zo niet|otherwise)[,:\s]+$", re.I)
 _CONDITION = re.compile(r"\b(?:als|indien|zodra|wanneer|alleen bij|if|when)\b", re.I)
 
 
-def _explanation_only(text: str) -> bool:
-    """Do not turn the inactive branch of a condition into a global prohibition."""
-    for match in _EXPLAIN.finditer(text):
-        before = text[:match.start()]
-        if (match[0].casefold() in {"niets doen", "niks doen", "do nothing"}
-                and _ELSE.search(before) and _CONDITION.search(before)):
-            continue
-        return True
-    return False
-
-
 @contextmanager
 def _hold_draft(sink_var, parts_var, *, denials, promises, after_read, changes):
     """Keep a possible access denial or bare work claim private until review."""
@@ -147,7 +136,7 @@ class ToolReview:
         from eva.application.direct_contact import after_unbound_turn
         check = active and (voice is None or (
             voice.request_identity is None and not voice.active_work and not voice.known_results))
-        explain = active and _explanation_only(turn.text)
+        explain = active and engine().tool_explanation_only(turn.text)
         # Reuse the private-turn review for an admitted voice request. Identity
         # challenges and in-flight work must not initiate fresh actions.
         return cls(check, explain and check, check_changes=check,
@@ -195,55 +184,13 @@ class ToolReview:
                 and result.get("capabilities") == [] and result.get("count") == 0)
 
     def allows(self, receipts, call) -> bool:
-        if self.reconsider_lookup and self.empty_lookup:
-            return (call.name == "build_and_run_capability"
-                    and call.arguments.get("action") in ("create_or_update", "run")
-                    and not call.arguments.get("service_id"))
-        if self.gap is None and (not self.enabled or not receipts or call.name not in (
-                "build_and_run_capability", "use_connector_tool")):
-            return True
-        from eva.application.skill_evidence import invalid_build_checks, skill_followup_allowed
-        from eva.application.skill_sources import calculation_target
-        target = calculation_target(call)
-        if self.pending_calculation and target and self.pending_calculation != target:
-            return False
-        waiting = self.gap and self.gap.reason == "public_current_required"
-        allowed = skill_followup_allowed(receipts, call, recovering=bool(
-            self.reconsidered and self.gap and not waiting))
-        if (not allowed and self.enabled and not self.explain and not self.pending_calculation
-                and self.gap and self.gap.reason == "uncertain_effect"):
-            from eva.application.skill_evidence import storage_inspection
-            return storage_inspection(receipts, call)
-        if (not allowed and self.enabled and not self.block_retry and self.gap and self.gap.retry_safe
-                and self.gap.reason in ("fixture_input", "fixture_output", "fixture_both", "checks_required")
-                and not self.reconsidered and invalid_build_checks(call)):
-            self.rejected_checks = True
-        if not allowed and target and (not self.gap or self.gap.reason == "public_schema_changed"):
-            self.pending_calculation = target
-            self.rejected_at = len(receipts)
-        return allowed
+        return engine().tool_allows(self, receipts, call)
 
-    def retry_source(self):
-        if self.rejected_checks and not self.reconsidered:
-            self.reconsidered = True
-            return True
-        if self.source_retry or not self.pending_calculation or (self.gap and not self.gap.retry_safe):
-            return False
-        self.source_retry = True
-        return True
+    def retry_source(self) -> bool:
+        return engine().tool_retry_source(self)
 
     def unconfirmed(self, draft):
-        if self.storage_notice:
-            text = self.storage_notice
-        elif self.pending_calculation or self.gap and self.gap.reason.startswith("public_"):
-            text = "Ik heb nog geen betrouwbare actuele waarde voor deze berekening."
-        elif self.gap is not None and self.gap.retry_safe:
-            text = ("De berekening heeft de controle voor je opdracht nog niet doorstaan. "
-                    "Ik heb geen betrouwbare uitkomst voor deze invoer.")
-        else:
-            text = ("Ik heb geen bevestiging van de uitvoering. "
-                    "Ik heb de handeling niet opnieuw gestart.")
-        return replace(draft, text=text, action_call=None, text_phase=None)
+        return engine().tool_unconfirmed(self, draft)
 
     def instructions(self, completed, receipts) -> tuple[str, ...]:
         self.gap = None
@@ -325,13 +272,7 @@ class ToolReview:
         return engine().tool_retry(self, names)
 
     def unavailable(self, draft):
-        if self.change_claim:
-            return replace(draft, text="Ik heb alleen gekeken. Ik heb niets gewijzigd." if self.read_context
-                           else "Ik heb nog niets gewijzigd.")
-        if not self.promised:
-            return draft
-        return replace(draft, text="Ik heb het alleen nagekeken en geen vervolgtaak gestart."
-                       if self.read_context else "Ik heb voor dit bericht geen opdracht gestart.")
+        return engine().tool_unavailable(self, draft)
 
     def assess(self, draft: ConversationModelResult, completed, receipts, available, *,
                published: int) -> ConversationModelResult | None:

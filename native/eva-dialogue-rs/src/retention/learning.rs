@@ -1,10 +1,9 @@
 //! Learning revisions are validated against one open, read-only snapshot.
 //! A newer invalid or erased revision blocks fallback to the old interpretation.
 use super::*;
-use crate::continuity_rules::{learning_limit, learning_reference};
+use crate::continuity_rules::{learning_document_id, learning_limit, learning_parse, learning_reference};
 use pyo3::types::{PyList, PyTuple};
 use std::collections::{BTreeSet, HashMap, HashSet};
-const HUMAN: &str = "eva.application.human_understanding";
 const PEOPLE: &str = "eva.adapters.postgres.people_memory_overview";
 type Ref = (String, String, String);
 type Edges = HashMap<Ref, Option<BTreeSet<(String, String)>>>;
@@ -14,12 +13,6 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(retention_successors, m)?)?;
     m.add_function(wrap_pyfunction!(retention_learning, m)?)?;
     m.add_function(wrap_pyfunction!(retention_references, m)?)
-}
-
-fn parse<'p>(py: Python<'p>, text: &Obj<'p>, evidence: &Obj<'p>) -> PyResult<Obj<'p>> {
-    let kwargs = PyDict::new(py);
-    kwargs.set_item("evidence_ref", evidence)?;
-    py.import(HUMAN)?.call_method("parse_human_understanding_record", (text,), Some(&kwargs))
 }
 
 #[pyfunction]
@@ -44,7 +37,7 @@ fn retention_successors<'p>(py: Python<'p>, rows: &Obj<'p>) -> PyResult<Bound<'p
         let link = if row.getattr("event_type")?.eq("HUMAN_UNDERSTANDING_ADMITTED")? {
             value.clone()
         } else {
-            match parse(py, &get(&value, "content")?, &ev) {
+            match learning_parse(&get(&value, "content")?, &ev) {
                 Ok(record) => record,
                 Err(err) if err.is_instance_of::<pyo3::exceptions::PyValueError>(py) => continue,
                 Err(err) => return Err(err),
@@ -128,23 +121,15 @@ impl<'p> Snapshot<'_, 'p> {
                 return Ok(None);
             }
             let doc = found.get_item(0)?;
-            let args = PyDict::new(py);
-            for k in [
-                "tenant_id",
-                "installation_id",
-                "principal_id",
-                "conversation_id",
-                "source_ref",
-                "evidence_ref",
-            ] {
-                args.set_item(k, doc.getattr(k)?)?;
-            }
-            let parsed =
-                parse(py, &doc.getattr("content")?, &doc.getattr("evidence_ref")?).and_then(|record| {
-                    let id =
-                        py.import(HUMAN)?.call_method("human_understanding_document_id", (), Some(&args))?;
-                    Ok((record, id))
-                });
+            let evidence = doc.getattr("evidence_ref")?;
+            let parsed = learning_parse(&doc.getattr("content")?, &evidence).and_then(|record| {
+                let id = learning_document_id(
+                    &doc.getattr("tenant_id")?, &doc.getattr("installation_id")?,
+                    &doc.getattr("principal_id")?, &doc.getattr("conversation_id")?,
+                    &doc.getattr("source_ref")?, &evidence,
+                )?;
+                Ok((record, id))
+            });
             let (record, id) = match parsed {
                 Ok(value) => value,
                 Err(err) if err.is_instance_of::<pyo3::exceptions::PyValueError>(py) => return Ok(None),
