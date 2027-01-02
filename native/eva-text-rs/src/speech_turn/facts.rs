@@ -176,7 +176,7 @@ pub(crate) enum RoomRequest {
     Quantity(bool),
 }
 
-type RoomSubject = (String, bool);
+pub(super) type RoomSubject = (String, bool);
 
 impl RoomRequest {
     pub(crate) fn resolve(self, previous: Option<RoomSubject>) -> Option<RoomSubject> {
@@ -234,15 +234,25 @@ fn room_read_subject(text: &str, previous: Option<RoomSubject>) -> Option<RoomSu
 #[pyfunction]
 fn room_read_explicit(text: &str, previous: Option<RoomSubject>) -> Option<String> {
     let update = room_request(text)?;
-    if matches!(update, RoomRequest::Complete(..)) {
-        return None;
+    spoken_room(update, previous)?.1
+}
+
+// Resolve a spoken update once, keeping the projected question and the
+// subject that may later be confirmed by actual playback together.
+pub(super) fn spoken_room(
+    update: RoomRequest, previous: Option<RoomSubject>,
+) -> Option<(RoomSubject, Option<String>)> {
+    let complete = matches!(update, RoomRequest::Complete(..));
+    let subject = session_subject(update, previous)?;
+    if complete {
+        return Some((subject, None));
     }
-    let (room, humidity) = session_subject(update, previous)?;
-    let quantity = if humidity { "luchtvochtigheid" } else { "temperatuur" };
-    let question = format!("Wat is de {quantity} in de {room}?");
+    let quantity = if subject.1 { "luchtvochtigheid" } else { "temperatuur" };
+    let question = format!("Wat is de {quantity} in de {}?", subject.0);
     // The full question will travel through the ordinary indoor read plan.
     let parsed = voice_room(&question.to_lowercase())?;
-    (question.chars().count() <= 240 && parsed.0 == room && parsed.1.is_some() == humidity).then_some(question)
+    (question.chars().count() <= 240 && parsed.0 == subject.0 && parsed.1.is_some() == subject.1)
+        .then_some((subject, Some(question)))
 }
 
 pub(crate) fn room_request(text: &str) -> Option<RoomRequest> {

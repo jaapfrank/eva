@@ -8,7 +8,7 @@ const src = fs.readFileSync(path.resolve(__dirname,
   '../../../src/eva/adapters/api/dashboard_static/eva-voice.js'), 'utf8');
 const tick = () => new Promise(resolve=>setImmediate(resolve));
 
-function wall(mode, schedule=setTimeout, delayedTrack=false, turnReply={}, receiver) {
+function wall(mode, schedule=setTimeout, delayedTrack=false, turnReply={}, receiver, frameMs) {
   const calls=[], signals=[], errors=[], chunks=[], urls=[], audio=[];
   const now={ms:0};
   let output, opened, controller, releaseHeaders;
@@ -57,13 +57,14 @@ function wall(mode, schedule=setTimeout, delayedTrack=false, turnReply={}, recei
     if (mode==='old' || mode==='unsupported') return Response.json({turn_id:body.speech_for,wav:'UklG'});
     if (mode==='delayed') await new Promise(resolve=>releaseHeaders=resolve);
     return new Response(new ReadableStream({start(c){controller=c;}}),
-      {headers:{'content-type':'application/x-ndjson; charset=UTF-8'}});
+      {headers:{'content-type':'application/x-ndjson; charset=UTF-8',
+        ...(frameMs ? {'X-Eva-PCM-Frame-Ms':frameMs} : {})}});
   }
   const window={EvaDisplayNative:{},MediaSource,document:{
     getElementById:id=>id==='wall-rt-audio' ? element : null
   }};
   const queued=[];
-  const clock={currentTime:1,
+  const clock={currentTime:1,sampleRate:48000,
     createBuffer(_,len,rate){return {duration:len/rate,getChannelData:()=>new Float32Array(len)};},
     createBufferSource(){return {connect(){},disconnect(){},stop(){this.stopped=true;},
       start(when){this.when=when;queued.push(this);}};}
@@ -250,13 +251,36 @@ test('native speaker drains scheduled PCM once, after duplicate empty finals',as
   assert.equal(w.pc.evaDelivery.played_replies,0);
   assert.equal(w.audio.length,0);
   for(const [i,n] of w.queued.entries()) {
-    assert.ok(Math.abs(n.when-(1.085+i*0.08))<1e-6);
+    assert.ok(Math.abs(n.when-(1+128/48000+i*0.08))<1e-6);
     n.onended();
   }
   await tick();
   assert.equal(w.pc.evaDelivery.played_replies,1);
   assert.equal(w.pc.evaTiming.playback_code,5);
   assert.equal(w.calls.length,2);
+});
+
+for (const [header,ms,count,delay] of [
+  [undefined,80,1,85], ['bogus',80,1,85], ['40',20,1,45], ['40',40,1,45],
+  ['40',40,2,5], [undefined,80,2,5], ['40',40,3,128/48],
+]) test('PCM lead accounts for the received opening only: '+[header,ms,count],async t=>{
+  const w=wall('pcm',setTimeout,false,{},null,header);
+  t.after(()=>w.pc.evaCloseCore());
+  await tick();
+  const block=record({pcm24:Buffer.alloc(ms*48,1).toString('base64')});
+  w.send(block.repeat(count));
+  await tick();
+  assert.equal(w.queued.length,count);
+  assert.ok(Math.abs(w.queued[0].when-1-delay/1000)<1e-6);
+  w.send(block+record({done:true}));
+  await tick();
+  assert.equal(w.queued.length,count+1);
+  for (const [i,n] of w.queued.entries()) {
+    assert.ok(Math.abs(n.when-w.queued[0].when-ms*i/1000)<1e-6);
+    n.onended();
+  }
+  await tick();
+  assert.equal(w.pc.evaDelivery.played_replies,1);
 });
 
 test('core audio plays before the first incoming track, once, and measures rendered samples',async t=>{

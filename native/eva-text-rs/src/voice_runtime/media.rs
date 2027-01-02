@@ -3,11 +3,13 @@
 use super::*;
 use pyo3::exceptions::PyValueError;
 use pyo3::types::{PyList, PyString};
+use unicode_normalization::UnicodeNormalization;
 use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
 
 type Obj<'p> = Bound<'p, PyAny>;
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<DisplayTranscript>()?;
     m.add_function(wrap_pyfunction!(media_transport_state, m)?)?;
     m.add_function(wrap_pyfunction!(media_fidelity, m)?)?;
     m.add_function(wrap_pyfunction!(media_farewell, m)?)?;
@@ -15,6 +17,54 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(media_input_event, m)?)?;
     m.add_function(wrap_pyfunction!(media_input_flush, m)?)?;
     m.add_function(wrap_pyfunction!(media_voice_surface, m)?)
+}
+
+// Unlike the diagnostic word comparison, this gates actual playback. Keep
+// numbers, punctuation and word boundaries, even across transcript deltas.
+fn literal(raw: &str) -> String {
+    let text: String = raw.nfc().map(|ch| match ch {
+        '‘' | '’' => '\'',
+        '“' | '”' => '"',
+        '\u{1c}'..='\u{1f}' => ' ',
+        _ => ch,
+    }).collect();
+    let lower = text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    let value = lower.trim_end_matches(['.', '!', '?', '…']);
+    re!(r"([0-9]) %([ .,!?;:]|$)").replace_all(value, "${1}%${2}").into_owned()
+}
+
+#[pyclass(module = "eva_text_rs")]
+struct DisplayTranscript {
+    expected: String,
+    instruction: String,
+    received: String,
+}
+
+#[pymethods]
+impl DisplayTranscript {
+    #[new]
+    fn new(text: &str, instruction: &str) -> PyResult<Self> {
+        let expected = literal(text);
+        if expected.is_empty() {
+            return Err(PyValueError::new_err("invalid input"));
+        }
+        Ok(Self { expected, instruction: literal(instruction), received: String::new() })
+    }
+
+    fn push(&mut self, fragment: &str) -> PyResult<Option<bool>> {
+        if self.received.len() + fragment.len() > 131_072 {
+            return Err(PyValueError::new_err("transcript limit"));
+        }
+        self.received.push_str(fragment);
+        let prefix = literal(&self.received);
+        Ok(self.expected.starts_with(&prefix).then(|| {
+            !prefix.is_empty() && !self.instruction.starts_with(&prefix)
+        }))
+    }
+
+    fn complete(&self, transcript: &str) -> bool {
+        literal(&self.received) == self.expected && literal(transcript) == self.expected
+    }
 }
 
 #[pyfunction]

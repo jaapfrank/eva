@@ -163,6 +163,20 @@ def test_spoken_instruction_cannot_open_the_audio_gate(script, fragments):
     asyncio.run(check())
 
 
+def test_native_script_preserves_words_and_punctuation_across_packets():
+    from eva.voice_service.pcm import _native
+
+    guard = _native().DisplayTranscript("Café ‘Test’ 42% vol.", "Spreek exact uit")
+    assert guard.push("Cafe\u0301 'Test' 4")
+    assert guard.push("2 % vol")
+    assert guard.complete("Café ‘Test’ 42% vol!")
+    assert not guard.complete("Café Test 42% vol!")
+    assert not guard.complete("Café ‘Test’ 42,1% vol!")
+    assert guard.push(" extra") is None
+    with pytest.raises(ValueError):
+        _native().DisplayTranscript("…", "Spreek exact uit")
+
+
 def test_short_script_matching_instruction_prefix_is_released_only_at_completion():
     async def check():
         matched = asyncio.Event()

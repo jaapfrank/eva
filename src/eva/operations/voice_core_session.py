@@ -21,17 +21,11 @@ from eva.operations.spoken_fact_request import FactRequest, wall_followup
 
 def live_choice(state: Mapping[str, Any]) -> dict[str, Any]:
     """Resolve the same persisted model and voice for every live microphone."""
-    from eva.operations.appliance_realtime_voice import REALTIME_MODEL_CATALOG, VALID_REALTIME_MODELS
+    from eva.application.task_runtime import engine
+    from eva.operations.appliance_realtime_voice import VALID_REALTIME_MODELS
 
     config = state.get("realtime_voice")
-    current = config if isinstance(config, Mapping) else {}
-    model = str(current.get("model"))
-    spec = VALID_REALTIME_MODELS.get("gemini-live-1" if model == "gemini-3.8-live" else model) or REALTIME_MODEL_CATALOG[0]
-    voice = current.get("voice")
-    if voice not in spec["voices"]:
-        voice = spec["default_voice"]
-    return {"model": spec["model_id"], "voice": voice, "voices": list(spec["voices"]),
-            "transport": spec["transport"], "models": list(REALTIME_MODEL_CATALOG)}
+    return engine().live_voice_choice(dict(config) if isinstance(config, Mapping) else {}, VALID_REALTIME_MODELS)
 
 
 def direct_openai_key(value: str | None) -> str:
@@ -194,7 +188,7 @@ class _ReaderVoice(NamedTuple):
 
 
 class _TaskReference(NamedTuple):
-    token: str
+    token: str | None  # Only a local lookup carries a token. Core owns its own history.
     speaker: str
     source: str
     until: float
@@ -228,6 +222,7 @@ class CoreTurns:
         self.last_clip: tuple[bytes, float, tuple[str, ...], tuple[str, ...] | None] | None = None
         self.last_public: tuple[FactRequest, float] | None = None
         self.task_enabled = False
+        self.task_playback_proof = False
         self.private_task = False
         self.task_match: tuple[str, str, float] | None = None
         self.task_ref: _TaskReference | None = None
@@ -258,8 +253,9 @@ class CoreTurns:
                     and time.monotonic() < room.until and native_text().room_read_request(words)):
                 self.room_ref = room._replace(delivered=False)
             if (previous and previous.delivered and time.monotonic() < previous.until
-                    and native_text().previous_task_status(words)):
-                # Only this final input may consume the opaque reference.
+                    and (previous.source == played_turn_id if self.task_playback_proof
+                         else native_text().previous_task_status(words))):
+                # The router resolves the fresh, speaker-bound utterance later.
                 self.task_ref = previous._replace(delivered=False)
 
     def _admit_locked(self, turn_id: str) -> None:
@@ -605,7 +601,8 @@ def submit_voice_turn(service, payload: Mapping[str, Any]) -> dict[str, Any]:
         _CURRENT_CODEX_VOICE_CALL.reset(context)
         with turns.lock:
             if turns.current == turn_id:
-                turns.task_ref = None
+                if turns.task_ref and turns.task_ref.source != turn_id:
+                    turns.task_ref = None
                 if turns.room_ref and turns.room_ref.source != turn_id:
                     turns.room_ref = None
 
@@ -765,6 +762,8 @@ def negotiate_voice(service, payload: Mapping[str, Any]) -> tuple[bool, dict[str
                 if payload.get("display_pcm") is True:
                     turns.server_pcm = True
                     response["display_pcm"] = True
+                    if payload.get("task_playback_proof") is True:
+                        turns.task_playback_proof = response["task_playback_proof"] = True
                     response["task_status_pattern"] = native_text().task_status_pattern()
                     if task_audio:
                         turns.task_enabled = True

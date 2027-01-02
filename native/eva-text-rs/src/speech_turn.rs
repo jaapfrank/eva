@@ -206,6 +206,66 @@ fn voice_kind(status: &str, ambiguous: bool, identified: bool) -> u8 {
     }
 }
 
+// CoreTurns.admit consumes the playback proof and hands only that turn's
+// reference to the host with delivered reset. Check it again after speaker
+// verification, which can finish after the deadline or on another voice.
+fn attached(reference: &Bound<'_, PyAny>, speaker: &str, now: f64) -> PyResult<bool> {
+    if reference.is_none() || reference.getattr("speaker")?.ne(speaker)?
+        || reference.getattr("delivered")?.extract::<bool>()?
+        || !valid_id(reference.getattr("source")?.extract()?, false)
+    {
+        return Ok(false);
+    }
+    let until = reference.getattr("until")?.extract::<f64>()?;
+    Ok(now.is_finite() && until.is_finite() && now < until)
+}
+
+type PrivateRoute = (&'static str, Option<facts::RoomSubject>, Option<String>);
+
+// Called only for a rechecked owner on a bound microphone. The prompt
+// frame may invalidate continuity, but never supplies speaker authority.
+// The task token, the reply and the PCM data stay in the host.
+#[pyfunction]
+fn voice_private_route(
+    heard: &str,
+    prompt: &str,
+    speaker: &str,
+    room: &Bound<'_, PyAny>,
+    task: &Bound<'_, PyAny>,
+    now: f64,
+) -> PyResult<PrivateRoute> {
+    const UNBOUND: PrivateRoute = ("unbound", None, None);
+    let status = task_status_request(heard);
+    let measurement = if status.is_none() { room_request(heard) } else { None };
+    if status.is_none() && measurement.is_none() {
+        return Ok(("home", None, None));
+    }
+    let direct = room.py().import("eva.application.direct_contact")?;
+    let words = direct.call_method1("split_device", (prompt,))?.get_item(1)?;
+    let label = direct.getattr("_SPEAKER")?.call_method1("match", (&words,))?;
+    if speaker.is_empty() || label.is_none()
+        || words.extract::<&str>()?.strip_prefix(label.get_item(0)?.extract::<&str>()?) != Some(heard)
+    {
+        return Ok(UNBOUND);
+    }
+    if let Some((previous, _)) = status {
+        if !previous || task.is_none() {
+            return Ok(("core", None, None));
+        }
+        return Ok(if attached(task, speaker, now)? { ("task", None, None) } else { UNBOUND });
+    }
+    let previous = if attached(room, speaker, now)?
+        && (1..=6).contains(&room.getattr("depth")?.extract::<usize>()?) {
+        Some(room.getattr("subject")?.extract::<facts::RoomSubject>()?)
+    } else {
+        None
+    };
+    Ok(match measurement.and_then(|request| facts::spoken_room(request, previous)) {
+        Some((subject, explicit)) => ("room", Some(subject), explicit),
+        None => UNBOUND,
+    })
+}
+
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<VoiceInputs>()?;
     m.add_class::<VoiceSampleGate>()?;
@@ -213,6 +273,7 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(voice_input_valid, m)?)?;
     m.add_function(wrap_pyfunction!(voice_binding_barrier, m)?)?;
     m.add_function(wrap_pyfunction!(voice_kind, m)?)?;
+    m.add_function(wrap_pyfunction!(voice_private_route, m)?)?;
     facts::register(m)?;
     context::register(m)
 }

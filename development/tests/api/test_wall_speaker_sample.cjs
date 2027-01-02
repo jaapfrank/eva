@@ -383,6 +383,24 @@ test('a late local result cannot submit the next microphone window', async () =>
   f.mon.stop();
 });
 
+for (const replaced of [false,true]) test('words after a handoff verify only the sealed microphone window, replaced='+replaced,async t=>{
+  const f=monitor(undefined,{native:true,speakerTurn:()=> 'session:one'});
+  t.after(()=>f.mon.stop());
+  f.event({type:'turn.created',turn:{role:'user',id:'one'}});
+  f.feed(44);
+  f.pc.evaHoldSpeaker('one');
+  f.event({type:'input_transcript.added',turn_id:'one',delta:'[stilte]'});
+  assert.equal(f.requests.length,0);
+  if (replaced) { f.mon.finishTurn(); f.feed(40); }
+  f.event({type:'input_transcript.added',turn_id:'one',delta:'Een vraag'});
+  await f.mon.getPendingPromise();
+  assert.equal(f.requests.length,replaced?0:1);
+  if (!replaced) assert.equal(f.requests[0].speaker_turn,'session:one');
+  f.event({type:'turn.done',turn:{role:'user',id:'one',transcript:'Een vraag'}});
+  await f.mon.getPendingPromise();
+  assert.equal(f.requests.length,replaced?0:1);
+});
+
 test('a handoff with words starts one speaker check before the final transcript', async () => {
   const f=monitor(undefined,{native:true,speakerTurn:()=> 'session:one'});
   f.event({type:'turn.created',turn:{role:'user',id:'one'}});

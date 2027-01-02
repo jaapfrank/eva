@@ -9,7 +9,7 @@ def _native():
     module = import_module("eva_text_rs")
     if getattr(module, "SPEECH_PCM_VERSION", None) != 1 or not all(
         callable(getattr(module, symbol, None))
-        for symbol in ("PcmPacketizer", "DisplaySpeechWindow", "clean_text_for_tts")
+        for symbol in ("PcmPacketizer", "DisplaySpeechWindow", "DisplayTranscript", "clean_text_for_tts")
     ):
         raise ImportError("Install the matching Eva PCM runtime")
     return module
