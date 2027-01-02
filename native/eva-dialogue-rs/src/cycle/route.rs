@@ -101,7 +101,10 @@ impl<'py> Cycle<'py> {
             self.ports.getattr("runtime")?.getattr("_model")?
         };
         let changed = !guidance.is_truthy()? && eligible && !model.is(&contact);
-        let promote_memory = !use_contact && !self.memory.is_none() && self.deferred()?;
+        // A change of model after discovery or a tool is not a request for
+        // history. Explicit searches still run through Cycle::lookup.
+        let promote_memory = !use_contact && !self.model_selected_memory
+            && !self.memory.is_none() && self.deferred()?;
         Ok(Decision { model, prior, advice, measurement, effort, contact: use_contact, promote_memory, changed, repairing })
     }
 
@@ -140,7 +143,6 @@ impl<'py> Cycle<'py> {
         } else if let Recovery::Question(text) = recovery {
             (self.api.call_method1("ConversationModelResult", (text, "eva:work-planning"))?, self.none())
         } else {
-            // Only a later, substantive tool result may promote a deferred turn.
             if promote_memory {
                 self.memory = self.ports.call_method0("initial_memory")?;
                 self.check()?;

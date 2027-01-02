@@ -210,6 +210,60 @@ def test_requested_history_keeps_scope_and_replaces_unqueried_state(audience, fo
     assert reply.model_usage.model_attempts == 2
 
 
+@pytest.mark.parametrize("discover", [False, True])
+def test_compact_opening_does_not_recall_on_tool_handoff(discover):
+    from tests.application.test_tool_followthrough import CORRECT, LOOKUP, MEASURE, TASK, Meter
+
+    class Compact(Model):
+        def generate(self, *args, **kwargs):
+            return replace(super().generate(*args, **kwargs), model_selected_memory=True)
+
+    memory = _Memory()
+    contact = Compact(lambda *_: LOOKUP if discover else MEASURE)
+    work = Model(lambda _, context: MEASURE if context["completed_action"].call == LOOKUP else CORRECT)
+    reply = LivingConversation(memory, work, IDENTITY, Meter(), contact_model=contact).respond(TASK)
+    assert len(contact.calls) == 1
+    assert len(work.calls) == 1 + int(discover)
+    assert all(args[2] is contact.calls[0][0][2] for args, _ in work.calls)
+    assert memory.query is None and reply.evidence_memory_ids == ()
+
+
+def test_model_can_request_missing_history_after_a_source_without_repeating_the_effect():
+    from tests.application.test_tool_followthrough import CORRECT, MEASURE, TASK, Meter
+
+    class Compact(Model):
+        on_demand_history = True
+
+        def generate(self, *args, **kwargs):
+            return replace(super().generate(*args, **kwargs), model_selected_memory=True)
+
+    search = ConversationActionCall("memory", MEMORY_SEARCH_ACTION, {"query_text": "afspraak"})
+    memory, actions = _Memory(), Meter()
+    contact = Compact(lambda *_: MEASURE)
+    work = Model(lambda _, context: search if context["completed_action"].call == MEASURE else CORRECT)
+    reply = LivingConversation(memory, work, IDENTITY, actions, contact_model=contact).respond(TASK)
+    assert memory.query is not None
+    assert memory.query.query_text.endswith("Semantische zoekconcepten: afspraak")
+    assert list(actions.jobs.values()) == [MEASURE.name]
+    assert reply.evidence_memory_ids == ("hindsight:memory-1",)
+
+
+def test_compact_opening_can_still_request_history():
+    class Compact(Model):
+        def generate(self, *args, **kwargs):
+            result = super().generate(*args, **kwargs)
+            return replace(result, model_selected_memory=kwargs["completed_action"] is None)
+
+    search = ConversationActionCall("memory", MEMORY_SEARCH_ACTION, {"query_text": "afspraak"})
+    contact = Compact(lambda _, context: search if context["completed_action"] is None else "Gevonden.")
+    memory = _Memory()
+    reply = LivingConversation(memory, Model(lambda *_: pytest.fail("unexpected escalation")),
+        IDENTITY, contact_model=contact).respond(turn())
+    assert memory.query is not None
+    assert memory.query.query_text.endswith("Semantische zoekconcepten: afspraak")
+    assert reply.evidence_memory_ids == ("hindsight:memory-1",)
+
+
 def test_escalated_work_still_receives_memory_before_its_existing_model_call():
     sequence = []
     class Memory(_Memory):

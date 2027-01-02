@@ -93,3 +93,12 @@ def test_household_destination_is_direct_only_when_authorized():
     assert groups == [{**definition, "defer_loading": False}] and mapping == {}
     groups, mapping = project_tools([tool("get_delegated_work")])
     assert "set_household_work_destination" not in json.dumps(groups)
+
+
+def test_daily_household_actions_stay_direct_beside_native_tool_search(monkeypatch):
+    monkeypatch.delenv("EVA_EXTERNAL_PROVIDERS_DISABLED", raising=False)
+    direct = [tool("beheer_gezinsbord"), tool("control_or_read_smart_home")]
+    groups, mapping = project_tools([*direct, tool("read_personal_source")])
+    assert groups[0] == {"type": "tool_search"}
+    assert groups[1:3] == [dict(t, defer_loading=False) for t in direct]
+    assert mapping == {"read_personal_source": "read_personal_source"}

@@ -54,7 +54,10 @@ class FamilyAndMemoryMixin:
                                *, done: Any = None, label: str = "") -> dict[str, Any]:
         if not board.get("grocery_writable"):
             return {"ok": False, "message_nl": board.get("grocery_error") or "De lijst in Home Assistant is alleen-lezen."}
+        from eva.operations.ha_family_groceries import confirmed_change
+
         items = board["groceries"]
+        value = None
         target_id = ""
         if op == "add":
             if not label:
@@ -80,19 +83,7 @@ class FamilyAndMemoryMixin:
         if not ok:
             return {"ok": False, "message_nl": "Home Assistant kon de wijziging niet opslaan."}
         verified = source.read()
-        if verified is None or verified.get("grocery_error"):
-            return {"ok": False, "message_nl": "Wijziging in Home Assistant niet bevestigd. Controleer de lijst."}
-        after = verified["groceries"]
-        if op == "add":
-            previous_ids = {row["id"] for row in items}
-            confirmed = any(row["label"] == label and row["id"] not in previous_ids for row in after)
-        elif op == "clear":
-            confirmed = not any(row["done"] for row in after)
-        elif op == "remove":
-            confirmed = not any(row["id"] == target_id for row in after)
-        else:
-            confirmed = any(row["id"] == target_id and row["done"] == value for row in after)
-        if not confirmed:
+        if not confirmed_change(items, verified, op, label=label, target_id=target_id, done=value):
             return {"ok": False, "message_nl": "Wijziging in Home Assistant niet bevestigd. Controleer de lijst."}
         return {"ok": True, "shared": verified}
 
@@ -123,7 +114,10 @@ class FamilyAndMemoryMixin:
             if shared is not None:
                 op = "add" if actie == "boodschap_toevoegen" else "check_by_name"
                 result = self._mutate_home_groceries(source, shared, op, tekst, label=tekst)
-                return {"ok": True, "actie": actie, "gezinsbord": {**self._get_local_family_board(), **result["shared"]}} if result["ok"] else result
+                if not result["ok"]:
+                    return result
+                return {"ok": True, "actie": actie, "verified_by": "home_assistant_readback",
+                        "gezinsbord": {**self._get_local_family_board(include_groceries=False), **result["shared"]}}
         with self._lock:
             board = self._get_local_family_board()
             groceries, focus, pinned = list(board["groceries"]), list(board["focus_items"]), dict(board["pinned_note"])

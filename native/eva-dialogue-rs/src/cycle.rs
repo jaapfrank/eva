@@ -29,6 +29,7 @@ struct Cycle<'py> {
     read_candidate: Option<(Obj<'py>, Obj<'py>)>,
     names: Obj<'py>,
     memory: Obj<'py>,
+    model_selected_memory: bool,
     search: Option<(usize, Obj<'py>)>,
     spoken_index: Option<usize>,
     repaired: bool,
@@ -80,6 +81,7 @@ pub(super) fn run<'py>(mut preparation: Preparation<'py>) -> PyResult<Obj<'py>> 
         read_candidate: preparation.read_candidate.take(),
         names: preparation.names.clone(),
         memory: py.None().into_bound(py),
+        model_selected_memory: false,
         bridge: false,
         search: None,
         spoken_index: None,
@@ -111,6 +113,11 @@ pub(super) fn run<'py>(mut preparation: Preparation<'py>) -> PyResult<Obj<'py>> 
             None => state.decide()?,
         };
         let attempt = state.route(factory, decision)?;
+        if state.completed.is_none() && state.receipts.is_empty() && state.deferred()? {
+            state.model_selected_memory |= attempt.generated
+                .getattr_opt("model_selected_memory")?
+                .is_some_and(|marker| marker.is(PyBool::new(py, true)));
+        }
         let call = attempt.generated.getattr("action_call")?;
         let reply = if attempt.timer_question {
             Some(state.finish(&attempt.generated, &attempt.guard)?)

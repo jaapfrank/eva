@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 
 _DIRECT_HINTS: ContextVar[frozenset[str]] = ContextVar("direct_tool_hints", default=frozenset())
+_HOUSEHOLD_ACTIONS = frozenset({"beheer_gezinsbord"})
 
 
 _BRIEF_TOOLS: ContextVar[tuple[object, frozenset[str], bool] | None] = ContextVar("brief_tools", default=None)
@@ -60,7 +61,7 @@ def _presentation():
 def presentation_rules():
     """One view of installed metadata and direct hints for the current phase."""
     groups, direct = _presentation()
-    return groups, direct | _DIRECT_HINTS.get() | {
+    return groups, direct | _HOUSEHOLD_ACTIONS | _DIRECT_HINTS.get() | {
         "find_codex_sessions", "continue_codex_sessions", "discover_tools", "speak_and_continue",
         "search_public_info", "set_household_work_destination", "manage_holostage",
     }
@@ -93,6 +94,10 @@ def preference_for_turn(turn, memory, descriptors, available, completed, prior, 
 
     names, model_choice = native_text().model_preference(
         turn, memory, descriptors, available, completed, prior, history, deferred, current_voice_context())
+    if model_choice and completed is not None and completed.call.name == "discover_tools":
+        # Rank the model's explicit search against the current registry, even
+        # when the static index was empty. Never rank the user's sentence here.
+        names = native_text().direct_tools("", descriptors, available, completed, (), "", (), deferred, False)
     return (None if names is None else frozenset(names)), model_choice
 
 
@@ -112,9 +117,24 @@ def phase_catalog(names, discoverable, receipts, preferred, background, context,
     from eva.adapters.local_tokenizer import native_text
     from eva.application.voice_context import current_voice_context
 
-    return native_text().model_catalog(
+    if model_choice and preferred is not None and not background:
+        from eva.providers.bundled import bundled_presentations
+
+        # Keep the household entry points callable even without provider tool search.
+        # A follow-up already retains the verified tool and its current schema.
+        providers = bundled_presentations()
+        if not receipts:
+            opening = _HOUSEHOLD_ACTIONS.union(*(getattr(module, "OPENING_ACTIONS", ()) for module in providers))
+            preferred = preferred | opening.intersection(names)
+    else:
+        providers = ()
+    offered, guidance, *rest = native_text().model_catalog(
         names, discoverable, receipts, preferred, background, turn, current_voice_context() is not None,
         context, model_choice, with_followup=with_followup)
+    for module in providers:
+        if source := getattr(module, "source_guidance", None):
+            guidance += source(turn, offered)
+    return (offered, guidance, *rest)
 
 
 def brief_tools(model, catalog, *, knowledge):

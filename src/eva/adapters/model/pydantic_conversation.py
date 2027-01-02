@@ -181,28 +181,7 @@ def _voice_preamble_tool(tool: dict[str, Any]) -> dict[str, Any]:
     return native_text().prompt_preamble(tool, _registry())
 
 
-def _tool(
-    name: str,
-    tool_description: str,
-    *,
-    required: tuple[str, ...] | None = None,
-    **properties: dict[str, Any],
-) -> dict[str, Any]:
-    return {
-        "description": tool_description,
-        "name": name,
-        "parameters": {
-            "additionalProperties": False,
-            "properties": properties,
-            "required": list(properties) if required is None else list(required),
-            "type": "object",
-        },
-        "strict": True,
-        "type": "function",
-    }
-
-
-_GOAL_TOOLS = goal_tools(_tool)
+_GOAL_TOOLS = goal_tools()
 
 
 def _descriptor_tool(descriptor: ConversationToolDescriptor) -> dict[str, Any]:
@@ -352,6 +331,7 @@ class PydanticConversationModel:
         self._model_backend = model_backend
         self._context_archive = context_archive
         self._discoverable_action_names = frozenset(discoverable_action_names)
+        self.on_demand_history = bool(self._discoverable_action_names)
         self._conversation_tool_descriptors = {d.name: d for d in conversation_tools}
         self._conversation_tools = {d.name: _descriptor_tool(d) for d in conversation_tools}
         self._credential_lock = threading.Lock()
@@ -821,18 +801,22 @@ class PydanticConversationModel:
         social = not available_actions and not receipts and self.prefers_tool_free_contact(turn) and memory.recall.projection_version == DEFERRED_MEMORY_PROJECTION
         pydantic_catalog, offer_memory = native.model_tools(
             available_actions, action_tools, receipts, not guest and not social,
-            SPEAK_DESCRIPTOR.name, _registry()["_MEMORY_SEARCH_TOOL"])
+            SPEAK_DESCRIPTOR.name, _registry()["_MEMORY_SEARCH_TOOL"], on_demand=model_choice)
         prompt, window = conversation_prompt(turn), recent_messages[-12:]
         starts = native.model_history(window)
         opening = preferred is not None and not receipts and offer_memory and "discover_tools" in available_actions
-        compact, first = native.prompt_window(turn, window, starts, opening, voice, followup=followup)
+        # A microphone session can contain unjournaled exchanges. Keep the
+        # complete window while applying the same compact policies after tools.
+        voice_continuation = followup and model_choice and voice is not None
+        compact, first = native.prompt_window(turn, window, starts, opening or voice_continuation, voice,
+                                              followup=followup and not voice_continuation)
         selected_recent, omitted, local_reads_deferred = window[first:], bool(first), False
         shorter_windows = (offset for offset in starts if not followup and offset > first)
         sizes = {} if os.getenv("EVA_PROMPT_METRICS") == "1" else None
         scene = conversation_scene(turn, guest=guest, social=social, after_action=bool(receipts))
         knowledge = (native.prompt_knowledge(turn, prompt, window, identity, available_actions, sizes)
                      if compact and not receipts and voice is None and scene == "ordinary" else None)
-        if compact and not followup:
+        if compact and (model_choice or not followup):
             pydantic_catalog = brief_tools(self, pydantic_catalog, knowledge=bool(knowledge))
         if voice is not None and SPEAK_DESCRIPTOR.name in available_actions:
             pydantic_catalog = tuple(_voice_preamble_tool(tool) for tool in pydantic_catalog)
@@ -940,8 +924,12 @@ class PydanticConversationModel:
             )
             usages.append(usage)
             timings.append(timing)
-        return native_text().prompt_finish(
+        result = native_text().prompt_finish(
             self, text, action_call, available_actions, offer_memory, usages, timings, initial_output_limit)
+        if opening and model_choice and compact:
+            from dataclasses import replace
+            return replace(result, model_selected_memory=True)
+        return result
 
     def explore(self, claim: PersonalInterestClaim) -> PersonalInterestExploration:
         """Do one bounded cold-path exploration of Eva's durable own goal."""
