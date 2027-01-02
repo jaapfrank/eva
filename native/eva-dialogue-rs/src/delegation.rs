@@ -78,7 +78,8 @@ fn stamp<'p>(value: &Obj<'p>) -> PyResult<Obj<'p>> {
 fn aware(value: &Obj<'_>) -> PyResult<bool> {
     Ok(!value.getattr("tzinfo")?.is_none() && !value.call_method0("utcoffset")?.is_none())
 }
-fn clipped(value: &Obj<'_>, length: usize) -> PyResult<String> {
+pub(crate) const WORK_TITLE_LIMIT: usize = 160;
+pub(crate) fn clipped(value: &Obj<'_>, length: usize) -> PyResult<String> {
     Ok(value.cast::<PyString>()?.to_str()?.chars().take(length).collect())
 }
 mod access;

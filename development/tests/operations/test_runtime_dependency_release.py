@@ -109,3 +109,38 @@ def test_first_upgrade_uses_worker_from_venv_without_recursing(tmp_path):
         # No dependencies in this fixture. Child calls must reach Python, never exec the supervisor.
         attempt = subprocess.run(command + [flag], env=env, capture_output=True)
         assert attempt.returncode and b"--python" not in attempt.stdout
+
+
+@pytest.mark.skipif(sys.platform != "linux" or sys.version_info[:2] != (3, 12), reason="Linux appliance")
+def test_reader_follows_verified_runtime_switch_and_rollback(tmp_path):
+    import hashlib
+    import shutil
+    import venv
+
+    native = pytest.importorskip("eva_text_rs")
+    tool = load_tool(DEPLOY / "appliance/stage-runtime-dependencies.py")
+    main, reader, candidate = [tmp_path / name for name in ("main", "reader", "candidate")]
+    site = Path("lib/python3.12/site-packages")
+    pcm = site / "eva_text_rs.so"
+    for folder in (main, reader, candidate):
+        venv.EnvBuilder(with_pip=False).create(folder)
+        shutil.copyfile(native.__file__, folder / pcm)
+    installer = tmp_path / "install-native-runtime.sh"
+    shutil.copyfile(DEPLOY / "appliance" / installer.name, installer)
+    (tmp_path / "build-native-runtime.sh").write_text('if [[ "$1" == --key ]]; then echo fixture; fi\n')
+    worker = main / "bin/eva-worker-rs"
+    worker.touch(mode=0o755)
+    paths = [main / site / "eva_dialogue_rs.so", main / pcm, worker]
+    paths[0].touch()
+    checks = "".join(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n" for path in paths)
+    (main / site / "eva-runtime.sha256").write_text("# fixture\n" + checks)
+    cmd = ["bash", installer, main / "bin/python", "--reader", reader / "bin/python"]
+    subprocess.run(cmd, check=True)
+    subprocess.run(cmd, check=True)
+    original = (main / pcm).stat().st_ino
+    assert (reader / pcm).samefile(main / pcm)
+    tool.exchange(main, candidate)
+    assert (reader / pcm).samefile(main / pcm) and (reader / pcm).stat().st_ino != original
+    tool.exchange(main, candidate)
+    assert (reader / pcm).stat().st_ino == original
+    assert not (reader / site / "eva_dialogue_rs.so").exists()

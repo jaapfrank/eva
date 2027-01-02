@@ -82,6 +82,20 @@ def test_one_batch_one_confirmation_no_model(monkeypatch, text):
     assert ("Slaap lekker." in result.text) == (text == SPOKEN)
 
 
+def test_direct_command_keeps_unknown_usage_from_a_journal_without_event_evidence(monkeypatch):
+    from unittest.mock import Mock
+
+    from eva.application.conversation import ConversationModelUsage
+
+    flow, _, posts, _, model = scenario(monkeypatch)
+    journal = Mock()
+    journal.model_usage.return_value = ConversationModelUsage.unmeasured()
+    reply = flow.respond(turn(text=SPOKEN, principal="tester"), model_journal=journal)
+    assert reply.model_usage == ConversationModelUsage.unmeasured()
+    assert not model.calls and len(posts) == 1
+    journal.begin_model_request.assert_not_called()
+
+
 @pytest.mark.parametrize("mode", ["offline", "lost", "missing", "unchanged"])
 def test_failed_dispatch_or_partial_inventory_never_repeats_a_write(monkeypatch, mode):
     flow, _, posts, reads, model = scenario(monkeypatch, mode)

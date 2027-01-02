@@ -166,7 +166,7 @@ def test_verified_context_drops_shared_history_and_household_work(delegated_engi
 
 
 def test_http_confirmation_switches_only_following_turns_to_existing_private_runtime(
-    delegated_engine,
+    delegated_engine, monkeypatch,
 ):
     import json
     from fastapi import FastAPI
@@ -177,6 +177,16 @@ def test_http_confirmation_switches_only_following_turns_to_existing_private_run
     from eva.bootstrap.delegated_work_owner_service import DelegatedWorkOwnerService
 
     x, v, sent, _ = identity(delegated_engine, "voice-verify-http")
+    # The work fixture has a fixed policy clock. PostgreSQL checks the
+    # confirmation deadline against real UTC. Give new household ingresses
+    # the same clock as that confirmation, before the journal records them.
+    make_turn = type(x.service)._make_turn
+
+    def timed_turn(session, request_id, text):
+        turn = make_turn(session, request_id, text)
+        return replace(turn, occurred_at=v.now().strftime("%Y-%m-%dT%H:%M:%SZ"))
+
+    monkeypatch.setattr(type(x.service), "_make_turn", timed_turn)
     service = DelegatedWorkOwnerService(
         x.server.store,
         owner_principal_id=x.server.authority.policy.owner_principal_id,
@@ -236,7 +246,10 @@ def test_http_confirmation_switches_only_following_turns_to_existing_private_run
     ask(original_message)
     assert turns[-1].audience.kind == "household" and callbacks[-1] is not None
     v.request(x.service.binding)
-    v.confirm_message(confirmation(v, sent), 12345, "12345")
+    confirmation_result = v.confirm_message(confirmation(v, sent), 12345, "12345")
+    assert confirmation_result is not None and "Bevestigd" in confirmation_result.text
+    ask()
+    assert turns[-1].audience.kind == "household" and not admitted
     x.clock[0] += timedelta(seconds=1)
     ask(original_message)
     assert turns[-1].audience.kind == "household"

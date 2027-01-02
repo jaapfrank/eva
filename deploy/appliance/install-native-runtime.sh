@@ -33,7 +33,9 @@ if [[ "${2:-}" == --reader ]]; then
   bash "$0" "$PYO3_PYTHON" --probe
   tmp=$(mktemp -d "$target/.eva-reader-XXXXXXXX")
   trap 'rm -rf -- "$tmp"' EXIT
-  install -m 644 "$site/eva_text_rs.so" "$tmp/"
+  # Keep a single PCM binary. The updater exchanges the entire main venv
+  # at this stable path, so new reader processes also follow a rollback.
+  ln -s -- "$site/eva_text_rs.so" "$tmp/eva_text_rs.so"
   "$reader" -IB -c '
 from pathlib import Path
 import sys

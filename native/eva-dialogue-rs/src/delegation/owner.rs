@@ -266,7 +266,7 @@ fn delegation_history<'p>(service: &Obj<'p>, now: &Obj<'p>) -> PyResult<Obj<'p>>
         let row = row?;
         let spec = h.work.getattr("spec")?;
         let chat = spec.getattr("source")?.getattr("conversation_id")?.extract::<String>()?;
-        row.set_item("title", clipped(&row.get_item("title")?, 160)?)?;
+        row.set_item("title", clipped(&row.get_item("title")?, WORK_TITLE_LIMIT)?)?;
         row.set_item("spec_sha256", spec.getattr("sha256")?)?;
         row.set_item("source_ingress_sha256", spec.getattr("source_ingress_sha256")?)?;
         row.set_item("source_conversation_kind", chat.split(':').next().unwrap_or_default())?;

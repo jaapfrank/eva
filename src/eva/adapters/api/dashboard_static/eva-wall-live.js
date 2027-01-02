@@ -16,7 +16,8 @@
     pending=true;
     fetch('/internal/v1/appliance/living/realtime/standby',{
       method:'POST', credentials:'same-origin', signal:window.AbortSignal?.timeout?.(10000)
-    }).then(r=>{nextStandby=Date.now()+(r.ok ? 14*60000 : 10000);},
+    }).then(async r=>r.ok && (await r.json()).ok===true)
+      .then(ready=>{nextStandby=Date.now()+(ready ? 14*60000 : 10000);},
             ()=>{nextStandby=Date.now()+10000;}).finally(()=>{pending=false;});
   };
   // Only the first authorized snapshot may warm a native screen on load.

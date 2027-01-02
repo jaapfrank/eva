@@ -306,6 +306,10 @@ class PostgresConversationJournal(PostgresScopedRole):
         For unknown requests the attempt count includes one admitted request,
         not a claim about actual provider dispatch or internal retry counts.
         """
+        return self.model_usage_if_recorded(turn) or ConversationModelUsage.unmeasured()
+
+    def model_usage_if_recorded(self, turn: ConversationTurn) -> ConversationModelUsage | None:
+        """Return None only when this turn has no admitted or recorded model events."""
         identity = self._stop_identity(turn.principal_id, turn.conversation_id, turn.message_id)
         with self._engine.begin() as connection:
             self._scope(connection)
@@ -321,7 +325,7 @@ class PostgresConversationJournal(PostgresScopedRole):
                 )),
                 *(data[key].astext == value for key, value in identity.items()),
             )).all()
-        return _actions().conversation_usage(rows)
+        return _actions().conversation_usage(rows) if rows else None
 
     def request_conversation_stop(
         self, *, principal_id: str, conversation_id: str, request_message_id: str | None = None,
