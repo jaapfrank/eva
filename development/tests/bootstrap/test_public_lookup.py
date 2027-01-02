@@ -165,7 +165,9 @@ def _private_read(*, direct=True, words=40):
 def test_changed_durable_source_blocks_text_and_voice():
     provider, receipt = _private_read()
     assert provider.direct_voice_reply(turn(), (receipt,))
-    receipt.output["result"]["sources"] = [{"url": "https://example.org/replaced"}]
+    result = receipt.output["result"]
+    assert isinstance(result, dict)
+    result["sources"] = [{"url": "https://example.org/replaced"}]
     assert provider.explicit_command_result(turn(), receipt) is None
     assert provider.direct_voice_reply(turn(), (receipt,)) is None
 

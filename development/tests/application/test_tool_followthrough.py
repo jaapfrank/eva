@@ -249,7 +249,7 @@ def test_rejected_build_is_decoded_once_and_can_only_retry_once(monkeypatch):
     name = "build_and_run_capability"
     args = {"action": "create_or_update", "service_id": "", "capability_id": "test",
             "params_json": '{"value":1}', "python_code": "def run_capability(ctx, params): return {}"}
-    first = Receipt(Call("first", name, args), {"status": "verified",
+    first = Receipt(Call("first", name, {**args}), {"status": "verified",
         "result": {"ok": False, "status": "checks_required", "capability_id": "test", "retry_safe": True}})
     candidate = Call("next", name, {**args, "python_code": args["python_code"] + "\n"})
     review = ToolReview(True)

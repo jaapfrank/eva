@@ -118,7 +118,8 @@ def test_read_fallback_keeps_the_exact_selector_and_canonical_call_id():
     assert not failed_state_target(refused)
     earlier = Receipt(Call("past", API, GET | {"response_pointer": ""}), {"status": "verified"})
     inventory = failure(Call("inv", INVENTORY, selected.arguments), "home_assistant_inventory_read_error")
-    assert alternative_read([inventory], (API,)).arguments == GET
+    recovered = alternative_read([inventory], (API,))
+    assert recovered is not None and recovered.arguments == GET
     assert alternative_read([earlier, inventory], (API,)) is None
     assert alternative_read([failure(Call("inv", INVENTORY, selected.arguments | {"offset": False}),
                                      "home_assistant_inventory_read_error")], (API,)) is None

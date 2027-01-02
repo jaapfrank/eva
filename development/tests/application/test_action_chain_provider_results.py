@@ -209,7 +209,7 @@ def test_stored_readback_reuses_exact_observation_and_rejects_mismatched_proof(a
         _fixture("read-observation"), **record, read_attempt_id=attempt.read_attempt_id,
         evidence_ref=evidence.evidence_id, trust="untrusted_external",
     ))
-    kwargs = dict(
+    kwargs: dict[str, Any] = dict(
         effect=effect, receipt=receipt, read_intent=read_intent, read_attempt=attempt,
         observation=observation, evidence=evidence, provider_result=provider,
     )

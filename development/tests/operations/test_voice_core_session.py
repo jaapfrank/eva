@@ -386,12 +386,13 @@ def test_first_accepted_voiced_packet_opens_only_a_muted_reader(call, monkeypatc
     import base64
 
     from eva.operations import display_stream, wall_task_audio
-    from eva.operations.voice_core_session import microphone, prepare_voice_audio
+    from eva.operations.voice_core_session import _ReaderVoice, microphone, prepare_voice_audio
 
     service, request, handler = call
     live, turns = microphone(service._realtime_hub, request)
     turns.server_audio = turns.server_pcm = turns.bind_speaker_turn = turns.task_enabled = True
-    turns.reader_voice = SimpleNamespace(protocol="openai_realtime" if event == "paid" else "codex_v3")
+    protocol = "openai_realtime" if event == "paid" else "codex_v3"
+    turns.reader_voice = _ReaderVoice(protocol, "test", "test", "voice", "nl")
     clock = SimpleNamespace(monotonic=lambda: 10.0)
     monkeypatch.setattr(display_stream, "time", clock)
     output = turns.reader = display_stream._Output(local_only=True)
