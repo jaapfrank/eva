@@ -2626,7 +2626,7 @@
     const seen = new Set();
     const speak=!direct ? null : nativeDialogue
       ? displayAudio(pc,sink,stop.signal,offload) : dialogueAudio(pc,ctx,output,stop.signal);
-    let question, reader, playing, generation=0, inputId='', closed=false, rendering=false;
+    let question, reader, playing, playedRoom, generation=0, inputId='', closed=false, rendering=false;
     let tailTimer, displacedStart, interrupted=false;
     const pastAnswers=new Set();
     const counts=pc.evaDelivery={handoffs:0, no_final:0, submitted:0, core_replies:0, played_replies:0};
@@ -2705,7 +2705,7 @@
     function handoff(q) {
       if (!q || q!==question || !q.words || seen.has(q.id) || closed) return;
       silence();
-      submit(q.id,q.words);
+      submit(q.id,q.words,false,null,q.playedRoom);
     }
     // One short synthesized output can be played again in this call.
     // No microphone samples, transcript, storage or cross-call lookup.
@@ -2746,15 +2746,15 @@
       // Only a hint. The final transcript independently selects the display.
       if (earlyWall && question?.id===id) {
         const visual=wantsDocument(d.words);
-        if (wantsTask(d.words)) {
-          question.task=true;
+        if (wantsCoreRead(d.words)) {
+          question.coreRead=true;
           speak(false);
         }
         if (visual && !question.visual) speak(false);
         question.visual=visual;
       }
       if (d.previewComplete) return;
-      if (earlyWall && acknowledged!==id && !question?.visual && !question?.task) {
+      if (earlyWall && acknowledged!==id && !question?.visual && !question?.coreRead) {
         // Start a bounded batch after the opening words. A short
         // command still flushes immediately on handoff.
         if (!d.batch && /\S\s+\S+\s+\S/u.test(d.words)) d.batch=setTimeout(()=>{
@@ -2810,7 +2810,7 @@
       const words=d.words;
       if (words.length>240 || !(earlyWall ? meaningful(words) : /\S\s+\S/u.test(words))) return;
       const current=()=>draft===d && inputId===d.id && !closed && !seen.has(d.id);
-      const handoff=earlyWall && (acknowledged===d.id || !!question?.visual || !!question?.task);
+      const handoff=earlyWall && (acknowledged===d.id || !!question?.visual || !!question?.coreRead);
       // Leave one of the twelve previews available for a late handoff.
       if (!current() || d.count>=(earlyWall && !handoff ? 11 : 12)) return;
       // The confirmed handoff must not wait for an outstanding draft.
@@ -2856,6 +2856,7 @@
     function cancel() {
       // Retire the interrupted input as well as its reply before a new turn takes over.
       if (question) seen.add(question.id);
+      playedRoom=undefined;
       repeat=null;
       displacedStart=null;
       silence();
@@ -3047,12 +3048,14 @@
     let busy=0, repeat;
     let taskCapture=data.task_audio===true;
     const taskWords = text => clean(text).toLowerCase().replace(/[.?!]+$/u,'').trim();
-    // A provider can send its own answer before the last words of the user
-    // arrive. Keep that track muted for a named status check, even when the
-    // local decoder misses it. Only Core can authenticate and read the task.
-    const taskStatus = offload && data.task_status_pattern
-      ? new RegExp('^(?:' + data.task_status_pattern + ')$', 'iu') : null;
-    const wantsTask = words => taskStatus?.test(taskWords(words));
+    // Rust supplies both hints. Only Core may select a source or a room.
+    const readPattern = pattern => offload && pattern ? new RegExp('^(?:' + pattern + ')$', 'iu') : null;
+    const taskStatus = readPattern(data.task_status_pattern);
+    const roomRead = readPattern(data.room_read_pattern);
+    function wantsCoreRead(words) {
+      const text=taskWords(words);
+      return taskStatus?.test(text) || roomRead?.test(text);
+    }
     function sameTaskQuestion(phrase,words) {
       const final=taskWords(words);
       if (phrase===final) return true;
@@ -3072,12 +3075,13 @@
       fileStop?.();
       task.resolve(false);
     }
-    async function submit(id, transcript, script=false, task=null) {
+    async function submit(id, transcript, script=false, task=null, playedTurn=null) {
       if (closed || !id || seen.has(id) || (!task && !clean(transcript))) {
         task?.resolve(false);
         return;
       }
       seen.add(id);
+      playedRoom=undefined;
       const gen = generation;
       const active = () => live(gen);
       // Only counters for the latest live response. Zero is receipt of
@@ -3086,7 +3090,7 @@
       const timing = script ? null : nextTiming();
       busy++;
       if (!script) event({type:'delegation.created'});
-      let text='', played=false, approved=transcript, publicFact=false, guestReply=false, taskAudio=false;
+      let text='', played=false, approved=transcript, publicFact=false, guestReply=false, taskAudio=false, roomReading=false;
       try {
         if (script) text=clean(transcript);
         else {
@@ -3104,6 +3108,7 @@
             method:'POST', credentials:'same-origin', headers:{'Content-Type':'application/json'},
             signal:stop.signal,body:JSON.stringify({session_id:data.session_id, turn_token:data.turn_token,
               ...(offload && probe?.id===id && probe.reason ? {speaker_check:probe.reason} : {}),
+              ...(pcmAudio && playedTurn && roomRead?.test(taskWords(transcript)) ? {played_turn_id:playedTurn} : {}),
               turn_id:id,...(task ? {task_audio:true} : {transcript}),...(visual ? {show_on_wall:true} : {}),...(streamAudio ? {stream_audio:true} : {})})
           });
           if (!res.ok || !active()) return;
@@ -3118,6 +3123,7 @@
             onFailure?.('Het document kon niet worden getoond.'); return;
           }
           taskAudio=result.task_audio===true;
+          roomReading=result.room_reading===true;
           if (task && !taskAudio) return;
           approved=result.text;
           publicFact=result.public_fact===true;
@@ -3140,6 +3146,8 @@
           if (played && active() && !script) {
             interrupted=false;
             counts.played_replies++;
+            // drain() has finished every PCM packet, including voiced input.
+            if (pcmAudio && roomReading && !task) playedRoom=id;
             if (!task && taskAudio && pcmAudio && earlyWall && data.protocol==='codex_v3') {
               taskCapture=true;
               pc.evaTaskCapture?.(true);
@@ -3435,7 +3443,7 @@
       if (direct && (m.turn?.role==='assistant' || m.type==='output_transcript.added')) {
         const q=question;
         const rid=m.turn?.id || m.turn_id || m.item?.turn_id;
-        if (q?.task) {
+        if (q?.coreRead) {
           if (rid && m.turn?.role==='assistant') pastAnswers.add(rid);
           return;
         }
@@ -3658,7 +3666,7 @@
         if (!q || q.id!==m.turn.id || q.words) return;
         clearTimeout(q.timer);
         q.words=words;
-        if (acknowledged===q.id || q.task || wantsTask(words) || (offload && wantsDocument(words))) handoff(q);
+        if (acknowledged===q.id || q.coreRead || wantsCoreRead(words) || (offload && wantsDocument(words))) handoff(q);
         else {
           if (q.output) observeOutput(q);
           else q.timer=setTimeout(()=>handoff(q),4500);
@@ -3679,6 +3687,8 @@
     function confirm() {
       if (!candidate) return;
       displacedStart=null;
+      const previous=playedRoom;
+      playedRoom=undefined;
       if (draft?.early) {
         clearTimeout(draft.hintTimer);
         if (repeat && !repeat.providerId) repeat.providerId=candidate.start.turn.id;
@@ -3688,7 +3698,7 @@
       window.evaCloseDocument?.();
       inputId=candidate.start.turn.id;
       if (direct) {
-        question={id:inputId,visual:offload && wantsDocument(candidate.words)};
+        question={id:inputId,visual:offload && wantsDocument(candidate.words),playedRoom:previous};
         if (pcmAudio) {
           nextTiming();
           speak.wake?.()?.catch(()=>{});

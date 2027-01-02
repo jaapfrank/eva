@@ -61,8 +61,12 @@ fn valid_member(id: &Obj<'_>) -> bool {
 
 fn comfort<'p>(attrs: &Map<'p>, domain: &str) -> PyResult<Map<'p>> {
     let result = PyDict::new(attrs.py());
+    let restored = domain == "climate" && ambient::restored(attrs)?;
     for (key, v) in attrs.iter() {
         let name = key.extract::<&str>().unwrap_or_default();
+        if restored && matches!(name, "current_temperature" | "current_humidity") {
+            continue;
+        }
         if domain == "climate" && matches!(name, "temperature_unit" | "unit_of_measurement") {
             // Only an absent declaration can default to Celsius. A malformed
             // declaration stays present as null without exposing arbitrary data.

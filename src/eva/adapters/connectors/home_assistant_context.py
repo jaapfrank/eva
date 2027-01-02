@@ -206,10 +206,13 @@ class HomeAssistantDeviceContext:
             return engine().ha_satellite_room(self._registries, satellite, device)
 
     def room_measurement(self, room: str, humidity: bool, *, allow_sensor: bool) -> float | None:
-        """Fence queued HA updates and project only the requested measurement."""
+        return self.room_reading(room, humidity, allow_sensor=allow_sensor)[1]
+
+    def room_reading(self, room: str, humidity: bool, *, allow_sensor: bool) -> tuple[bool, float | None]:
+        """Check room identity and the requested measurement behind the same barrier."""
         def project():
             try:
-                return native_text().ha_room_measurement(
+                return native_text().ha_room_reading(
                     self._registries, self._states, room, humidity, allow_sensor)
             except (WorkInterrupted, ConversationConflict):
                 raise
@@ -221,7 +224,7 @@ class HomeAssistantDeviceContext:
             return self._read(project, timeout=0.65)
         except _RegistryChanged:
             # A moved thermostat can still carry its former room in its ID.
-            return None
+            return False, None
 
     def read_entity(self, entity_id: str) -> dict | None:
         """Read one exact entity only, never for effect verification."""

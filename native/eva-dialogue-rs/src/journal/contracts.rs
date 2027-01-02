@@ -401,6 +401,12 @@ pub(super) fn journal_validate(t: &Obj<'_>, contract: &str) -> PyResult<()> {
         "RecentConversationMessage" => {
             value(attr("local_answer")?.is_instance_of::<pyo3::types::PyBool>(), "invalid local reply marker")?;
             let status = attr("private_task_status")?;
+            let room = attr("room_measurement")?;
+            value(
+                room.is_instance_of::<pyo3::types::PyBool>()
+                    && !(room.is_truthy()? && status.is_truthy()?),
+                "invalid room lookup marker",
+            )?;
             value(
                 status.is_instance_of::<pyo3::types::PyBool>()
                     && !(status.is_truthy()? && attr("local_answer")?.is_truthy()?),

@@ -469,7 +469,7 @@ fn run_turn<'py>(
     // open question still requires ordinary conversation, even for dates.
     if let Some((question, calendar, plan)) = room_question {
         let facts = py.import("eva.bootstrap.room_facts")?;
-        let answer = facts.call_method1("room_answer", (runtime, turn, &question, &recent, plan))?;
+        let answer = facts.call_method1("room_answer", (runtime, turn, &question, &recent, plan, true))?;
         let answer = if answer.is_none() && calendar {
             py.import("eva.operations.public_computation")?
                 .call_method1("calendar_answer", (&question, &recent))?
@@ -478,7 +478,9 @@ fn run_turn<'py>(
         };
         if !answer.is_none() {
             // A measurement is local, but still requires the speaker recheck.
-            let source = if answer.is_instance(&facts.getattr("RoomMeasurement")?)? {
+            let source = if answer.is_instance(&facts.getattr("RoomUnavailable")?)? {
+                "core:room-unavailable"
+            } else if answer.is_instance(&facts.getattr("RoomMeasurement")?)? {
                 "core:room-measurement"
             } else {
                 "core:public-computation"

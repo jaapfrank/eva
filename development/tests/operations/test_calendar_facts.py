@@ -237,7 +237,7 @@ def _room_pair(question="Hoe warm is het in de woonkamer?", *, spoken=False):
     key = "a" * 64
     return (RecentConversationMessage("Gebruiker", question, at, source_turn_sha256=key),
             RecentConversationMessage("Eva", "Bij Woonkamer is het 19 graden.", at,
-                                      "completed" if spoken else None, key, local_answer=True))
+                                      "completed" if spoken else None, key, local_answer=True, room_measurement=True))
 
 
 @pytest.mark.parametrize(("words", "room", "humidity"), [
@@ -265,23 +265,179 @@ def test_local_room_followup_reads_the_current_binding(case, monkeypatch, words,
     case.model.assert_not_called()
 
 
-@pytest.mark.parametrize("provider", ["eva:direct-command", "core:public-computation", "core:room-measurement", "model"])
+@pytest.mark.parametrize("provider", [
+    "eva:direct-command", "core:public-computation", "core:room-measurement", "core:room-unavailable", "model",
+])
 def test_room_reference_uses_committed_source_and_never_a_model_guess(provider):
-    from types import SimpleNamespace
     from eva.application.task_runtime import engine
 
-    turn = replace(PRIVATE, text="Wat is daar nu de temperatuur?")
+    turn = replace(PRIVATE, message_id="dashboard:next", text="Wat is daar nu de temperatuur?")
     request, reply = _room_pair()
-    when = datetime.fromisoformat(request.occurred_at)
-    rows = [
-        SimpleNamespace(occurred_at=when, event_type=kind,
-                        payload={"data": {"message_id": "previous", "text": item.text, "provider": provider}})
-        for kind, item in (("REPLY_COMMITTED", reply), ("INGRESS_COMMITTED", request))
-    ]
+    rows = _task_rows(request.text, response=reply.text, provider=provider)
     recent = engine().conversation_recent(None, turn, rows, 12, turn.message_id)
-    assert not recent[0].local_answer
-    expected = None if provider == "model" else ("woonkamer", False)
+    assert not recent[0].local_answer and not recent[0].room_measurement
+    verified = provider in ("core:room-measurement", "core:room-unavailable")
+    assert recent[1].room_measurement == verified
+    expected = ("woonkamer", False) if verified else None
     assert native_text().room_reference(turn, recent, turn.text) == expected
+
+
+def test_room_series_changes_only_the_named_field_and_reads_each_value_again(case, monkeypatch):
+    from eva.application.task_runtime import engine
+    from eva.bootstrap import room_facts
+
+    station = Mock()
+    station.available_for.return_value = station._principal_in_allowlist.return_value = True
+    read = station._device_context.room_measurement
+    read.side_effect = (19, 20, 43, 48, 47, 21)
+    monkeypatch.setattr(room_facts, "_station", lambda *_: station)
+    steps = (
+        ("Hoe warm is het in de woonkamer?", "woonkamer", False, "19 graden"),
+        ("Wat is daar nu de temperatuur?", "woonkamer", False, "20 graden"),
+        ("En de luchtvochtigheid?", "woonkamer", True, "43 procent"),
+        ("En in de keuken?", "keuken", True, "48 procent"),
+        ("Nee, ik bedoel de woonkamer.", "woonkamer", True, "47 procent"),
+        ("Wat is de temperatuur in de hal?", "hal", False, "21 graden"),
+    )
+    events = ()
+    for i, (words, room, humidity, value) in enumerate(steps):
+        turn = replace(PRIVATE, message_id=f"dashboard:room{i}", text=words)
+        history = engine().conversation_recent(None, turn, events, 12, turn.message_id)
+        assert not native_text().prompt_needs_context(history)
+        case.journal.recent.return_value = history
+        reply = case.run(turn)
+        assert reply.provider == "core:room-measurement" and value in reply.text
+        assert reply.model_usage.model_attempts == reply.model_usage.input_tokens == 0
+        assert read.call_count == i + 1
+        read.assert_called_with(room, humidity, allow_sensor=True)
+        events = _task_rows(words, message_id=turn.message_id, response=reply.text, provider=reply.provider) + events
+    case.model.assert_not_called()
+
+
+@pytest.mark.parametrize("spoken", [False, True])
+def test_missing_quantity_is_a_single_private_lookup_and_can_recover(case, monkeypatch, spoken):
+    from eva.adapters.connectors.home_assistant_context import HomeAssistantDeviceContext
+    from eva.bootstrap import room_facts
+    from eva.operations.appliance_core_reply import RoomReading, spoken_result
+    from eva.operations.display_speech import screen_prompt
+    from tests.model.test_completed_spoken_knowledge import DEVICE, LABEL
+
+    def frame(words):
+        return screen_prompt(DEVICE + LABEL + words, words) if spoken else words
+
+    station = Mock()
+    station._device_context = Mock(spec=HomeAssistantDeviceContext)
+    station.available_for.return_value = station._principal_in_allowlist.return_value = True
+    read = station._device_context.room_reading
+    read.side_effect = ((True, None), (True, 20))
+    monkeypatch.setattr(room_facts, "_station", lambda *_: station)
+    words = "En de luchtvochtigheid?"
+    route = native_text()
+    explicit = route.room_read_explicit(words, ("woonkamer", False))
+    turn = replace(PRIVATE, message_id="dashboard:next", text=frame(explicit if spoken else words))
+    recent = _task_history(turn, frame("Hoe warm is het in de woonkamer?"), message_id="dashboard:first",
+                           response="Daar is het nu 19 graden.", provider="core:room-measurement")
+    assert recent[-1].room_measurement and recent[-1].playback_status is None
+    if spoken:
+        assert route.room_reference(replace(turn, text=frame(words)), recent, words) is None
+    case.journal.recent.return_value = recent
+    result = case.run(turn)
+    assert result.provider == "core:room-unavailable" and "luchtvochtigheid" in result.text
+    assert isinstance(spoken_result(result.text, result.provider), RoomReading)
+    assert result.model_usage.input_tokens == result.model_usage.model_attempts == 0
+    read.assert_called_once_with("woonkamer", True, allow_sensor=True)
+    again = replace(turn, message_id="dashboard:again", text=frame("Wat is de temperatuur in de woonkamer?"))
+    case.journal.recent.return_value += _task_history(again, turn.text, message_id=turn.message_id,
+                                                     response=result.text, provider=result.provider)
+    assert case.run(again).text == "Daar is het nu 20 graden."
+    assert read.call_count == 2
+    station._fetch_states.assert_not_called()
+    case.model.assert_not_called()
+    station.available_for.return_value = False
+    assert case.run(replace(again, message_id="dashboard:revoked")) == ANSWER
+    assert read.call_count == 2
+    station._fetch_states.assert_not_called()
+
+
+def test_room_wall_and_journal_share_the_same_subject_reduction():
+    route = native_text()
+    previous = None
+    history = ()
+    for i, (words, room, humidity) in enumerate((
+        ("Eva, hoe koud is het in het atelier?", "atelier", False),
+        ("En de luchtvochtigheid?", "atelier", True),
+        ("En op de zolder?", "zolder", True),
+        ("Nee ik bedoelde de keuken.", "keuken", True),
+        ("En de temperatuur?", "keuken", False),
+    )):
+        assert route.room_read_request(words)
+        current = route.room_read_subject(words, previous)
+        assert current == (room, humidity)
+        explicit = route.room_read_explicit(words, previous)
+        turn = replace(PRIVATE, text=words)
+        reference = route.room_reference(turn, history, words)
+        if previous is None:
+            assert explicit is None and reference is None
+        else:
+            assert reference == current and route.room_read_subject(explicit, None) == current
+        previous = current
+        history += tuple(replace(item, source_turn_sha256=f"{i + 1:064x}") for item in _room_pair(words))
+    assert route.room_read_explicit("Hoe warm is het in de hal?", previous) is None
+    assert route.room_read_explicit("En de temperatuur?", ("keuken? Stop.", True)) is None
+    assert route.room_read_subject("En in de keuken?", None) is None
+
+
+@pytest.mark.parametrize("words", [
+    "Hoe warm is het?", "Hoe warm is het in huis?", "Hoe warm is het binnen?",
+    "En in de keuken of de hal?", "En in de andere kamer?", "Nee, ik bedoel buiten.",
+    "En in de keuken? Zet de verwarming hoger.", "Nee, ik bedoel de keuken en de garage.",
+    "En de temperatuur en de luchtvochtigheid?", "En morgen?", "En op die plek?",
+])
+def test_room_series_rejects_weather_ambiguous_or_compound_changes(words):
+    route = native_text()
+    assert not route.room_read_request(words)
+    assert route.room_read_subject(words, ("hal", True)) is None
+    assert route.room_reference(replace(PRIVATE, text=words), _room_pair(), words) is None
+
+
+def test_closed_room_read_can_leave_history_without_lending_its_missing_subject(case, monkeypatch):
+    from eva.bootstrap import room_facts
+
+    station = Mock()
+    station.available_for.return_value = station._principal_in_allowlist.return_value = True
+    station._device_context.room_measurement.return_value = 18
+    monkeypatch.setattr(room_facts, "_station", lambda *_: station)
+    turn = replace(PRIVATE, message_id="dashboard:next", text="Hoe warm is het in de hal?")
+    pair = _task_history(turn, "Wat is daar nu de temperatuur?", message_id="dashboard:previous",
+                         response="Daar is het nu 19 graden.", provider="core:room-measurement")
+    route = native_text()
+    assert not route.prompt_needs_context(pair)
+    assert route.prompt_needs_context((pair[0], replace(pair[1], playback_status="interrupted")))
+    assert route.prompt_needs_context((replace(pair[0], text="Vertaal mijn volgende zin."), pair[1]))
+    followup = replace(turn, text="En de luchtvochtigheid?")
+    assert route.room_reference(followup, pair, followup.text) is None
+    case.journal.recent.return_value = pair
+    assert case.run(turn).text == "Daar is het nu 18 graden."
+    station._device_context.room_measurement.assert_called_once_with("hal", False, allow_sensor=True)
+    case.model.assert_not_called()
+
+
+def test_room_series_requires_a_complete_anchor_and_all_intervening_proofs():
+    from tests.model.test_completed_spoken_knowledge import LABEL
+
+    turn = replace(PRIVATE, text="En in de keuken?")
+    source = _room_pair()
+    user, reply = (replace(item, source_turn_sha256="b" * 64) for item in _room_pair("En de luchtvochtigheid?"))
+    for history in (
+        (user, reply), source + (user, replace(reply, room_measurement=False)),
+        source + (user, replace(reply, playback_status="interrupted")),
+        source + (user, replace(reply, source_turn_sha256="d" * 64)),
+        source + (replace(user, text=LABEL + user.text), replace(reply, playback_status="completed")),
+        source + (replace(user, text="En de planning?"), reply),
+        source + (user, reply) * 6,
+        (replace(source[0], occurred_at="2026-12-18T09:55:19Z"), source[1], user, reply),
+    ):
+        assert native_text().room_reference(turn, history, turn.text) is None
 
 
 def test_room_reference_does_not_skip_a_boundary_or_guess_a_room(case, monkeypatch):
@@ -293,7 +449,7 @@ def test_room_reference_does_not_skip_a_boundary_or_guess_a_room(case, monkeypat
     user, reply = _room_pair()
     words = "Wat is daar nu de temperatuur?"
     for history in (
-        (), (user,), (user, replace(reply, local_answer=False)),
+        (), (user,), (user, replace(reply, local_answer=False)), (user, replace(reply, room_measurement=False)),
         (user, replace(reply, source_turn_sha256="b" * 64)),
         (user, replace(reply, playback_status="interrupted")),
         (user, replace(reply, playback_status="unconfirmed")),
@@ -554,6 +710,8 @@ def test_previous_task_never_skips_an_uncertain_erased_or_mismatched_exchange():
     ("Is de begroting gelukt?", False),
     ("Is het klaar met het ontwerp", True),
     ("Is onze planning al uitgevoerd", False),
+    ("Is het nu gelukt?", False),
+    ("En hoe ver ben je?", True),
 ])
 def test_closed_status_question_permits_independent_fresh_room_read(case, monkeypatch, question, framed):
     from eva.bootstrap import room_facts
@@ -622,6 +780,7 @@ def test_status_history_marker_requires_matching_private_source_and_speaker():
 @pytest.mark.parametrize("question", [
     "Is de planning gereed?", "Hoe staat het met de begroting?",
     "Wat is de status van de offerte?", "Hoe ver ben je met de plattegrond?",
+    "Is het nu gelukt?", "En hoe staat het ermee?",
 ])
 def test_typed_status_needs_a_bound_read_before_omitting_private_context(question, monkeypatch):
     from eva.application.work_result_presentation import UNCONFIRMED_WORK

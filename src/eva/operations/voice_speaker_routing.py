@@ -554,7 +554,7 @@ def _private_replay(service, sid, heard):
 
 def live_codex_reply(service, call, clean, prepare, *, timeout):
     """Keep live responses on their original lease. No retries or broadcasts."""
-    from eva.operations.appliance_core_reply import PrivateTask, PublicFact, unconfirmed_reply_message
+    from eva.operations.appliance_core_reply import PrivateTask, PublicFact, RoomReading, unconfirmed_reply_message
 
     too_long = "Dat was te lang om in één keer door te geven. Ik heb niets verstuurd. Kun je het korter zeggen?"
     try:
@@ -702,16 +702,40 @@ def live_codex_reply(service, call, clean, prepare, *, timeout):
                 return current()
 
             reply = None
+            room_subject = None
+            room_parent = None
+            delivery_words = heard
             if gated and audience == "owner" and on_device and not visual:
                 bound_speaker = verify()
-                # Final task questions belong to the same admitted conversation
-                # as their follow-ups, including after a local recognition miss.
-                status = native_text().task_status_request(heard)
-                if status:
+                # The shared conversation owns both task and room reads. An
+                # explicit room question still needs a fresh measurement.
+                route = native_text()
+                status = route.task_status_request(heard)
+                if status or route.room_read_request(heard):
                     from eva.application.direct_contact import _SPEAKER, split_device
 
                     if not _SPEAKER.match(split_device(prompt)[1]):
                         note_guest_turn(call)
+                    elif not status:
+                        previous = None
+                        if getattr(turns, "server_pcm", False):
+                            with turns.lock:
+                                if speaker_turn != f"{sid}:{turns.current}":
+                                    result = Superseded()
+                                    return
+                                room, turns.room_ref = turns.room_ref, None
+                            if room and room.speaker == bound_speaker and time.monotonic() < room.until:
+                                previous = room.subject
+                        room_subject = route.room_read_subject(heard, previous)
+                        explicit = route.room_read_explicit(heard, previous) if previous else None
+                        if explicit and room_subject and prompt.endswith(heard):
+                            prompt = prompt[:-len(heard)] + explicit
+                            delivery_words = explicit
+                            room_parent = room
+                        elif not room_subject:
+                            # Do not let an unconfirmed audible turn reach
+                            # back into an older private room conversation.
+                            note_guest_turn(call)
                     elif status[0]:
                         # A local read has no journal turn. Never choose a
                         # newer task by name or transfer this speaker's proof.
@@ -740,7 +764,7 @@ def live_codex_reply(service, call, clean, prepare, *, timeout):
                             result = Superseded()
                             return
             if not reply:
-                reply, error = deliver_once(service, call, prompt, audience, member, heard, deadline,
+                reply, error = deliver_once(service, call, prompt, audience, member, delivery_words, deadline,
                                             verify, run_deduped_voice_core_turn, accept=accept)
             else:
                 error = None
@@ -765,6 +789,13 @@ def live_codex_reply(service, call, clean, prepare, *, timeout):
                     with turns.lock:
                         if speaker_turn == f"{sid}:{turns.current}":
                             turns.reader_identity = (audience, str(member or ""))
+                            if room_subject and bound_speaker and isinstance(reply, RoomReading):
+                                from eva.operations.voice_core_session import _RoomReference
+                                turns.room_ref = _RoomReference(
+                                    room_subject, bound_speaker, turns.current,
+                                    room_parent.until if room_parent else time.monotonic() + 300,
+                                    room_parent.depth + 1 if room_parent else 1,
+                                )
         except Exception:
             result = "Ik kan de uitkomst niet bevestigen. Controleer eerst of het gelukt is."
         finally:

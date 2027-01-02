@@ -35,7 +35,7 @@ fn status_words(text: &str) -> String {
 }
 
 #[pyfunction]
-fn task_status_request(text: &str) -> Option<(bool, Option<String>)> {
+pub(crate) fn task_status_request(text: &str) -> Option<(bool, Option<String>)> {
     static STATUS: LazyLock<Regex> = LazyLock::new(|| full(&format!("(?i){}", task_status_pattern())));
     if text.contains(['\n', '\r']) || text.chars().count() > 400 {
         return None;
@@ -170,16 +170,108 @@ fn indoor(text: &str, normalized: &str) -> Option<Indoor> {
     Some((room.to_owned(), captures.name("humidity").map(|m| m.as_str().to_owned())))
 }
 
-// This grammar supplies only the requested quantity. Resolution still needs
-// an adjacent, source-bound question from the same private conversation.
-pub(crate) fn room_quantity(text: &str) -> Option<bool> {
-    static REFERENCE: LazyLock<Regex> = LazyLock::new(|| full(concat!(
-        r"(?:en )?(?:(?:hoe warm|hoe koud|hoe ?veel graden) is het daar(?: nu)?|",
-        r"(?:(?:wat|hoe hoog) is )?(?:daar (?:nu )?(?:de )?(?:temperatuur|luchtvochtigheid)|",
-        r"(?:nu )?(?:de )?(?:temperatuur|luchtvochtigheid) (?:daar|in (?:die|dezelfde) kamer)(?: nu)?))"
-    )));
-    let normalized = text.trim().trim_end_matches(['?', '.', '!']).trim_end().to_lowercase();
-    REFERENCE.is_match(&normalized).then(|| normalized.contains("luchtvochtigheid"))
+pub(crate) enum RoomRequest {
+    Complete(String, bool),
+    Area(String),
+    Quantity(bool),
+}
+
+type RoomSubject = (String, bool);
+
+impl RoomRequest {
+    pub(crate) fn resolve(self, previous: Option<RoomSubject>) -> Option<RoomSubject> {
+        match self {
+            Self::Complete(room, humidity) => Some((room, humidity)),
+            Self::Area(room) => Some((room, previous?.1)),
+            Self::Quantity(humidity) => Some((previous?.0, humidity)),
+        }
+    }
+}
+
+const AREA: &str = r"[\p{L}\p{N}]+(?:-[\p{L}\p{N}]+)*(?: [0-9]+)?";
+const UNSPECIFIED: &str = concat!(
+    "hier|daar|elders|thuis|huis|binnen|buiten|kamer|deze|die|dit|dat|andere|dezelfde|vorige|",
+    "nu|dan|ons|mij|jou|hem|haar|hen|jullie|de|het|en|of|niet|maar|morgen|gisteren|",
+    "temperatuur|luchtvochtigheid"
+);
+const QUANTITY: &str = concat!(
+    r"en (?:de )?(?:temperatuur|luchtvochtigheid)|",
+    r"(?:en )?(?:(?:hoe warm|hoe koud|hoe ?veel graden) is het daar(?: nu)?|",
+    r"(?:(?:wat|hoe hoog) is )?(?:daar (?:nu )?(?:de )?(?:temperatuur|luchtvochtigheid)|",
+    r"(?:nu )?(?:de )?(?:temperatuur|luchtvochtigheid) (?:daar|in (?:die|dezelfde) kamer)(?: nu)?))"
+);
+
+fn room_grammar(area: &str) -> String {
+    let prefix = INDOOR_PREFIX.replace("(?P<humidity>", "(?:");
+    let change = r"(?:en (?:in|op)|(?:nee,? )?ik bedoel(?:de)?(?: (?:in|op))?) (?:de |het )?";
+    format!(r"(?:(?:hé |hey )?eva,? )?(?:{QUANTITY}|{change}({area})|{prefix}({area})(?: nu| op dit moment)?)")
+}
+
+// The wall may defer speculative speech. Only the server can bind a room
+// and quantity to a previous read. JS uses a lookahead for excluded subjects.
+#[pyfunction]
+fn room_read_pattern() -> String {
+    room_grammar(&format!(r"(?!(?:{UNSPECIFIED})\b){AREA}"))
+}
+
+#[pyfunction]
+fn room_read_request(text: &str) -> bool {
+    room_request(text).is_some()
+}
+
+fn session_subject(request: RoomRequest, previous: Option<RoomSubject>) -> Option<RoomSubject> {
+    static NAME: LazyLock<Regex> = LazyLock::new(|| full(AREA));
+    request.resolve(previous.filter(|(room, _)| {
+        room.chars().count() <= 240 && NAME.is_match(room) && named_area(room)
+    }))
+}
+
+#[pyfunction]
+fn room_read_subject(text: &str, previous: Option<RoomSubject>) -> Option<RoomSubject> {
+    session_subject(room_request(text)?, previous)
+}
+
+#[pyfunction]
+fn room_read_explicit(text: &str, previous: Option<RoomSubject>) -> Option<String> {
+    let update = room_request(text)?;
+    if matches!(update, RoomRequest::Complete(..)) {
+        return None;
+    }
+    let (room, humidity) = session_subject(update, previous)?;
+    let quantity = if humidity { "luchtvochtigheid" } else { "temperatuur" };
+    let question = format!("Wat is de {quantity} in de {room}?");
+    // The full question will travel through the ordinary indoor read plan.
+    let parsed = voice_room(&question.to_lowercase())?;
+    (question.chars().count() <= 240 && parsed.0 == room && parsed.1.is_some() == humidity).then_some(question)
+}
+
+pub(crate) fn room_request(text: &str) -> Option<RoomRequest> {
+    static READ: LazyLock<Regex> = LazyLock::new(|| full(&room_grammar(AREA)));
+    if text.chars().count() > 240 || text.chars().any(char::is_control) {
+        return None;
+    }
+    let normalized = status_words(text).trim_end_matches(['?', '.', '!']).trim_end().to_lowercase();
+    let captures = READ.captures(&normalized)?;
+    if let Some(area) = captures.get(1) {
+        return named_area(area.as_str()).then(|| RoomRequest::Area(area.as_str().to_owned()));
+    }
+    if let Some(area) = captures.get(2) {
+        let room = area.as_str();
+        return named_area(room).then(|| RoomRequest::Complete(
+            room.to_owned(), normalized[..area.start()].contains("luchtvochtigheid"),
+        ));
+    }
+    Some(RoomRequest::Quantity(normalized.contains("luchtvochtigheid")))
+}
+
+fn named_area(room: &str) -> bool {
+    static EXCLUDED: LazyLock<Regex> = LazyLock::new(|| full(UNSPECIFIED));
+    let name = match room.split_once(' ') {
+        Some((name, number)) if number.bytes().all(|b| b.is_ascii_digit()) => name,
+        Some(_) => return false,
+        None => room,
+    };
+    name.chars().any(char::is_alphabetic) && !name.split('-').any(|part| EXCLUDED.is_match(part))
 }
 
 // Only complete, explicit subjects can establish a room.
@@ -202,16 +294,7 @@ pub(crate) fn closed_room(text: &str) -> Option<bool> {
     };
     // A single named area, optionally numbered, can be dynamic. A deictic
     // reference, a general location or an arbitrary phrase needs context.
-    let name = match room.split_once(' ') {
-        Some((name, number)) if number.bytes().all(|b| b.is_ascii_digit()) => name,
-        Some(_) => return Some(false),
-        None => room.as_str(),
-    };
-    Some(name.chars().any(char::is_alphabetic) && !matches!(name,
-        "hier" | "daar" | "elders" | "thuis" | "huis" | "binnen" | "buiten" | "kamer" |
-        "deze" | "die" | "dit" | "dat" | "andere" | "nu" | "dan" | "ons" | "mij" | "jou" |
-        "hem" | "haar" | "hen" | "jullie" | "de" | "het"
-    ))
+    Some(named_area(&room))
 }
 
 fn request(kind: &str, day: Option<i32>, focus: &str) -> Option<Request> {
@@ -577,6 +660,10 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(voice_fact, m)?)?;
     m.add_function(wrap_pyfunction!(voice_followup, m)?)?;
     m.add_function(wrap_pyfunction!(voice_room, m)?)?;
+    m.add_function(wrap_pyfunction!(room_read_pattern, m)?)?;
+    m.add_function(wrap_pyfunction!(room_read_request, m)?)?;
+    m.add_function(wrap_pyfunction!(room_read_subject, m)?)?;
+    m.add_function(wrap_pyfunction!(room_read_explicit, m)?)?;
     m.add_function(wrap_pyfunction!(voice_read, m)?)?;
     m.add_function(wrap_pyfunction!(task_status_pattern, m)?)?;
     m.add_function(wrap_pyfunction!(task_status_request, m)?)?;

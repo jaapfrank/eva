@@ -64,9 +64,9 @@ def test_room_read_waits_for_one_delayed_barrier_and_includes_queued_updates(mon
         from types import SimpleNamespace
         def project(registries, states, room, humidity, allow_sensor):
             assert states["light.yard"]["state"] == "on"
-            return 19.5
+            return True, 19.5
 
-        monkeypatch.setattr(home_assistant_context, "native_text", lambda: SimpleNamespace(ha_room_measurement=project))
+        monkeypatch.setattr(home_assistant_context, "native_text", lambda: SimpleNamespace(ha_room_reading=project))
         assert context.room_measurement("Tuin", False, allow_sensor=True) == 19.5
         assert len(probes) == 1
     assert not errors

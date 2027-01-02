@@ -1,6 +1,7 @@
 //! Request-only context selection for closed, timeless knowledge questions.
 //! No answers, tool selection, grants or persistent data are stored here.
 use super::*;
+use crate::speech_turn::{room_request, task_status_request, RoomRequest};
 pub(super) mod local;
 use regex::Regex;
 use std::sync::LazyLock;
@@ -171,18 +172,21 @@ fn unresolved_status(py: Python<'_>, answer: &str) -> PyResult<bool> {
 fn previous_question(item: &Obj<'_>, reply: &Obj<'_>, raw: &str) -> PyResult<bool> {
     let status = |question: &str| -> PyResult<Option<bool>> {
         let marked = reply.getattr_opt("private_task_status")?.as_ref().is_some_and(yes);
-        let named = crate::speech_turn::named_task_topic(question).is_some();
-        if !marked && !named {
+        let recognized = task_status_request(question).is_some();
+        if !marked && !recognized {
             return Ok(None);
         }
         // A completed status read says nothing about completion of the task.
         // A missing source or clarification still needs the original context.
-        Ok(Some(marked && named && !continuing_instruction(question)
+        Ok(Some(marked && recognized && !continuing_instruction(question)
             && !unresolved_status(item.py(), &field(reply, "text")?)?))
     };
     let closed_spoken = |question: &str, labeled: bool| -> PyResult<Option<bool>> {
         if let Some(valid) = status(question)? {
             return Ok(Some(labeled && valid));
+        }
+        if matches!(question.split_whitespace().next(), Some("en" | "and")) {
+            return Ok(Some(false));
         }
         if let Some(valid) = crate::speech_turn::closed_calendar(item.py(), question)? {
             return Ok(Some(valid));
@@ -203,9 +207,6 @@ fn previous_question(item: &Obj<'_>, reply: &Obj<'_>, raw: &str) -> PyResult<boo
             }
             let question = frame.get_item(2)?.extract::<String>()?;
             if question.contains(['[', ']', '\n', '\r']) {
-                return Ok(false);
-            }
-            if matches!(question.split_whitespace().next(), Some(word) if word.eq_ignore_ascii_case("en") || word.eq_ignore_ascii_case("and")) {
                 return Ok(false);
             }
             let question = question.to_lowercase();
@@ -233,9 +234,6 @@ fn previous_question(item: &Obj<'_>, reply: &Obj<'_>, raw: &str) -> PyResult<boo
     } else {
         raw.to_lowercase()
     };
-    if matches!(request.split_whitespace().next(), Some("en" | "and")) {
-        return Ok(false);
-    }
     if spoken {
         if let Some(valid) = closed_spoken(&request, true)? {
             return Ok(valid);
@@ -282,6 +280,26 @@ pub(crate) fn needs_context(recent: &Obj<'_>) -> PyResult<bool> {
         let role = field(&item, "role")?.to_lowercase();
         match role.as_str() {
             "user" | "gebruiker" => {
+                if index + 1 < recent.len()? {
+                    let reply = recent.get_item(index + 1)?;
+                    if reply.getattr_opt("room_measurement")?.as_ref().is_some_and(yes) {
+                        // Closing one answered request never borrows a subject.
+                        // Its original anchor may have left the history window.
+                        if pending || !completed_pair(&item, &reply)? || !yes(&reply.getattr("local_answer")?) {
+                            return Ok(true);
+                        }
+                        let direct = item.py().import("eva.application.direct_contact")?;
+                        let Some(speaker) = room_speaker(&direct, &raw)? else { return Ok(true) };
+                        let words = direct.call_method1("routing_text", (&raw,))?;
+                        let Some(request) = room_request(words.extract::<&str>()?) else { return Ok(true) };
+                        if !speaker.is_empty() && !matches!(request, RoomRequest::Complete(..))
+                            && !reply.getattr("playback_status")?.eq("completed")? {
+                            return Ok(true);
+                        }
+                        pending = true;
+                        continue;
+                    }
+                }
                 // Calendar, room and status questions require a completed
                 // source pair, even when their punctuation looks like ordinary text.
                 let closed = match crate::speech_turn::closed_calendar(item.py(), &raw)? {
@@ -292,7 +310,7 @@ pub(crate) fn needs_context(recent: &Obj<'_>) -> PyResult<bool> {
                     return Ok(true);
                 }
                 if closed.is_some() || !closed_request(&text)
-                    || crate::speech_turn::named_task_topic(&raw).is_some()
+                    || task_status_request(&raw).is_some()
                 {
                     if pending || index + 1 >= recent.len()? {
                         return Ok(true);
@@ -313,7 +331,7 @@ pub(crate) fn needs_context(recent: &Obj<'_>) -> PyResult<bool> {
                 // An archived exchange is explicitly marked as historical. A
                 // finished one-off exchange on another channel is not a new task.
                 if open_question(answer)
-                    || (crate::speech_turn::named_task_topic(request).is_some()
+                    || (task_status_request(request).is_some()
                         && unresolved_status(item.py(), answer)?)
                     || (!closed_request(request) && continuing_instruction(request))
                 {
@@ -423,36 +441,41 @@ fn plain_private(turn: &Obj<'_>) -> PyResult<bool> {
     Ok(true)
 }
 
-// Use only the subject of the last verified read. Never use a number or a
-// device name from generated prose. The provider resolves the room again.
-#[pyfunction]
-pub(super) fn room_reference(
-    turn: &Obj<'_>, recent: &Obj<'_>, words: &str,
+// A label can only break continuity. Empty means ordinary text, None means
+// an interrupted turn or an unrecognised speaker frame.
+fn room_speaker(direct: &Obj<'_>, raw: &str) -> PyResult<Option<String>> {
+    if raw.contains(['\n', '\r']) || direct.call_method1("after_unbound_turn", (raw,))?.is_truthy()? {
+        return Ok(None);
+    }
+    let rest = direct.call_method1("split_device", (raw,))?.get_item(1)?;
+    if !rest.extract::<&str>()?.trim_start().starts_with('[') {
+        return Ok(Some(String::new()));
+    }
+    let speaker = direct.getattr("_SPEAKER")?.call_method1("match", (&rest,))?;
+    if speaker.is_none() {
+        return Ok(None);
+    }
+    let prefix = speaker.get_item(0)?.extract::<String>()?;
+    Ok(prefix.rsplit_once(" (").map(|(name, _)| name.to_owned()))
+}
+
+// Walk the adjacent committed reads backwards, taking the newest explicit
+// value of each field. Require a complete source within the journal window
+// even if two partial questions happen to specify both fields.
+fn measured_room(
+    recent: &Obj<'_>, n: usize, raw: &str, mut before: String,
 ) -> PyResult<Option<(String, bool)>> {
-    use crate::speech_turn::{closed_room, room_quantity, voice_room};
-    let Some(humidity) = room_quantity(words) else { return Ok(None) };
-    let n = recent.len()?;
-    if n < 2 || !plain_private(turn)? || turn.py().import("eva.application.guest_conversation")?
-        .call_method1("guest_turn", (turn,))?.is_truthy()? {
-        return Ok(None);
-    }
-    let direct = turn.py().import("eva.application.direct_contact")?;
-    let raw = field(turn, "text")?;
-    if direct.call_method1("after_unbound_turn", (&raw,))?.is_truthy()?
-        || !direct.call_method1("routing_text", (&raw,))?.eq(words)? {
-        return Ok(None);
-    }
-    let timestamp = turn.py().import("eva.contracts.timestamps")?.getattr("parse_utc_timestamp")?;
-    let now = timestamp.call1((turn.getattr("occurred_at")?,))?;
-    let speaker = |text: &str| text.split_once("[Stemherkenning: geverifieerde spreker is ")
-        .and_then(|(_, label)| label.split_once(" (")).map(|(name, _)| name.to_owned());
-    let current_speaker = speaker(&raw);
-    let mut before = field(turn, "occurred_at")?;
-    for end in (2..=n).rev().step_by(2) {
+    let direct = recent.py().import("eva.application.direct_contact")?;
+    let Some(speaker) = room_speaker(&direct, raw)? else { return Ok(None) };
+    let timestamp = recent.py().import("eva.contracts.timestamps")?.getattr("parse_utc_timestamp")?;
+    let now = timestamp.call1((&before,))?;
+    let mut series = Vec::new();
+    for end in (2..=n).rev().step_by(2).take(6) {
         let user = recent.get_item(end - 2)?;
         let reply = recent.get_item(end - 1)?;
         if !matches!(field(&user, "role")?.as_str(), "Gebruiker" | "user")
             || !completed_pair(&user, &reply)? || !yes(&reply.getattr("local_answer")?)
+            || !reply.getattr_opt("room_measurement")?.as_ref().is_some_and(yes)
             || field(&reply, "occurred_at")? > before {
             return Ok(None);
         }
@@ -462,26 +485,39 @@ pub(super) fn room_reference(
             return Ok(None);
         }
         let previous = field(&user, "text")?;
-        if previous.contains(['\r', '\n']) || direct.call_method1("after_unbound_turn", (&previous,))?.is_truthy()? {
+        if room_speaker(&direct, &previous)?.as_ref() != Some(&speaker)
+            || (!speaker.is_empty() && !reply.getattr("playback_status")?.eq("completed")?) {
             return Ok(None);
         }
-        if current_speaker != speaker(&previous) {
-            return Ok(None);
+        let subject = direct.call_method1("routing_text", (&previous,))?;
+        let Some(request) = room_request(subject.extract::<&str>()?) else { return Ok(None) };
+        let complete = matches!(request, RoomRequest::Complete(..));
+        series.push(request);
+        if complete {
+            return Ok(series.into_iter().rev().fold(None, |state, request| request.resolve(state)));
         }
-        let subject = direct.call_method1("routing_text", (&previous,))?.extract::<String>()?.to_lowercase();
-        if previous.contains("[Stemherkenning:") && !reply.getattr("playback_status")?.eq("completed")? {
-            return Ok(None);
-        }
-        if room_quantity(&subject).is_some() {
-            continue;
-        }
-        if closed_room(&subject) != Some(true) {
-            return Ok(None);
-        }
-        let area = voice_room(&subject).map(|(name, _)| (name, humidity));
-        return Ok(area);
     }
     Ok(None)
+}
+
+// Never reuse an earlier value. Only a missing room or quantity may be
+// supplied to the provider, which resolves the room and measures again.
+#[pyfunction]
+pub(super) fn room_reference(
+    turn: &Obj<'_>, recent: &Obj<'_>, words: &str,
+) -> PyResult<Option<(String, bool)>> {
+    let Some(request) = room_request(words) else { return Ok(None) };
+    if matches!(request, RoomRequest::Complete(..)) || recent.len()? < 2 || !plain_private(turn)?
+        || turn.py().import("eva.application.guest_conversation")?
+            .call_method1("guest_turn", (turn,))?.is_truthy()? {
+        return Ok(None);
+    }
+    let raw = field(turn, "text")?;
+    if !turn.py().import("eva.application.direct_contact")?.call_method1("routing_text", (&raw,))?.eq(words)? {
+        return Ok(None);
+    }
+    let previous = measured_room(recent, recent.len()?, &raw, field(turn, "occurred_at")?)?;
+    Ok(request.resolve(previous))
 }
 
 #[pyfunction]

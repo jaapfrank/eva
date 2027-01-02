@@ -524,6 +524,8 @@ class RecentConversationMessage:
     local_answer: bool = False
     # A committed answer to a private status question, never a work outcome or a room source.
     private_task_status: bool = False
+    # A committed room lookup may also establish that a reading is unavailable.
+    room_measurement: bool = False
 
     def __post_init__(self) -> None:
         _native().journal_validate(self, "RecentConversationMessage")

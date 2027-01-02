@@ -434,6 +434,108 @@ def test_reader_pins_microphone_transport_after_setting_change(tmp_path, monkeyp
         hub.close_all()
 
 
+async def _play_reply(service, body, text, event):
+    from collections.abc import AsyncGenerator
+    from starlette.responses import StreamingResponse
+    from eva.operations.display_speech import speak
+
+    response = speak(service, dict(body, speech_for=body["turn_id"], text=text))
+    assert isinstance(response, StreamingResponse)
+    assert isinstance(response.body_iterator, AsyncGenerator)
+    async for _ in response.body_iterator:
+        if event == "interrupted":
+            await response.body_iterator.aclose()
+            break
+
+
+@pytest.mark.parametrize("event", [
+    "chain", "guest", "switch", "missing", "wrong_id", "expired", "depth", "interrupted", "no_proof", "other",
+])
+def test_spoken_room_requires_fresh_core_and_previous_owner_playback(call, monkeypatch, event):
+    import asyncio
+    from time import monotonic
+    from eva.application.direct_contact import after_unbound_turn, routing_text
+    from eva.operations import display_stream, voice_speaker_routing as routing, wall_dashboard
+    from eva.operations.appliance_core_reply import spoken_result
+    from eva.operations.voice_core_session import microphone
+
+    service, request, handler = call
+    _, turns = microphone(service._realtime_hub, request)
+    turns.server_audio = turns.server_pcm = turns.bind_speaker_turn = True
+    service._load_state = lambda: {}
+    service.private_pocket_handoff = None
+    service._foreground_work = Mock()
+    service._fastpath = SimpleNamespace(verified_home_read=Mock(return_value="Verouderd."))
+    handler.side_effect = lambda text: routing.live_codex_reply(
+        service, voice.current_codex_voice_call(), text, routing.prepare_shared_voice_core_turn, timeout=2,
+    )
+    monkeypatch.setattr(wall_dashboard, "wall_guest", lambda *_: False)
+    identity = {"display_name": "Test", "similarity_pct": 90}
+    probe = Mock(return_value=(identity, "owner-test", "owner", None))
+    monkeypatch.setattr(routing, "_speaker_route", probe)
+    questions = [
+        "Hoe warm is het in de woonkamer?", "Wat is daar nu de temperatuur?",
+        "En de luchtvochtigheid?", "En in de keuken?", "Nee, ik bedoel de woonkamer.",
+    ]
+    answers = ["20 graden.", "21 graden.", "52 procent.", "46 procent.", "53 procent."]
+    explicit = [
+        questions[0], "Wat is de temperatuur in de woonkamer?", "Wat is de luchtvochtigheid in de woonkamer?",
+        "Wat is de luchtvochtigheid in de keuken?", "Wat is de luchtvochtigheid in de woonkamer?",
+    ]
+    provider = "model" if event == "no_proof" else "core:room-measurement"
+    service._try_core_conversation_turn = Mock(side_effect=[
+        (spoken_result(text, provider), None) for text in answers
+    ] if event == "chain" else [(spoken_result(answers[0], provider), None), ("Welke kamer?", None)])
+
+    for i, words in enumerate(questions if event == "chain" else questions[:2]):
+        if i and event == "guest":
+            probe.return_value = (None, "", "guest", None)
+        if i and event == "switch":
+            probe.return_value = (identity, "owner-other", "owner", None)
+        if i and event == "expired":
+            assert turns.room_ref is not None
+            turns.room_ref = turns.room_ref._replace(until=monotonic() - 1)
+        if i and event == "depth":
+            assert turns.room_ref is not None
+            turns.room_ref = turns.room_ref._replace(depth=7)
+        if i and event == "other":
+            turns.admit("intervening")
+        body = dict(request, turn_id=f"u{i}", transcript=words, stream_audio=True)
+        if i and event != "missing":
+            body["played_turn_id"] = "alien" if event == "wrong_id" else f"u{i-1}"
+        output = turns.reader = display_stream._Output(capacity=3)
+        output.packets.put_nowait("AQI=")
+        output.packets.put_nowait(None)
+        result = submit_voice_turn(service, body)
+        with pytest.raises(InactiveTurn):
+            submit_voice_turn(service, body)
+        assert service._try_core_conversation_turn.call_count == i + 1
+        sent = service._try_core_conversation_turn.call_args
+        if i and event != "chain":
+            assert turns.room_ref is None and not result.get("room_reading")
+            assert "woonkamer" not in sent.args[0]
+            assert result["text"] == "Welke kamer?"
+            if event == "guest":
+                assert sent.kwargs["audience_mode"] == "guest"
+            else:
+                assert after_unbound_turn(sent.args[0])
+            break
+        assert routing_text(sent.args[0]) == explicit[i]
+        assert sent.args[0].startswith("[Stemherkenning:")
+        assert result["text"] == answers[i]
+        assert bool(result.get("room_reading")) == (event != "no_proof")
+        asyncio.run(_play_reply(service, body, result["text"], event))
+        if event in {"interrupted", "no_proof"}:
+            assert turns.room_ref is None
+        else:
+            assert turns.room_ref is not None and turns.room_ref.delivered
+            assert answers[i] not in repr(turns.room_ref)
+            if not i:
+                until = turns.room_ref.until
+            assert turns.room_ref.until == until and turns.room_ref.depth == i + 1
+    service._fastpath.verified_home_read.assert_not_called()
+
+
 def test_quiet_input_preserves_one_weather_subject_without_extending_it(call):
     from eva.operations.appliance_core_reply import PublicFact
     from eva.operations.voice_core_session import microphone
@@ -731,7 +833,6 @@ def test_local_task_followup_needs_completed_audio_and_same_fresh_speaker(call, 
     from eva.application.work_result_presentation import UNCONFIRMED_WORK
     from eva.operations import appliance_maintenance_status, display_stream, voice_speaker_routing as routing
     from eva.operations import wall_dashboard, wall_task_audio
-    from eva.operations.display_speech import speak
     from eva.operations.voice_core_session import microphone, prepare_voice_audio
 
     service, request, handler = call
@@ -768,18 +869,7 @@ def test_local_task_followup_needs_completed_audio_and_same_fresh_speaker(call, 
     assert turns.task_ref and not turns.task_ref.delivered
     turns.last_clip = (display_stream._digest(first["text"]), monotonic() + 10, ("AQI=",), ("owner", ""))
 
-    async def consume():
-        from collections.abc import AsyncGenerator
-        from starlette.responses import StreamingResponse
-        response = speak(service, dict(audio, speech_for="local_1", text=first["text"]))
-        assert isinstance(response, StreamingResponse)
-        assert isinstance(response.body_iterator, AsyncGenerator)
-        async for _ in response.body_iterator:
-            if event == "interrupted":
-                await response.body_iterator.aclose()
-                break
-
-    asyncio.run(consume())
+    asyncio.run(_play_reply(service, audio, first["text"], event))
     if event == "interrupted":
         assert turns.task_ref is None
     else:

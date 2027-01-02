@@ -480,6 +480,10 @@ def response(service, call, turns, tid, text, check, permitted):
                 ref = turns.task_ref
                 if ref and ref.source == tid and turns.current == tid:
                     turns.task_ref = ref._replace(delivered=True) if completed and private_task else None
+                room = turns.room_ref
+                if room and room.source == tid and turns.current == tid:
+                    delivered = completed and turns.server_pcm and identity and identity[0] == "owner"
+                    turns.room_ref = room._replace(delivered=True) if delivered else None
                 # Another authorized question may reuse the fully delivered audio.
                 # Never extend its original lifetime on repeated playback.
                 if (completed and private_task and replay and clip and turns.current == tid

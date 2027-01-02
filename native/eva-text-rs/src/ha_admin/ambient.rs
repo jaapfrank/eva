@@ -2,7 +2,17 @@
 //! No target temperatures, device labels or other observations leave this module.
 use super::*;
 
+pub(super) fn restored(attrs: &Map<'_>) -> PyResult<bool> {
+    // A fresh socket barrier can still return a value restored at startup.
+    Ok(attrs
+        .get_item("restored")?
+        .is_some_and(|v| !matches!(v.extract::<bool>(), Ok(false))))
+}
+
 fn reading(attrs: &Map<'_>, state: &str, sensor: bool, humidity: bool) -> PyResult<Option<f64>> {
+    if restored(attrs)? {
+        return Ok(None);
+    }
     let raw = if sensor {
         if state.len() > 32
             || !state
@@ -67,34 +77,56 @@ fn ambient_label(name: &str, room: &str, humidity: bool) -> bool {
         })
 }
 
-// Inventory and REST have no fenced live registry. Reuse the same selection,
-// unit and ambiguity checks, without admitting even a named sensor here.
+// A generic original_name identifies the quantity, not the environment.
+// Neither an entity override nor an area assignment can erase a more
+// specific device label (for example a door, appliance or outdoor probe).
+fn ambient_sensor<'p>(
+    record: &Map<'p>,
+    attrs: &Map<'p>,
+    device: &Map<'p>,
+    room: &str,
+    canonical: &str,
+    humidity: bool,
+) -> PyResult<bool> {
+    let mut labelled = false;
+    for (row, key) in [
+        (record, "name"),
+        (attrs, "friendly_name"),
+        (device, "name_by_user"),
+        (device, "name"),
+    ] {
+        let label = field(row, key)?;
+        if label.is_none() {
+            continue;
+        }
+        let name = folded(row.py(), label.extract::<&str>()?.trim())?;
+        if name.is_empty() {
+            continue;
+        }
+        if !ambient_label(&name, room, humidity) && !ambient_label(&name, canonical, humidity) {
+            return Ok(false);
+        }
+        // The current device name may veto a reading but never authorize one.
+        // A user-assigned name supersedes the hardware's default name.
+        if row.is(device) {
+            break;
+        }
+        labelled = true;
+    }
+    Ok(labelled)
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Source {
+    Label,
+    RoomSensor,
+    RoomThermostat,
+}
+
+// Inventory and REST have no fenced live registry. Never admit sensors there.
 #[pyfunction]
 fn ha_thermostat(data: &Map<'_>, room: &str, humidity: bool) -> PyResult<Option<f64>> {
-    let py = data.py();
-    let states = PyDict::new(py);
-    for row in field(data, "entities")?.try_iter()? {
-        let row = row?;
-        let key = row.get_item("entity_id")?;
-        let id = key.extract::<&str>()?;
-        if id.starts_with("climate.") {
-            if states.contains(id)? {
-                return Ok(None);
-            }
-            states.set_item(id, row)?;
-        }
-    }
-    let areas = PyList::empty(py);
-    let lookup = Search::new(data, "")?.areas;
-    for area in field(data, "areas")?.try_iter()? {
-        let area = area?.cast_into::<PyDict>()?.copy()?;
-        let names = lookup.get_item(field(&area, "area_id")?)?;
-        area.set_item("aliases", names)?;
-        areas.append(area)?;
-    }
-    let registry =
-        row!(py, "areas" => areas, "entities" => states.values(), "devices" => PyList::empty(py));
-    ha_room_measurement(&registry, &states, room, humidity, false)
+    Ok(measurement(data, None, room, humidity, false)?.1)
 }
 
 #[pyfunction]
@@ -105,9 +137,41 @@ fn ha_room_measurement<'p>(
     humidity: bool,
     allow_sensor: bool,
 ) -> PyResult<Option<f64>> {
+    Ok(ha_room_reading(registry, states, room, humidity, allow_sensor)?.1)
+}
+
+#[pyfunction]
+fn ha_room_reading<'p>(
+    registry: &Map<'p>,
+    states: &Map<'p>,
+    room: &str,
+    humidity: bool,
+    allow_sensor: bool,
+) -> PyResult<(bool, Option<f64>)> {
+    measurement(registry, Some(states), room, humidity, allow_sensor)
+}
+
+fn measurement<'p>(
+    registry: &Map<'p>,
+    states: Option<&Map<'p>>,
+    room: &str,
+    humidity: bool,
+    allow_sensor: bool,
+) -> PyResult<(bool, Option<f64>)> {
     let py = registry.py();
-    let aliases = PyDict::new(py);
-    let areas = index(&field(registry, "areas")?, "area_id", Some(&aliases))?;
+    let areas = field(registry, "areas")?;
+    let (areas, aliases) = if states.is_some() {
+        let aliases = PyDict::new(py);
+        (index(&areas, "area_id", Some(&aliases))?, aliases)
+    } else {
+        let mut aliases = PyDict::new(py);
+        if let Some(search) = registry.get_item("_search_aliases")? {
+            if let Some(names) = search.cast::<PyDict>()?.get_item("areas")? {
+                aliases = names.cast_into::<PyDict>()?;
+            }
+        }
+        (index(&areas, "area_id", None)?, aliases)
+    };
     let mut selected = None;
     let mut canonical = String::new();
     for (id, area) in &areas {
@@ -120,61 +184,78 @@ fn ha_room_measurement<'p>(
         }
         if matched {
             if selected.replace(id.as_str()).is_some() {
-                return Ok(None);
+                return Ok((false, None));
             }
             canonical = name;
         }
     }
 
-    // Only keep references for potential readings, not a second household inventory.
-    let mut candidates = Index::new();
-    for (key, state) in states.iter() {
-        let id = key.extract::<&str>()?;
-        let sensor = id.starts_with("sensor.");
-        if sensor && allow_sensor && selected.is_some() {
-            let attrs = state.get_item("attributes")?;
-            if !field(attrs.cast::<PyDict>()?, "device_class")?.eq(if humidity {
-                "humidity"
-            } else {
-                "temperature"
-            })? {
+    let known = selected.is_some();
+    // Join the eligible states to their registry entries in one table. An
+    // inventory or REST row already contains both parts of the observation.
+    let mut candidates = BTreeMap::new();
+    if let Some(live) = states {
+        let class = if humidity { "humidity" } else { "temperature" };
+        for (key, state) in live.iter() {
+            let id = key.extract::<&str>()?;
+            if allow_sensor && known && id.starts_with("sensor.") {
+                let attrs = state.get_item("attributes")?;
+                if !field(attrs.cast::<PyDict>()?, "device_class")?.eq(class)? {
+                    continue;
+                }
+            } else if !id.starts_with("climate.") {
                 continue;
             }
-        } else if !id.starts_with("climate.") {
-            continue;
+            let Some(row) = source::ha_source_row(&state, id, true)? else {
+                return Ok((known, None));
+            };
+            candidates.insert(id.to_owned(), (row, None));
         }
-        let Some(row) = source::ha_source_row(&state, id, false)? else {
-            return Ok(None);
-        };
-        candidates.insert(id.to_owned(), row);
     }
-    let mut records = Index::new();
-    for row in field(registry, "entities")?.cast::<PyList>()?.iter() {
-        let record = row.cast_into::<PyDict>()?;
+    for row in field(registry, "entities")?.try_iter()? {
+        let record = row?.cast_into::<PyDict>()?;
         let key = field(&record, "entity_id")?;
         let id = key.extract::<&str>()?;
-        if candidates.contains_key(id) && records.insert(id.to_owned(), record).is_some() {
-            return Ok(None);
+        if states.is_none() && id.starts_with("climate.") {
+            let Some(state) = source::ha_source_row(record.as_any(), id, false)? else {
+                return Ok((known, None));
+            };
+            if candidates
+                .insert(id.to_owned(), (state, Some(record)))
+                .is_some()
+            {
+                return Ok((known, None));
+            }
+        } else if let Some((_, entry)) = candidates.get_mut(id) {
+            if entry.replace(record).is_some() {
+                return Ok((known, None));
+            }
         }
     }
-    let devices = index(&field(registry, "devices")?, "id", None)?;
+    let devices = if states.is_some() {
+        index(&field(registry, "devices")?, "id", None)?
+    } else {
+        Index::new()
+    };
     let none = PyDict::new(py);
     let labels = [
         room.to_string(),
         format!("thermostaat {room}"),
         format!("{room} thermostaat"),
     ];
-    let mut climate = None;
-    let mut sensors = Vec::new();
-    for (id, row) in &candidates {
+    let mut best = None;
+    for (id, (row, record)) in &candidates {
         let sensor = id.starts_with("sensor.");
-        let reg = records.get(id).unwrap_or(&none);
+        let reg = record.as_ref().unwrap_or(&none);
         let device = field(reg, "device_id")?;
-        let dev = device
-            .extract::<&str>()
-            .ok()
-            .and_then(|d| devices.get(d))
-            .unwrap_or(&none);
+        let dev = if states.is_some() && !device.is_none() {
+            let Some(dev) = devices.get(device.extract::<&str>()?) else {
+                continue;
+            };
+            dev
+        } else {
+            &none
+        };
         if !field(reg, "disabled_by")?.is_none()
             || field(reg, "disabled")?.is_truthy()?
             || !field(reg, "hidden_by")?.is_none()
@@ -187,33 +268,36 @@ fn ha_room_measurement<'p>(
         let area = area.extract::<&str>()?;
         let assigned = !area.is_empty() && selected == Some(area);
         // A label cannot override an explicit binding to a different area.
-        if !area.is_empty() && !areas.is_empty() && !assigned {
+        if !area.is_empty() && (states.is_some() || !areas.is_empty()) && !assigned {
             continue;
         }
         let attrs = field(row, "attributes")?.cast_into::<PyDict>()?;
-        let label = first(
-            py,
-            &[
-                (reg, "name"),
-                (&attrs, "friendly_name"),
-                (reg, "original_name"),
-            ],
-            "",
-        )?;
-        let name = folded(py, label.extract::<&str>()?)?;
-        if sensor {
-            if !assigned
-                || !(ambient_label(&name, room, humidity)
-                    || ambient_label(&name, &canonical, humidity))
-            {
+        let source = if sensor {
+            if !assigned || !ambient_sensor(reg, &attrs, dev, room, &canonical, humidity)? {
                 continue;
             }
-        } else if !assigned
-            && !labels.contains(&name)
-            && !labels.contains(&id[8..].replace('_', " "))
-        {
-            continue;
-        }
+            Source::RoomSensor
+        } else if assigned {
+            Source::RoomThermostat
+        } else {
+            // A renamed thermostat can retain its original room in the ID.
+            // Even a fresh REST read cannot use that ID over a current label.
+            let label = first(
+                py,
+                &[
+                    (reg, "name"),
+                    (&attrs, "friendly_name"),
+                    (reg, "original_name"),
+                ],
+                "",
+            )?;
+            let name = folded(py, label.extract::<&str>()?.trim())?;
+            let use_id = name.is_empty() || name == id.as_str();
+            if !labels.contains(&name) && !(use_id && labels.contains(&id[8..].replace('_', " "))) {
+                continue;
+            }
+            Source::Label
+        };
         let status = field(row, "state")?;
         let state = status.extract::<&str>().unwrap_or_default().trim();
         if state.is_empty()
@@ -223,23 +307,20 @@ fn ha_room_measurement<'p>(
             continue;
         }
         if let Some(value) = reading(&attrs, state, sensor, humidity)? {
-            if sensor {
-                sensors.push(value);
-            } else if climate.replace(value).is_some() {
-                return Ok(None);
+            // Equal evidence is ambiguous. A weaker label can neither
+            // displace nor break a tie between explicitly bound sources.
+            match &best {
+                Some((prior, _)) if prior > &source => {}
+                Some((prior, _)) if prior == &source => best = Some((source, None)),
+                _ => best = Some((source, Some(value))),
             }
         }
     }
-    Ok(climate.or_else(|| {
-        if sensors.len() == 1 {
-            sensors.pop()
-        } else {
-            None
-        }
-    }))
+    Ok((known, best.and_then(|(_, value)| value)))
 }
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(ha_thermostat, m)?)?;
+    m.add_function(wrap_pyfunction!(ha_room_reading, m)?)?;
     m.add_function(wrap_pyfunction!(ha_room_measurement, m)?)
 }
