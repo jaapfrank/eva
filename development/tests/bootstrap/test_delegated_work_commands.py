@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from uuid import UUID
@@ -9,7 +10,7 @@ import pytest
 
 from eva.adapters.postgres.operational_timeline import external_timeline_scope
 from eva.application.conversation import ConversationTurn
-from eva.bootstrap.delegated_work_commands import DelegatedWorkConversationCommands
+from eva.bootstrap.delegated_work_commands import DelegatedWorkConversationCommands, wall_task_reply
 
 OWNER = UUID("33333333-3333-3333-3333-333333333333")
 BINDING = UUID("44444444-4444-4444-4444-444444444444")
@@ -102,6 +103,67 @@ def _commands(store: FakeStore) -> DelegatedWorkConversationCommands:
         principal_binding_id=BINDING,
         clock=lambda: NOW,
     )
+
+
+def test_wall_rechecks_task_source_after_loss_without_restarting(monkeypatch):
+    from eva.adapters.postgres import work_reply
+    from eva.adapters.postgres.work_source_retention import WorkSourceUnavailable
+
+    store = FakeStore()
+    service = _commands(store)._service
+    dashboard = f"dashboard:{BINDING}"
+    prefix = "[Stemherkenning: geverifieerde spreker is Test (89% stemmatch)] "
+    question = replace(_turn(prefix + "Is de begroting klaar?"), conversation_id=dashboard)
+    channels = (dashboard, "telegram:101")
+    sources = SimpleNamespace(_owner=OWNER, _binding=BINDING, owner_identity=lambda **kw: {},
+                              _private_channels=lambda turn: channels)
+    runtime = SimpleNamespace(_delegated_work_owner_service=service, private_person_memory_sources=lambda pid: sources)
+    reads = []
+
+    def lookup(owner_service, turn, subject, allowed_channels):
+        assert owner_service is service and allowed_channels == channels
+        reads.append(subject)
+        if subject != "begroting":
+            return None
+        if len(reads) == 1:
+            raise WorkSourceUnavailable("private source details")
+        return store._work(state="succeeded", result=SimpleNamespace(output="Het totaal is honderd euro."))
+
+    monkeypatch.setattr(work_reply, "named_owner_work", lookup)
+    before = len(store.validated)
+    assert wall_task_reply(runtime, question) == "Ik kan nu niet controleren of het gelukt is. Ik voer niets opnieuw uit."
+    assert len(store.validated) > before
+    followup = replace(question, message_id="wall:2", text=prefix + "Is het al gelukt met de begroting?")
+    assert wall_task_reply(runtime, followup) == "Het totaal is honderd euro."
+    assert wall_task_reply(runtime, replace(question, text=prefix + "Is de koffie klaar?")) is None
+    assert wall_task_reply(runtime, replace(question, text=prefix + "Is de begroting klaar? Verstuur die.")) is None
+    assert wall_task_reply(runtime, replace(question, text="Is de begroting klaar?")) is None
+    other = replace(_turn(question.text, principal_id="guest"), conversation_id=dashboard)
+    assert wall_task_reply(runtime, other) is None
+    assert reads == ["begroting", "begroting", "koffie"]
+    # Losing a channel while checking the source must also suppress the notice.
+    reads.clear()
+    grants = iter((channels, (dashboard,)))
+    sources._private_channels = lambda turn: next(grants)
+    assert wall_task_reply(runtime, question) is None
+    assert reads == ["begroting"]
+    assert not store.admitted and not store.stopped
+
+
+def test_private_status_distinguishes_a_stop_request_from_a_confirmed_stop(monkeypatch):
+    from eva.adapters.postgres import work_reply
+
+    store = FakeStore()
+    commands = _commands(store)
+    work = store._work(state="call_started", stop_requested_at=NOW)
+    monkeypatch.setattr(work_reply, "preceding_work", lambda service, turn: (work,))
+    question = _turn("Is het gelukt?")
+    pending = commands.handle(question, principal_binding_id=BINDING)
+    assert pending and "stopverzoek" in pending.text and "nog niet bevestigd" in pending.text
+    work.state = "stopped"
+    confirmed = commands.handle(replace(question, message_id="telegram:owner:102"), principal_binding_id=BINDING)
+    assert confirmed and "De opdracht is gestopt" in confirmed.text
+    assert not store.admitted and not store.stopped
 
 
 def test_owner_can_spawn_one_sealed_replay_safe_research_task() -> None:

@@ -139,22 +139,40 @@ def named_owner_work(service, turn, topic: str, channels: tuple[str, ...]):
     if len(rows) >= 9:
         return None
     pattern = re.compile(r"(?<!\w)" + re.escape(topic) + r"(?!\w)", re.IGNORECASE)
-    selected = None
-    for work in rows:
+    attempts = {}
+    requested_at = datetime.fromisoformat(turn.occurred_at)
+    for work in sorted(rows, key=lambda row: row.spec.generation):
         spec = work.spec
-        if type(spec) is not DelegatedDigitalWorkSpec or work.updated_at > datetime.fromisoformat(turn.occurred_at):
+        if type(spec) is not DelegatedDigitalWorkSpec or work.updated_at > requested_at:
             return None
         source = spec.source
         same_owner = source.principal_id == turn.principal_id
         private_bridge = source.conversation_id.startswith("telegram:") and source.principal_id == source.conversation_id
         if source.conversation_id not in channels or not (same_owner or private_bridge):
             return None
+        # Admission binds a resume to one immutable execution. Count only its
+        # current attempt, never merge siblings from a multi-part request.
+        prior = attempts.get(spec.execution_id)
+        if prior is not None and (
+                spec.generation != prior.spec.generation + 1
+                or spec.parent_task_id != prior.spec.work_id
+                or spec.source != prior.spec.source
+                or spec.source_ingress_sha256 != prior.spec.source_ingress_sha256
+                or spec.task != prior.spec.task
+                or prior.state not in {"failed", "ambiguous", "needs_help", "stopped"}):
+            return None
+        attempts[spec.execution_id] = work
+    selected = None
+    for work in attempts.values():
+        spec = work.spec
+        if not pattern.search(spec.task):
+            continue
         with retained_source_guard(service, spec, compacted_result=True) as original:
             if original is None:
                 # A verified compacted ingress grants no right to restore
                 # its words. Only a named retained result may be consulted.
                 if (work.state not in {"verified", "succeeded"} or not work.result
-                        or not pattern.search(work.title) or not pattern.search(spec.task)):
+                        or not pattern.search(work.title)):
                     return None
             else:
                 if original.project_id is not None or original.observation_binding is not None:

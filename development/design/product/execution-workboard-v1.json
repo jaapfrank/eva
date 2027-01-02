@@ -847,7 +847,7 @@
     "title": "Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen",
     "status": "in_progress",
     "doneWhen": "Een echte interne fout wordt zonder nieuwe eigenaaropdracht idempotent aan een blijvend hersteldoel gekoppeld, met oorspronkelijke bron, huidige release, privacy en status. Na daadwerkelijke registratie/uitvoering volgt één korte passende melding; herhaling bundelt bewijs in hetzelfde doel. Eva onderzoekt de oorzaak en maakt via de bestaande ontwikkeluitvoerder een kandidaat voor het werkelijk getroffen onderdeel, ook als dat nog geen historische componentproef was. Een gescheiden actuele beoordeling controleert oorspronkelijke fout en regressies; alleen bewezen verbetering gaat via de bestaande beheerde installatie met controle van huidig werk/configuratie, STOP, gegevensbehoud en herstelmogelijkheid. Pas controle van het oorspronkelijke gedrag op de werkelijk geïnstalleerde versie sluit het hersteldoel. Onzekere huis- of andere externe effecten worden niet herhaald; ontbrekende toegang, onzekere toepassing en mislukte reparaties blijven zichtbaar en krijgen passend begrensd vervolg. Een latere onafhankelijke fout of concrete verbeterkans gebruikt dezelfde route zonder handmatige Codex-kandidaat of nieuwe hostoverdracht per fout. Oorspronkelijke criteria en eerdere afrondingen blijven intact; volledige betrouwbaarheid of gezinsacceptatie wordt niet uit een beperkte proef afgeleid.",
-    "nextAction": "Toets één gesprek over meerdere beurten. Verbind een eerder idee aan passend initiatief, controleer beweringen over uitvoering en herstel een tijdelijke fout vóór aflevering. Meet ingrijpen, hoorbare reactie en verbruik tot het resultaat.",
+    "nextAction": "Volg een eerdere opdracht van idee tot terugmelding. Vraag na stilte op de wand naar het resultaat en vervolg via tekst. Controleer spreker, actuele bron, herstel bij uitval en één uitvoering. Meet menselijke hulp, hoorbare snelheid en werkelijk tokengebruik.",
     "ownerActionRequired": false,
     "startedAt": "2026-11-06T14:59:35.338758+00:00",
     "executionStep": "Meet hoeveel menselijke hulp nodig is om na een onderbreking zelfstandig tot één gecontroleerd resultaat te komen.",
@@ -3675,12 +3675,12 @@
         "now": {
           "taskId": "E4.16",
           "title": "E4.16 · Zelf herstellen en leren van het resultaat",
-          "summary": "Toets één gesprek over meerdere beurten. Verbind een eerder idee aan passend initiatief, controleer beweringen over uitvoering en herstel een tijdelijke fout vóór aflevering. Meet ingrijpen, hoorbare reactie en verbruik tot het resultaat.",
+          "summary": "Volg een eerdere opdracht van idee tot terugmelding. Vraag na stilte op de wand naar het resultaat en vervolg via tekst. Controleer spreker, actuele bron, herstel bij uitval en één uitvoering. Meet menselijke hulp, hoorbare snelheid en werkelijk tokengebruik.",
           "detail": "Vergelijk de hele route met onderbreking, correctie, een andere spreker en tijdelijke uitval. Controleer bron en ontvanger opnieuw bij herstel.",
           "doneWhen": "Een echte interne fout wordt zonder nieuwe eigenaaropdracht idempotent aan een blijvend hersteldoel gekoppeld, met oorspronkelijke bron, huidige release, privacy en status. Na daadwerkelijke registratie/uitvoering volgt één korte passende melding; herhaling bundelt bewijs in hetzelfde doel. Eva onderzoekt de oorzaak en maakt via de bestaande ontwikkeluitvoerder een kandidaat voor het werkelijk getroffen onderdeel, ook als dat nog geen historische componentproef was. Een gescheiden actuele beoordeling controleert oorspronkelijke fout en regressies; alleen bewezen verbetering gaat via de bestaande beheerde installatie met controle van huidig werk/configuratie, STOP, gegevensbehoud en herstelmogelijkheid. Pas controle van het oorspronkelijke gedrag op de werkelijk geïnstalleerde versie sluit het hersteldoel. Onzekere huis- of andere externe effecten worden niet herhaald; ontbrekende toegang, onzekere toepassing en mislukte reparaties blijven zichtbaar en krijgen passend begrensd vervolg. Een latere onafhankelijke fout of concrete verbeterkans gebruikt dezelfde route zonder handmatige Codex-kandidaat of nieuwe hostoverdracht per fout. Oorspronkelijke criteria en eerdere afrondingen blijven intact; volledige betrouwbaarheid of gezinsacceptatie wordt niet uit een beperkte proef afgeleid.",
           "state": "In uitvoering · drie teams werken aan dezelfde release",
           "checkedAt": "2027-01-01T20:32:38+00:00",
-          "nextAction": "Toets één gesprek over meerdere beurten. Verbind een eerder idee aan passend initiatief, controleer beweringen over uitvoering en herstel een tijdelijke fout vóór aflevering. Meet ingrijpen, hoorbare reactie en verbruik tot het resultaat.",
+          "nextAction": "Volg een eerdere opdracht van idee tot terugmelding. Vraag na stilte op de wand naar het resultaat en vervolg via tekst. Controleer spreker, actuele bron, herstel bij uitval en één uitvoering. Meet menselijke hulp, hoorbare snelheid en werkelijk tokengebruik.",
           "nativeRuntime": "Controleer de geladen Rust-bibliotheken op de geïnstalleerde release en vergelijk de werkprofielen."
         },
         "next": {
@@ -3716,7 +3716,7 @@
       "housemateSummary": {
         "checkedAt": "2026-10-24T07:24:28.185511+00:00",
         "basis": "Persoonlijkheids- en geheugenacceptaties behouden. HUE6 en HUE5 technisch afgerond, met echte initiatiefreactie en latere toepassing. De bijdrage was niet nuttig voor de eigenaar; timing was goed. Dit is geen positieve algemene gezinsacceptatie.",
-        "headline": "Eva groeit als eigenzinnige, creatieve huis- en werkgenoot. Ze denkt vooruit, voert opdrachten tot gecontroleerd resultaat uit en heeft door ervaring steeds minder menselijke hulp nodig.",
+        "headline": "Maak Eva zo efficiënt mogelijk af met alle afgesproken functies. Als eigenzinnige, creatieve huis- en werkgenoot denkt ze vooruit, voert ze opdrachten tot gecontroleerd resultaat uit en heeft ze door ervaring steeds minder menselijke hulp nodig.",
         "note": "De bestaande 83/103 deeltaken behouden hun status en oorspronkelijke criteria. De gerichte P0-correcties zijn geïnstalleerd; de volledige autonome herstelketen, later hergebruik en echte gezinsacceptatie blijven afzonderlijk open. Er is nu geen eigenaarhandeling vereist.",
         "rows": [
           {
@@ -3882,7 +3882,7 @@
         "newProductFunctionCompleted": false
       },
       "deliveryPlan": {
-        "outcome": "Eva groeit als eigenzinnige, creatieve huis- en werkgenoot. Ze denkt vooruit, voert opdrachten tot gecontroleerd resultaat uit en heeft door ervaring steeds minder menselijke hulp nodig.",
+        "outcome": "Maak Eva zo efficiënt mogelijk af met alle afgesproken functies. Als eigenzinnige, creatieve huis- en werkgenoot denkt ze vooruit, voert ze opdrachten tot gecontroleerd resultaat uit en heeft ze door ervaring steeds minder menselijke hulp nodig.",
         "currentStep": "E4.16",
         "steps": [
           {
@@ -10553,12 +10553,12 @@
           }
         ],
         "status": "in_progress",
-        "nextAction": "Toets één gesprek over meerdere beurten. Verbind een eerder idee aan passend initiatief, controleer beweringen over uitvoering en herstel een tijdelijke fout vóór aflevering. Meet ingrijpen, hoorbare reactie en verbruik tot het resultaat.",
+        "nextAction": "Volg een eerdere opdracht van idee tot terugmelding. Vraag na stilte op de wand naar het resultaat en vervolg via tekst. Controleer spreker, actuele bron, herstel bij uitval en één uitvoering. Meet menselijke hulp, hoorbare snelheid en werkelijk tokengebruik.",
         "finishOrder": [
           "Karakter en initiatief · Werk met de juiste herinneringen iets bruikbaars uit. Controleer uitstel, correctie, wissen en timing per persoon (E1.6–E1.12).",
           "Zelfstandig werk · Herstel de opdracht, controleer het effect bij de bron en lever één keer. Toon later hergebruik aan (E1.14, E4.15, E4.16, E4.19).",
           "Gesprek en spraak · Deel beslissingen over scherm, stem en taken. Meet na rust, tijdens onderbreking en bij een andere spreker (C3.4–C3.6, C4.1, E4.11).",
-          "Gezamenlijke release · Vergelijk dezelfde en anders geformuleerde invoer. Controleer verwijderde routes, menselijke hulp, tijd en werkelijk tokengebruik op de geïnstalleerde versie.",
+          "Gezamenlijke release · Kies per subsysteem tussen aanpassen en opnieuw bouwen. Ontwerp de vervanging samen, werk parallel en verwijder de oude routes. Test en installeer als geheel. Vergelijk behouden functies, verdwenen complexiteit, menselijke hulp, snelheid en werkelijk tokengebruik op dezelfde invoer en varianten.",
           "Praktijk · Zeven dagen gezinsgebruik op één stabiele versie, daarna het oordeel van de eigenaar over nut, initiatief en herkenbaarheid (F2.1, F2.2)."
         ],
         "comparisonExecution": "parked_no_new_series",
@@ -11328,7 +11328,7 @@
       }
     },
     "deliveryPlan": {
-      "outcome": "Eva groeit als eigenzinnige, creatieve huis- en werkgenoot. Ze denkt vooruit, voert opdrachten tot gecontroleerd resultaat uit en heeft door ervaring steeds minder menselijke hulp nodig.",
+      "outcome": "Maak Eva zo efficiënt mogelijk af met alle afgesproken functies. Als eigenzinnige, creatieve huis- en werkgenoot denkt ze vooruit, voert ze opdrachten tot gecontroleerd resultaat uit en heeft ze door ervaring steeds minder menselijke hulp nodig.",
       "currentStep": "E4.16",
       "steps": [
         {
@@ -17999,12 +17999,12 @@
         }
       ],
       "status": "in_progress",
-      "nextAction": "Toets één gesprek over meerdere beurten. Verbind een eerder idee aan passend initiatief, controleer beweringen over uitvoering en herstel een tijdelijke fout vóór aflevering. Meet ingrijpen, hoorbare reactie en verbruik tot het resultaat.",
+      "nextAction": "Volg een eerdere opdracht van idee tot terugmelding. Vraag na stilte op de wand naar het resultaat en vervolg via tekst. Controleer spreker, actuele bron, herstel bij uitval en één uitvoering. Meet menselijke hulp, hoorbare snelheid en werkelijk tokengebruik.",
       "finishOrder": [
         "Karakter en initiatief · Werk met de juiste herinneringen iets bruikbaars uit. Controleer uitstel, correctie, wissen en timing per persoon (E1.6–E1.12).",
         "Zelfstandig werk · Herstel de opdracht, controleer het effect bij de bron en lever één keer. Toon later hergebruik aan (E1.14, E4.15, E4.16, E4.19).",
         "Gesprek en spraak · Deel beslissingen over scherm, stem en taken. Meet na rust, tijdens onderbreking en bij een andere spreker (C3.4–C3.6, C4.1, E4.11).",
-        "Gezamenlijke release · Vergelijk dezelfde en anders geformuleerde invoer. Controleer verwijderde routes, menselijke hulp, tijd en werkelijk tokengebruik op de geïnstalleerde versie.",
+        "Gezamenlijke release · Kies per subsysteem tussen aanpassen en opnieuw bouwen. Ontwerp de vervanging samen, werk parallel en verwijder de oude routes. Test en installeer als geheel. Vergelijk behouden functies, verdwenen complexiteit, menselijke hulp, snelheid en werkelijk tokengebruik op dezelfde invoer en varianten.",
         "Praktijk · Zeven dagen gezinsgebruik op één stabiele versie, daarna het oordeel van de eigenaar over nut, initiatief en herkenbaarheid (F2.1, F2.2)."
       ],
       "comparisonExecution": "parked_no_new_series",

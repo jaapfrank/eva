@@ -65,6 +65,7 @@ class _Output:
         self.reusable = False
         self.identity: tuple[str, ...] | None = None
         self.idle_since: float | None = None
+        self.task_until = 0.0
         self.failed = False
         self.phase = "local_offer"
         self.started = time.monotonic()
@@ -192,7 +193,7 @@ class _Output:
             return True
         if self.idle_since is None:
             return now - self.started > 22
-        return now - self.idle_since > 18 or now - self.started > 70
+        return now - self.started > 70 or (now - self.idle_since > 18 and now >= self.task_until)
 
     def _read(self, proc, check):
         # Multiple NDJSON records may arrive in one OS read.
@@ -492,6 +493,9 @@ def response(service, call, turns, tid, text, check, permitted):
                     output.key = output.tid = None
                     output.claimed = False
                     output.idle_since = time.monotonic()
+                    # A valid task clip suppresses reconnection during recognition.
+                    # Keep this reader for a changed result from the same owner.
+                    output.task_until = turns.last_clip[1] if private_task and turns.last_clip else 0.0
                 else:
                     output.stop.set()
             if not completed:

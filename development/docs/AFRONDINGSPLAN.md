@@ -30,6 +30,12 @@ Elk werkblok begint met een situatie uit het dagelijks gebruik waarin Eva hulp n
 
 ## Vereenvoudigen en installeren
 
+Breng met de afhankelijkhedendatabase per subsysteem alle ingangen, bronlezingen, beslissingen, effecten en foutpaden in kaart. Controleer die op de actieve versie. Vergelijk de kosten van aanpassen en volledig vervangen, inclusief overdracht, behoud van gedrag en herstel. Kies de aanpak waarmee de gebruiker het snelst alle afgesproken functies betrouwbaar kan gebruiken.
+
+Bij vervanging ontwerpen de teams eerst samen de grens van het subsysteem. Voor de router leggen ze bijvoorbeeld vast wie spreekt, welke opdracht bedoeld is, welke bron bewijs levert en wanneer Eva moet stoppen of doorvragen. Ze bouwen parallel achter die afspraak. Laat de oude en nieuwe route op dezelfde invoer beoordelen zonder een externe actie twee keer uit te voeren. Zet alle ingangen om, verwijder dubbele implementaties en tussenlagen en toets de hele keten in één gezamenlijke release. Gebruik de vorige release voor herstel.
+
+Vergelijk per uitkomst welke beslissingen nog op meer dan één plek vallen en hoeveel overdrachten, bronlezingen en modelrondes nodig zijn. Leg uit welke complexiteit verdween en wat functioneel nodig blijft. Vergelijk ook de behouden functies, menselijke hulp, hoorbare snelheid na rust en bij vervolg, tijd tot afronding en werkelijk tokengebruik. Beoordeel expliciet of extra tokens de bewoner merkbaar sneller of beter helpen.
+
 Gebruik de 655 oorspronkelijke functies als vaste vergelijking. Neem ook initiatief, spraaktechniek, vaardigheden en herstel mee waar die de uitkomst bepalen. Bundel per gedeelde beslissing en alle aanroepers. Vergelijk op dezelfde invoer en op afwijkende omstandigheden. Verwijder de oude route zodra de vervanging ook fouten, stoppen en herstel correct afhandelt. Leg per groep vast welke aanroepers werkelijk zijn overgezet, wat is verwijderd en wat nog een reden heeft om te blijven. Een verdwenen functienaam bewijst op zichzelf geen migratie.
 
 Controleer de gezamenlijke wijziging op persoonsgrenzen, rechten, bronbewijs, dubbele effecten, tijd en verbruik. Voeg na review en geslaagde controles samen op `main`. Controleer actieve gesprekken en werk, installeer de getoetste versie met herstelmogelijkheid en verifieer de geladen kern, bibliotheken en werkprofielen. Herhaal de praktijkproeven op de installatie. Rapporteer migraties, resterende problemen en meetbeperkingen apart.

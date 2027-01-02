@@ -36,6 +36,13 @@ gestopt. De robotinterface en een aparte CPU-basismodus blijven buiten scope.
 
 ## Eén gebruikersuitkomst afmaken
 
+- Kies per volledig subsysteem de efficiëntste weg naar alle afgesproken functies.
+  Vergelijk gericht aanpassen met opnieuw bouwen. Als losse uitzonderingen en
+  tussenlagen het werk blijven herhalen, ontwerp dan de vervanging als geheel.
+  Verdeel het werk parallel op basis van één afspraak over invoer, uitkomst en
+  fouten. Zet alle aanroepers over en verwijder de vervangen implementaties.
+  Bundel integratietest, review en installatie. Beoordeel de uitkomst volgens
+  PROJECTDOEL. Codeomvang en taalpercentages zijn geen opleverdoel.
 - Leg vooraf vast wat al werkt, het concrete tekort, de bestaande geraakte route,
   de eindvoorwaarde en hoe de gebruiker de uitkomst kan gebruiken.
 - Controleer de relevante bestaande modules, de echte gebruikte bron/configuratie

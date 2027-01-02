@@ -384,7 +384,8 @@ def test_one_wall_reader_checks_each_script_and_rejects_old_turns(monkeypatch, c
         ["ready", "done", "ready"] if stale else ["ready", "done", "ready", "done", "ready"])
 
 
-def test_verified_reader_stays_open_only_for_the_same_speaker(voice_call, monkeypatch):
+@pytest.mark.parametrize("private_task", [False, True])
+def test_verified_reader_stays_open_only_for_the_same_speaker(voice_call, monkeypatch, private_task):
     from eva.operations import wall_dashboard
 
     service, request, _ = voice_call
@@ -393,6 +394,8 @@ def test_verified_reader_stays_open_only_for_the_same_speaker(voice_call, monkey
     turns.server_audio = turns.server_pcm = turns.bind_speaker_turn = True
     guest = False
     monkeypatch.setattr(wall_dashboard, "wall_guest", lambda *_: guest)
+    now = 100.0
+    monkeypatch.setattr(ds, "time", SimpleNamespace(monotonic=lambda: now))
     output = fake_output(monkeypatch, turns)
     output.reusable = True
 
@@ -403,11 +406,14 @@ def test_verified_reader_stays_open_only_for_the_same_speaker(voice_call, monkey
         from eva.operations.display_speech import authorize
         turns.admit(tid)
         turns.reader_identity = ("owner", member)
+        turns.private_task = private_task
         authorize(turns, tid, text)
         return speak(service, dict(request, speech_for=tid, text=text, stream_audio=True), permitted=lambda: True)
 
     assert asyncio.run(consume(read("a", "Een.", "owner")))[0]["turn_id"] == "a"
     assert not output.stop.is_set() and not output.claimed
+    now += 20 if private_task else 10
+    assert not output.expired()
     output.packets.put("bXAz")
     output.packets.put(None)
     assert asyncio.run(consume(read("b", "Twee.", "owner")))[0]["turn_id"] == "b"
@@ -418,3 +424,29 @@ def test_verified_reader_stays_open_only_for_the_same_speaker(voice_call, monkey
     with pytest.raises(InactiveTurn):
         read("d", "Privé.", "owner")
     assert turns.reader.stop.is_set()
+
+
+@pytest.mark.parametrize("private_task, age, lifetime", [(True, 0, 30), (True, 60, 10), (False, 0, 18)])
+def test_only_delivered_task_keeps_reader_until_clip_or_transport_deadline(monkeypatch, private_task, age, lifetime):
+    now = 100.0
+    monkeypatch.setattr(ds, "time", SimpleNamespace(monotonic=lambda: now))
+    turns = CoreTurns()
+    turns.admit("task")
+    turns.server_pcm = True
+    turns.private_task = private_task
+    turns.reader_identity = ("owner", "one")
+    output = fake_output(monkeypatch, turns)
+    output.reusable = True
+    now += age
+    output.idle_since = now
+
+    async def consume():
+        stream = ds.response(None, None, turns, "task", "Klaar.", lambda: None, None)
+        return [chunk async for chunk in stream.body_iterator]
+
+    output.identity = turns.reader_identity
+    assert len(asyncio.run(consume())) == 2
+    now += lifetime - .01
+    assert not output.expired()
+    now += .02
+    assert output.expired()

@@ -28,8 +28,10 @@ def _work_text(work) -> str:
     outcome = delivery_outcome(work)
     if outcome:
         return readable_work_result(outcome.output)
-    if work.stop_requested_at or work.state == "stopped":
+    if work.state == "stopped":
         return "De opdracht is gestopt. Ik heb geen afgerond resultaat."
+    if work.stop_requested_at is not None:
+        return "Ik heb je stopverzoek ontvangen. De stop is nog niet bevestigd. Een begonnen stap kan nog afronden."
     if work.state == "admitted":
         return "De opdracht staat in de wachtrij. Ik heb nog geen resultaat."
     if work.state == "call_started":
@@ -71,10 +73,17 @@ def wall_task_reply(runtime, turn: ConversationTurn) -> str | None:
         channels = reader._private_channels(turn)
         if turn.conversation_id not in channels:
             return None
-        work = named_owner_work(service, turn, subject, channels)
-        if work is None:
-            return None
-        text = _work_text(work)
+        try:
+            work = named_owner_work(service, turn, subject, channels)
+        except WorkSourceUnavailable:
+            # Missing proof is a read-only outcome. Do not fall through to a
+            # model or disclose the candidate, even if its output was saved.
+            from eva.application.work_result_presentation import UNCONFIRMED_WORK
+            text = UNCONFIRMED_WORK
+        else:
+            if work is None:
+                return None
+            text = _work_text(work)
         if len(text) > 4096:
             return None
         result = native_text().clean_spoken_dutch(text, 4096)

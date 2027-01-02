@@ -22,6 +22,10 @@ Eva leert van een fout, een succes en een reactie. Een volgende vergelijkbare si
 
 ## Hoe we het beoordelen
 
+Maak Eva zo efficiënt mogelijk af met alle afgesproken mogelijkheden. De bewoner moet een opdracht kunnen geven, corrigeren en later via een ander kanaal navragen wat er werkelijk is gelukt. Eva houdt de juiste persoon en bedoeling vast, herstelt waar mogelijk zelf en zegt precies wat nog onzeker is.
+
+Beoordeel een vervanging op dezelfde taken vóór en na installatie. Toon aan welke functies behouden zijn, welke dubbele beslissingen en tussenlagen zijn verdwenen, hoe snel Eva hoorbaar reageert en afrondt, hoeveel hulp ze nodig heeft en hoeveel tokens alle pogingen samen kosten. Geef bij een afweging voorrang aan een correct resultaat en vlotte spraak. Regels code, aandeel Rust en aantallen kandidaten helpen bij het onderzoek en bepalen nooit of Eva af is.
+
 Het [ontwikkelplan](AFRONDINGSPLAN.md) beschrijft de gezamenlijke praktijkproeven. Het [werkbord](WERKBORD.md) geeft aan wat nog bewijs vraagt. De [architectuur](ARCHITECTUUR.md) beschrijft de gedeelde Rust-router, Python-integraties, Hindsight en de grenzen voor rechten en herstel. De [eerdere projectvisie](https://github.com/jaapfrank/eva/blob/242afb4cc4a6f5b51680cdb596e62779be81cf7a/development/docs/PROJECTDOEL.md) blijft beschikbaar.
 
 ## In gebruik nemen

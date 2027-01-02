@@ -536,6 +536,7 @@ def test_first_accepted_voiced_packet_opens_only_a_muted_reader(call, monkeypatc
     monkeypatch.setattr(wall_task_audio, "_model", (tmp_path, object()))
     monkeypatch.setattr(wall_task_audio, "_model_path", lambda _: tmp_path)
     monkeypatch.setattr(wall_task_audio, "_last_use", wall_task_audio.time.monotonic())
+    monkeypatch.setattr(wall_task_audio, "_speaker_requested_at", wall_task_audio._last_use)
     monkeypatch.setattr(wall_task_audio, "import_module", lambda _: SimpleNamespace(KaldiRecognizer=lambda *_: decoder))
     monkeypatch.setattr(wall_task_audio, "threading", SimpleNamespace(Timer=Mock()))
     monkeypatch.setattr(wall_task_audio, "_clips", {1: object(), 2: object()} if event == "capacity" else {})
@@ -670,9 +671,11 @@ def test_first_spoken_task_read_only_miss_and_fresh_result(call, monkeypatch):
         checks.append(claim)
         return "verified", "owner", "test"
     monkeypatch.setattr(voice_speaker_routing, "prepare_shared_voice_core_turn", verify)
-    answers = iter([None, "De kaart staat klaar.", "De kaart is aangepast."])
-    monkeypatch.setattr(appliance_maintenance_status, "local_work_read", lambda *a, **kw: {"text":next(answers)})
-    for index in range(3):
+    unavailable = "Ik kan nu niet controleren of het gelukt is. Ik voer niets opnieuw uit."
+    answers = iter([{"text": None}, None, {"text": "De kaart staat klaar."},
+                    {"text": "oud", "error": True}, {"text": "De kaart is aangepast."}])
+    monkeypatch.setattr(appliance_maintenance_status, "local_work_read", lambda *a, **kw: next(answers))
+    for index, expected in enumerate([None, unavailable, "De kaart staat klaar.", unavailable, "De kaart is aangepast."]):
         data = dict(request, turn_id=f"local_{index}", task_audio=True, stream_audio=True)
         data.pop("transcript")
         assert prepare_voice_audio(service, dict(data, pcm="AA==", offset=0, final=True))["matched"]
@@ -680,10 +683,10 @@ def test_first_spoken_task_read_only_miss_and_fresh_result(call, monkeypatch):
         if index == 0:
             assert result["task_miss"] and turns.current is None
         else:
-            assert result["text"] == ("De kaart staat klaar." if index == 1 else "De kaart is aangepast.")
+            assert result["text"] == expected
         with pytest.raises(InactiveTurn):
             submit_voice_turn(service, data)
-    assert checks == [False, False, True, False, True]
+    assert checks == [False] + [False, True] * 4
     handler.assert_not_called()
 
 

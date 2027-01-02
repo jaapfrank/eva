@@ -237,6 +237,55 @@ def test_owner_proof_checks_and_locks_both_live_rows_in_one_read(delegated_engin
         assert all(other.scalar(lock) == service.owner_principal_id for lock in locks)
 
 
+def test_named_result_uses_the_assigned_subject_and_same_execution_only(monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from eva.adapters.postgres import work_source_retention
+    from eva.adapters.postgres.work_reply import named_owner_work
+    from eva.contracts.delegated_digital_work import DelegatedDigitalWorkSpec
+
+    turn = ConversationTurn.private("tenant:test", "installation:test", "owner", "dashboard:test",
+        "wall:1", "Is de begroting klaar?", NOW.strftime("%Y-%m-%dT%H:%M:%SZ"))
+    original = replace(turn, conversation_id="telegram:101", message_id="telegram:101:1",
+                       text="Controleer de plattegrond. Laat de begroting nog even liggen.")
+    monkeypatch.setattr(work_source_retention, "retained_source_guard",
+                        lambda *args, **kwargs: nullcontext(original))
+    spec = DelegatedDigitalWorkSpec.model_construct(
+        source=SimpleNamespace(principal_id="owner", conversation_id=original.conversation_id),
+        source_ingress_sha256="a" * 64, task="Controleer de plattegrond",
+        work_id="work:one", execution_id="work:one", generation=1, parent_task_id="chat:one")
+    first = SimpleNamespace(spec=spec, state="stopped", updated_at=NOW)
+    resumed = SimpleNamespace(spec=spec.model_copy(update={
+        "generation": 2, "parent_task_id": spec.work_id, "work_id": "work:two"}),
+        state="succeeded", updated_at=NOW, result=SimpleNamespace(output="De begroting is niet bekeken."))
+    rows = [resumed]
+    service = SimpleNamespace(validate_authority=lambda turn: None, now=lambda: NOW, _owner={},
+                              store=SimpleNamespace(list_owned=lambda **kwargs: tuple(rows)))
+
+    def find(topic, principal="owner"):
+        question = ConversationTurn.private(turn.tenant_id, turn.installation_id, principal,
+            turn.conversation_id, turn.message_id, f"Is de {topic} klaar?", turn.occurred_at)
+        return named_owner_work(service, question, topic, (original.conversation_id, turn.conversation_id))
+
+    # The result-only hit names a topic excluded from the actual assignment.
+    assert find("begroting") is None
+    rows.append(first)
+    assert find("plattegrond") is resumed
+    assert find("plattegrond", "other") is None
+    rows.reverse()
+    assert find("PLATTEGROND") is resumed
+    sibling = spec.model_copy(update={"work_id": "work:three", "execution_id": "work:three"})
+    rows.append(SimpleNamespace(spec=sibling, state="admitted", updated_at=NOW))
+    assert find("plattegrond") is None
+    rows.pop()
+    resumed.spec = resumed.spec.model_copy(update={"parent_task_id": "work:unrelated"})
+    assert find("plattegrond") is None
+    resumed.spec = resumed.spec.model_copy(update={"parent_task_id": spec.work_id,
+                                                  "source_ingress_sha256": "b" * 64})
+    assert find("plattegrond") is None
+
+
 def test_wall_follows_only_a_unique_current_owner_task_from_another_channel(delegated_engine):
     from types import SimpleNamespace
 
@@ -266,7 +315,7 @@ def test_wall_follows_only_a_unique_current_owner_task_from_another_channel(dele
         output_sha256=hashlib.sha256(output.encode()).hexdigest(), usage=_usage().to_payload(),
         completed_at=clock[0].strftime("%Y-%m-%dT%H:%M:%SZ")))
     store.record_success(call, result, now=clock[0])
-    start_digital(message(5, "Vergelijk de begrotingen"))
+    budget_id = start_digital(message(5, "Vergelijk de begrotingen"))
     prefix = "[Stemherkenning: geverifieerde spreker is Test (89% stemmatch)] "
     question = replace(message(6, prefix + "Is de plattegrond gelukt?"),
                        conversation_id=dashboard, message_id="wall:6")
@@ -288,9 +337,15 @@ def test_wall_follows_only_a_unique_current_owner_task_from_another_channel(dele
     sources._private_channels = lambda turn: (dashboard, "telegram:101")
     assert len(store.list_owned(**service._owner)) == 2
     assert store.load(first, **service._owner).state == "succeeded"
-    assert "wachtrij" in (wall_task_reply(runtime, replace(question, text=prefix + "Is het gelukt met de begrotingen?")) or "")
+    budget_question = replace(question, text=prefix + "Is het gelukt met de begrotingen?")
+    assert "wachtrij" in (wall_task_reply(runtime, budget_question) or "")
     start_digital(message(7, "Controleer de plattegrond van de schuur"))
     assert wall_task_reply(runtime, replace(question, occurred_at=message(8, "Vraag").occurred_at)) is None
+    service.execute("stop", message(9, "Stop de begrotingen"), work_id=budget_id, request_key="stop-budget")
+    service.execute("resume", message(10, "Hervat de begrotingen"), work_id=budget_id, request_key="resume-budget")
+    current = replace(budget_question, occurred_at=message(11, "Vraag").occurred_at, message_id="wall:11")
+    assert "wachtrij" in (wall_task_reply(runtime, current) or "")
+    assert wall_task_reply(runtime, budget_question) is None  # The resume postdates this question.
 
 
 def test_private_retrieval_of_voice_work_never_publishes_to_the_wall(delegated_engine, tmp_path, monkeypatch):
