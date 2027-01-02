@@ -287,7 +287,7 @@ class PostgresDurableGoalStore:
         if instruction != goal.pivot_instruction:
             raise DurableGoalError("durable goal pivot is outside plan")
         journal = self._journal(goal)
-        data = {
+        data: dict[str, object] = {
             "goal_sha256": goal.sha256,
             "selected_instruction": instruction,
         }
@@ -311,7 +311,7 @@ class PostgresDurableGoalStore:
             raise DurableGoalError("durable goal wake condition is not satisfied")
         if instruction != journal.state.selected_instruction:
             raise DurableGoalError("durable goal selected instruction differs")
-        data = {
+        data: dict[str, object] = {
             "evidence_sha256": evidence.sha256,
             "goal_sha256": goal.sha256,
             "idempotency_key": DurableGoalWorker.effect_idempotency_key(goal),
@@ -354,7 +354,7 @@ class PostgresDurableGoalStore:
         prepared = journal.latest.get("GOAL_EFFECT_PREPARED")
         if prepared is None or self._data(prepared).get("evidence_sha256") != evidence.sha256:
             raise DurableGoalError("durable goal evidence changed after preparation")
-        data = {
+        data: dict[str, object] = {
             "goal_sha256": goal.sha256,
             "previous_artifact_sha256": canonical_sha256(previous.to_payload()),
             "selected_instruction": goal.followup_instruction,
@@ -453,7 +453,7 @@ class PostgresDurableGoalStore:
             raise ValueError("durable goal cancellation reason is invalid")
         journal = self._read(goal_id, owner_id)
         state = journal.state
-        data = {"goal_sha256": state.spec.sha256, "reason": reason}
+        data: dict[str, object] = {"goal_sha256": state.spec.sha256, "reason": reason}
         if self._recorded(journal, "GOAL_CANCELLED", data,
                           "terminal durable goal cannot be cancelled", terminal=True):
             return "already_cancelled"

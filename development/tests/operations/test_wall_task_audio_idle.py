@@ -68,7 +68,8 @@ def test_prepared_decoder_is_unused_until_claimed_and_never_recycled(monkeypatch
     monkeypatch.setattr(wall, "_model_path", lambda _: tmp_path)
     monkeypatch.setattr(wall, "_wall_model", lambda *_: model)
     monkeypatch.setattr(wall, "_clips", {})
-    monkeypatch.setattr(wall, "threading", SimpleNamespace(Timer=Mock()))
+    timer = Mock()
+    monkeypatch.setattr(wall, "threading", SimpleNamespace(Timer=timer))
     monkeypatch.setattr(wall, "trim_native_heap", Mock())
     clock = SimpleNamespace(now=0.0)
     monkeypatch.setattr(wall, "time", SimpleNamespace(monotonic=lambda: clock.now))
@@ -77,7 +78,7 @@ def test_prepared_decoder_is_unused_until_claimed_and_never_recycled(monkeypatch
 
     def wait(delay):
         assert not wall._clips
-        wall.threading.Timer.assert_not_called()
+        timer.assert_not_called()
         new_decoder.assert_called_once_with(model, 16000)
         assert not first.mock_calls
         turns = object()

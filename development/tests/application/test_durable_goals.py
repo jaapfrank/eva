@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from typing import Literal
 from datetime import UTC, datetime, timedelta
 
 from eva.application.durable_goals import (
@@ -42,44 +43,44 @@ class Store:
         self.value: DurableGoalState | None = None
         self.events: list[str] = []
 
-    def admit(self, spec: DurableGoalSpec) -> str:
+    def admit(self, goal: DurableGoalSpec) -> str:
         if self.value is None:
-            self.value = DurableGoalState(spec, "waiting")
+            self.value = DurableGoalState(goal, "waiting")
             self.events.append("admit")
         return "admitted"
 
     def state(self, goal_id: str, owner_id: str) -> DurableGoalState | None:
         return self.value
 
-    def schedule_wake(self, spec: DurableGoalSpec) -> str:
+    def schedule_wake(self, goal: DurableGoalSpec) -> str:
         if "schedule" not in self.events:
             self.events.append("schedule")
         return "scheduled"
 
-    def record_wake(self, spec: DurableGoalSpec, evidence: GoalEvidence) -> str:
+    def record_wake(self, goal: DurableGoalSpec, evidence: GoalEvidence) -> str:
         assert self.value is not None
-        self.value = DurableGoalState(spec, "waiting", evidence=evidence)
+        self.value = DurableGoalState(goal, "waiting", evidence=evidence)
         self.events.append("evidence")
         return "recorded"
 
-    def record_pivot(self, spec: DurableGoalSpec, instruction: str) -> str:
+    def record_pivot(self, goal: DurableGoalSpec, instruction: str) -> str:
         assert self.value is not None
         self.value = DurableGoalState(
-            spec, "waiting", evidence=self.value.evidence, selected_instruction=instruction
+            goal, "waiting", evidence=self.value.evidence, selected_instruction=instruction
         )
         self.events.append("pivot")
         return "pivoted"
 
-    def prepare_effect(self, spec: DurableGoalSpec, instruction: str, *, evidence_sha256: str) -> str:
+    def prepare_effect(self, goal: DurableGoalSpec, instruction: str, *, evidence_sha256: str) -> str:
         assert self.value is not None and self.value.evidence is not None
         assert evidence_sha256 == self.value.evidence.sha256
         self.events.append("effect_prepared")
         return "prepared"
 
-    def record_effect(self, spec: DurableGoalSpec, artifact: GoalArtifact) -> str:
+    def record_effect(self, goal: DurableGoalSpec, artifact: GoalArtifact) -> str:
         assert self.value is not None
         self.value = DurableGoalState(
-            spec,
+            goal,
             "waiting",
             evidence=self.value.evidence,
             selected_instruction=self.value.selected_instruction,
@@ -88,25 +89,35 @@ class Store:
         self.events.append("effect")
         return "recorded"
 
-    def prepare_delivery(self, spec: DurableGoalSpec, artifact: GoalArtifact) -> str:
+    def reserve_effect_dispatch(self, goal: DurableGoalSpec, *, followup: bool) -> str:
+        assert not followup and "effect_prepared" in self.events
+        return "reserved"
+
+    def prepare_followup(self, goal: DurableGoalSpec, *, evidence_sha256: str) -> str:
+        raise AssertionError("unexpected follow-up in single-effect goal")
+
+    def record_followup(self, goal: DurableGoalSpec, artifact: GoalArtifact) -> str:
+        raise AssertionError("unexpected follow-up in single-effect goal")
+
+    def prepare_delivery(self, goal: DurableGoalSpec, artifact: GoalArtifact) -> str:
         self.events.append("delivery_prepared")
         return "prepared"
 
     def record_delivery(
         self,
-        spec: DurableGoalSpec,
+        goal: DurableGoalSpec,
         artifact: GoalArtifact,
-        status: str,
+        status: Literal["accepted", "rejected"],
         reason: str | None,
     ) -> str:
         assert self.value is not None
         self.value = DurableGoalState(
-            spec,
+            goal,
             "completed" if status == "accepted" else "delivery_failed",
             evidence=self.value.evidence,
             selected_instruction=self.value.selected_instruction,
             artifact=artifact,
-            delivery_status=status,  # type: ignore[arg-type]
+            delivery_status=status,
             delivery_reason=reason,
         )
         self.events.append("delivered")
@@ -120,10 +131,10 @@ class Store:
         return "cancelled"
 
     def mark_needs_help(
-        self, spec: DurableGoalSpec, reason: str, at: datetime
+        self, goal: DurableGoalSpec, reason: str, at: datetime
     ) -> str:
         assert self.value is not None
-        self.value = DurableGoalState(spec, "needs_help", evidence=self.value.evidence)
+        self.value = DurableGoalState(goal, "needs_help", evidence=self.value.evidence)
         self.events.append("needs_help")
         return "needs_help"
 
@@ -156,7 +167,9 @@ class Work:
         instruction: str,
         evidence: GoalEvidence,
         idempotency_key: str,
+        previous_artifact: GoalArtifact | None = None,
     ) -> GoalArtifact:
+        assert previous_artifact is None
         self.effects += 1
         self.instructions.append(instruction)
         self.existing = GoalArtifact("artifact-1", instruction, "text/plain", NOW)
@@ -167,11 +180,11 @@ class Delivery:
     def __init__(self, status: str = "accepted") -> None:
         self.status = status
         self.posts = 0
-        self.existing: tuple[str, str | None] | None = None
+        self.existing: tuple[Literal["accepted", "rejected"], str | None] | None = None
 
     async def readback(
         self, *, recipient: str, idempotency_key: str
-    ) -> tuple[str, str | None] | None:
+    ) -> tuple[Literal["accepted", "rejected"], str | None] | None:
         return self.existing
 
     async def deliver(
@@ -181,7 +194,7 @@ class Delivery:
         content: str,
         content_sha256: str,
         idempotency_key: str,
-    ) -> tuple[str, str | None]:
+    ) -> tuple[Literal["accepted", "rejected"], str | None]:
         self.posts += 1
         self.existing = (
             ("accepted", None)
