@@ -10856,7 +10856,7 @@
           "sourceDocument": "development/docs/AFRONDINGSPLAN.md",
           "evidence": "development/evidence/product/subscription-voice-20261013/voice-fluency-20261019.json",
           "independentReview": "development/reviews/ha-query-latency-20261020.json",
-          "updatedAt": "2026-10-20T11:31:22.747952+00:00",
+          "updatedAt": "2027-01-02T01:51:33+00:00",
           "physicalAcceptance": "not_observed_after_repair",
           "executionPlan": {
             "path": "development/evidence/product/subscription-voice-20261013/ha-query-latency-20261020.json",
@@ -10945,6 +10945,12 @@
               "audio": "Eén hoorbare bron per verbinding en begrenzing van pieken. Controleer de hoorbare kwaliteit en tijd tot het eerste woord ook op het gezinsapparaat.",
               "open": "De oorspronkelijke achtergrondtaak is niet als geslaagd geteld. De codewijziging voor de kamerindeling is apart geleverd. Echte gesprekservaring en live bediening blijven praktijkproeven."
             }
+          },
+          "currentCheck": {
+            "baseline": "0025f30455ecb45aa04c2d9c53ec9a409385e37b",
+            "stage": "in_progress",
+            "observed": "De wand vond de taakstatus in 469 tot 853 ms. Het eerste audiosignaal begon pas na 1753 tot 2644 ms. De woningroute gaf bij vier vragen direct een meting. In het antwoord ontbrak afzonderlijk bewijs van de gebruikte bron.",
+            "acceptance": "Een bewoner kan na rust een taak hervatten, een actuele meting navragen en van onderwerp wisselen. Eva bewaart de juiste bron, spreker, project en correcties. Een geweigerde actie, wachtrij of oud gegeven geldt nooit als voltooid resultaat. Controleer herhaling zonder dubbele uitvoering en meet het eerste audiosignaal apart van de taakopzoeking."
           }
         },
         "upstreamReusePlan": {
@@ -18296,7 +18302,7 @@
         "sourceDocument": "development/docs/AFRONDINGSPLAN.md",
         "evidence": "development/evidence/product/subscription-voice-20261013/voice-fluency-20261019.json",
         "independentReview": "development/reviews/ha-query-latency-20261020.json",
-        "updatedAt": "2026-10-20T11:31:22.747952+00:00",
+        "updatedAt": "2027-01-02T01:51:33+00:00",
         "physicalAcceptance": "not_observed_after_repair",
         "executionPlan": {
           "path": "development/evidence/product/subscription-voice-20261013/ha-query-latency-20261020.json",
@@ -18385,6 +18391,12 @@
             "audio": "Eén hoorbare bron per verbinding en begrenzing van pieken. Controleer de hoorbare kwaliteit en tijd tot het eerste woord ook op het gezinsapparaat.",
             "open": "De oorspronkelijke achtergrondtaak is niet als geslaagd geteld. De codewijziging voor de kamerindeling is apart geleverd. Echte gesprekservaring en live bediening blijven praktijkproeven."
           }
+        },
+        "currentCheck": {
+          "baseline": "0025f30455ecb45aa04c2d9c53ec9a409385e37b",
+          "stage": "in_progress",
+          "observed": "De wand vond de taakstatus in 469 tot 853 ms. Het eerste audiosignaal begon pas na 1753 tot 2644 ms. De woningroute gaf bij vier vragen direct een meting. In het antwoord ontbrak afzonderlijk bewijs van de gebruikte bron.",
+          "acceptance": "Een bewoner kan na rust een taak hervatten, een actuele meting navragen en van onderwerp wisselen. Eva bewaart de juiste bron, spreker, project en correcties. Een geweigerde actie, wachtrij of oud gegeven geldt nooit als voltooid resultaat. Controleer herhaling zonder dubbele uitvoering en meet het eerste audiosignaal apart van de taakopzoeking."
         }
       },
       "upstreamReusePlan": {

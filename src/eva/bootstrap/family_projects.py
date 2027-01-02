@@ -49,13 +49,8 @@ def project_snapshots(prefs, now, *, ids=None, read=project_progress):
 
 
 def attach_projects(facts, prefs, now, read, ids=None):
-    if ids is not None and not ids:
-        return
-    for row in project_snapshots(prefs, now, ids=ids, read=read):
-        if row["project_id"] == _default_id(prefs):
-            facts["project"] = row
-        else:
-            facts.setdefault("projects", []).append(row)
+    rows = project_snapshots(prefs, now, ids=ids, read=read) if ids is None or ids else ()
+    facts.update(task_runtime.engine().family_facts(prefs.get("interests"), _default_id(prefs), rows))
 
 
 def requested_projects(prefs, text, recent, *, explicit_only=False):
@@ -91,12 +86,15 @@ def topic_for(option):
     return [option["topic"], option["project_id"]] if "project_id" in option else option["topic"]
 
 
-def resume_project(facts, prefs, option, text, now, read):
+def resume_project(facts, prefs, option, text, now, read, *, allow_resume=True, recent=(), delivered=""):
     """For a short reply without a project name, verify only the delivered source."""
     if option.get("project") is not True:
         return facts
-    if "project" in facts or "projects" in facts or not _CONTINUE.search(text.casefold()):
-        return facts
+    key = opening_id(option, prefs)
+    scope = task_runtime.engine().family_project_scope(
+        facts, key, allow_resume and bool(_CONTINUE.search(text.casefold())), recent, delivered)
+    if scope != "resume":
+        return facts if scope == "selected" else None
     view = dict(facts)
-    attach_projects(view, prefs, now, read, {opening_id(option, prefs)})
+    attach_projects(view, prefs, now, read, {key})
     return view

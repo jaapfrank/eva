@@ -16,7 +16,13 @@ import time
 from uuid import uuid4
 
 from eva.adapters.local_tokenizer import native_text
+from eva.application.cancellation import WorkInterrupted
+from eva.application.conversation import ConversationConflict
 from eva.application.task_runtime import engine
+
+
+class _RegistryChanged(RuntimeError):
+    """An in-flight read no longer has the same device-to-room binding."""
 
 
 class HomeAssistantDeviceContext:
@@ -135,15 +141,20 @@ class HomeAssistantDeviceContext:
         waiter = threading.Event()
         with self._lock:
             if not self._ready():
+                if self._initial and (self._pending or self._refresh_again):
+                    raise _RegistryChanged("HA registry is refreshing")
                 raise RuntimeError("HA live context is not current")
             generation = self._generation
             number = self._send("ping")
             self._waiters[number] = waiter
         try:
-            if not waiter.wait(timeout):
-                raise TimeoutError("HA context read barrier expired")
+            received = waiter.wait(timeout)
             with self._lock:
-                if generation != self._generation or number in self._waiters or not self._stream_current():
+                if generation != self._generation:
+                    raise _RegistryChanged("HA registry changed during read")
+                if not received:
+                    raise TimeoutError("HA context read barrier expired")
+                if number in self._waiters or not self._stream_current():
                     raise RuntimeError("HA live context changed during read")
                 return project()
         finally:
@@ -196,9 +207,21 @@ class HomeAssistantDeviceContext:
 
     def room_measurement(self, room: str, humidity: bool, *, allow_sensor: bool) -> float | None:
         """Fence queued HA updates and project only the requested measurement."""
-        return self._read(lambda: native_text().ha_room_measurement(
-            self._registries, self._states, room, humidity, allow_sensor,
-        ), timeout=0.65)
+        def project():
+            try:
+                return native_text().ha_room_measurement(
+                    self._registries, self._states, room, humidity, allow_sensor)
+            except (WorkInterrupted, ConversationConflict):
+                raise
+            except RuntimeError as exc:
+                # A malformed live registry must never retry by REST label alone.
+                raise ValueError("Invalid HA room projection") from exc
+
+        try:
+            return self._read(project, timeout=0.65)
+        except _RegistryChanged:
+            # A moved thermostat can still carry its former room in its ID.
+            return None
 
     def read_entity(self, entity_id: str) -> dict | None:
         """Read one exact entity only, never for effect verification."""

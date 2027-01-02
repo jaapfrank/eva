@@ -1,5 +1,6 @@
 """Thin owner dashboard adapter for the existing delegated-work lifecycle."""
 from posixpath import normpath
+from time import monotonic
 from urllib.parse import unquote
 
 from fastapi import HTTPException, Request
@@ -72,12 +73,21 @@ def install_dashboard_work(app, *, access, runtime):
         from eva.bootstrap.dashboard_work_context import _validate_current, owner_turn
         from eva.bootstrap.delegated_work_commands import wall_task_reply
         try:
+            started = monotonic()
             service, turn = owner_turn(runtime, text)
+            admitted = monotonic()
             answer = wall_task_reply(runtime, turn)
+            read = monotonic()
             _validate_current(runtime, service, turn)
         except Exception:
             raise HTTPException(503, "private work unavailable") from None
         require_private_view()
+        try:
+            print(f"eva_spoken_work grant_ms={round((admitted - started) * 1000)} "
+                  f"lookup_ms={round((read - admitted) * 1000)} "
+                  f"recheck_ms={round((monotonic() - read) * 1000)} found={bool(answer)}", flush=True)
+        except (OSError, ValueError):
+            pass
         return JSONResponse({"text": answer}, headers={"Cache-Control": "no-store"})
 
     @app.post(DASHBOARD_WORK_RETURN_PREFIX + "/{operation}")

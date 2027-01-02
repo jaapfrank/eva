@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 import json
+from math import isfinite
+from time import monotonic
 from typing import Any
 from eva.adapters.local_tokenizer import native_text
 from eva.application.cron_schedule import configured_timezone
@@ -14,21 +16,52 @@ from eva.operations.public_computation import classify_public
 from eva.operations.spoken_fact_request import ReadPlan, read_plan
 
 
-def _thermostat(provider: Any, room: str, humidity: bool, inventory=None) -> float | None:
-    """Legacy inventory and REST lack the live registry needed to admit sensors."""
-    if callable(inventory):
-        try:
-            data = inventory()
-        except (WorkInterrupted, ConversationConflict):
-            raise
-        except (OSError, RuntimeError):
-            data = None
-    else:
-        data = None
-    if data is None:
+def _room_read(source, entered, read, project=None) -> tuple[bool, float | None]:
+    """Record each HA attempt without any request, identity, value or error text."""
+    check_cancellation()
+    start = monotonic()
+    status = "failed"
+    try:
+        data = read()
         check_cancellation()
-        data = {"areas": [], "entities": provider._fetch_states()}
-    return native_text().ha_thermostat(data, room, humidity) if isinstance(data, dict) else None
+    except (WorkInterrupted, ConversationConflict):
+        status = "interrupted"
+        raise
+    except TimeoutError:
+        status = "timeout"
+    except (OSError, RuntimeError):
+        pass
+    else:
+        value = project(data) if project is not None and data is not None else data
+        if (type(value) is not int and type(value) is not float) or not isfinite(value):
+            value = None
+        status = "measured" if value is not None else "unavailable"
+        # A fenced live read that yielded no unique value is conclusive.
+        # Only a missing transport or inventory permits a fresh REST read.
+        return project is None or data is not None, value
+    finally:
+        try:
+            print(json.dumps({"event": "eva_room_read", "source": source, "status": status,
+                              "checked_at": datetime.now(UTC).isoformat(),
+                              "before_read_ms": round((start - entered) * 1000) if entered is not None else None,
+                              "duration_ms": round((monotonic() - start) * 1000)}), flush=True)
+        except (OSError, ValueError):
+            pass
+    return False, None
+
+
+def _thermostat(provider: Any, room: str, humidity: bool, inventory=None, *, entered=None) -> float | None:
+    """Legacy inventory and REST lack the live registry needed to admit sensors."""
+    def project(data):
+        return native_text().ha_thermostat(data, room, humidity) if isinstance(data, dict) else None
+
+    if callable(inventory):
+        received, value = _room_read("ha_inventory", entered, inventory, project)
+        if received:
+            return value
+    _, value = _room_read("ha_rest_states", entered, provider._fetch_states,
+                          lambda rows: project({"areas": [], "entities": rows}))
+    return value
 
 
 class RoomMeasurement(str):
@@ -36,7 +69,7 @@ class RoomMeasurement(str):
 
 
 def _ambient(provider: Any, turn: ConversationTurn, question: dict[str, str | None], *,
-             followup: bool = False) -> str | None:
+             entered: float, followup: bool = False) -> str | None:
     """One current measurement only. Never return names, setpoints, modes or other state."""
     from eva.operations.spoken_facts import _degrees, _fmt
 
@@ -49,14 +82,13 @@ def _ambient(provider: Any, turn: ConversationTurn, question: dict[str, str | No
     if followup and not allow_sensor:
         return None
     if callable(measure):
-        try:
-            value = measure(room, humidity, allow_sensor=allow_sensor)
-        except (WorkInterrupted, ConversationConflict):
-            raise
-        except (OSError, RuntimeError):
-            value = _thermostat(provider, room, humidity)
+        received, value = _room_read("ha_subscribe_entities", entered,
+                                     lambda: measure(room, humidity, allow_sensor=allow_sensor))
+        if not received:
+            value = _thermostat(provider, room, humidity, entered=entered)
     else:
-        value = _thermostat(provider, room, humidity, getattr(provider._device_context, "inventory", None))
+        inventory = getattr(provider._device_context, "inventory", None)
+        value = _thermostat(provider, room, humidity, inventory, entered=entered)
     if value is None:
         return None
     if humidity:
@@ -65,6 +97,7 @@ def _ambient(provider: Any, turn: ConversationTurn, question: dict[str, str | No
 
 
 def room_answer(runtime: Any, turn: ConversationTurn, words: str, recent=None, plan: ReadPlan | None = None) -> str | None:
+    entered = monotonic()
     if recent is None:
         answer, plan = classify_public(words)
         if answer:
@@ -98,7 +131,7 @@ def room_answer(runtime: Any, turn: ConversationTurn, words: str, recent=None, p
         if station is None:
             return None
         check_cancellation()
-        result = (_ambient(station, turn, indoor, followup=bool(reference)) if indoor
+        result = (_ambient(station, turn, indoor, entered=entered, followup=bool(reference)) if indoor
                   else _weather(_Station(station), req, now))
         check_cancellation()
         return result

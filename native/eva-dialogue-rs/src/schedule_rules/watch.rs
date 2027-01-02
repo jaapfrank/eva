@@ -6,37 +6,12 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     expose!(m, schedule_watch_receipt, schedule_watch_pin, schedule_watch_digest, schedule_public_digest)
 }
 
-fn select<'p>(mut value: Obj<'p>, pointer: &Obj<'p>) -> PyResult<Obj<'p>> {
-    let bad = || fail("Invalid or missing watch selection");
-    let tokens = value
-        .py()
-        .import("eva.application.effect_verification")?
-        .call_method1("_pointer_tokens", (pointer,))?;
-    for token in tokens.try_iter()? {
-        let token = token?;
-        value = if let Ok(map) = value.cast::<PyDict>() {
-            map.get_item(token)?.ok_or_else(bad)?
-        } else if let Ok(rows) = value.cast::<PyList>() {
-            // Watch pointers are strict RFC 6901, including ASCII indices.
-            let key = token.extract::<&str>()?;
-            if !key.bytes().all(|c| c.is_ascii_digit()) || (key.len() > 1 && key.starts_with('0')) {
-                return Err(bad());
-            }
-            let index = key.parse::<usize>().ok().filter(|&i| i < rows.len()).ok_or_else(bad)?;
-            rows.get_item(index)?
-        } else {
-            return Err(bad());
-        };
-    }
-    checksum(&value)
-}
-
 #[pyfunction]
 fn schedule_public_digest<'p>(data: &Obj<'p>, pointer: &Obj<'p>) -> PyResult<Obj<'p>> {
     if pointer.eq("")? {
         return checksum(data);
     }
-    select(fields!(data.py(), "data"=>data).into_any(), pointer)
+    checksum(&crate::action_validation::effect_resolve(fields!(data.py(), "data"=>data).as_any(), pointer, true)?)
 }
 
 #[pyfunction]
@@ -96,7 +71,7 @@ fn schedule_watch_digest<'p>(proof: &Obj<'p>, pointer: &Obj<'p>, args: &Obj<'p>)
     if pointer.eq("")? {
         Ok(digest)
     } else {
-        select(result, pointer)
+        checksum(&crate::action_validation::effect_resolve(&result, pointer, true)?)
     }
 }
 

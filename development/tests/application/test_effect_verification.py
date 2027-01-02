@@ -120,3 +120,51 @@ def test_missing_selected_state_fails_closed() -> None:
         _projection().project_observed(
             {"entity_id": "input_boolean.eva_test"}
         )
+
+
+def test_pointer_escapes_empty_keys_and_object_names_are_not_array_indices() -> None:
+    from eva.application.effect_verification import _pointer_tokens, _resolve
+
+    pointer = "/a~1b/~01//01/0"
+    assert _pointer_tokens(pointer) == ("a/b", "~1", "", "01", "0")
+    assert _resolve({"a/b": {"~1": {"": {"01": [False]}}}}, pointer) is False
+    assert _resolve({"١": None}, "/١") is None
+    assert _resolve("original", "") == "original"
+
+
+@pytest.mark.parametrize("index", ["", "+1", "01", "-", "9" * 100])
+def test_projection_rejects_noncanonical_or_out_of_range_array_selectors(index: str) -> None:
+    projection = EffectVerificationProjection((
+        EffectVerificationField("state", "arguments", "/value", f"/values/{index}"),
+    ))
+    with pytest.raises(EffectVerificationError, match="array"):
+        projection.project_observed({"values": [False, True]})
+
+
+@pytest.mark.parametrize("change", ["unknown", "wrong_type", "order", "duplicate", "oversize", "resource_path"])
+def test_authority_cannot_add_change_or_reorder_proof_fields(change: str) -> None:
+    payload = _projection().authority_payload()
+    fields = payload["fields"]
+    assert isinstance(fields, list) and isinstance(fields[0], dict)
+    if change == "unknown":
+        fields[0]["extra"] = True
+    elif change == "wrong_type":
+        fields[0]["observedPointer"] = False
+    elif change == "order":
+        fields.reverse()
+    elif change == "duplicate":
+        fields.append(fields[0])
+    elif change == "oversize":
+        fields *= 17
+    else:
+        fields[0]["expectedPointer"] = "/wrong"
+    with pytest.raises(EffectVerificationError):
+        EffectVerificationProjection.from_authority_payload(payload)
+
+
+def test_sealed_effect_preserves_legacy_decimal_array_index() -> None:
+    projection = EffectVerificationProjection((
+        EffectVerificationField("state", "arguments", "/value", "/values/١"),
+    ))
+    sealed = EffectVerificationProjection.from_authority_payload(projection.authority_payload())
+    assert sealed.matches(resource="device", arguments={"value": True}, observed_state={"values": [False, True]})

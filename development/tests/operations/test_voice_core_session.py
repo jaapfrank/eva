@@ -421,6 +421,8 @@ def test_first_accepted_voiced_packet_opens_only_a_muted_reader(call, monkeypatc
         monkeypatch.setattr(wall_task_audio, "_model", None)
         monkeypatch.setattr(wall_task_audio, "_loading", tmp_path if event == "loading" else None)
         monkeypatch.setattr(wall_task_audio, "_failed", tmp_path if event == "unavailable" else None)
+    wait = Mock(return_value=False)
+    monkeypatch.setattr(wall_task_audio._LOCK, "wait_for", wait)
     prepare = Mock(wraps=display_stream.prepare_task_reader)
     monkeypatch.setattr(display_stream, "prepare_task_reader", prepare)
     data = b"\0\0" if event == "silent" else b"\x00\x08"
@@ -436,6 +438,9 @@ def test_first_accepted_voiced_packet_opens_only_a_muted_reader(call, monkeypatc
             prepare_voice_audio(service, packet)
     else:
         assert not prepare_voice_audio(service, packet)["matched"]
+    assert wait.call_count == int(event == "loading")
+    if event == "loading":
+        assert wait.call_args.kwargs["timeout"] == 0.18
     no_decoder = event in ("loading", "capacity", "unavailable")
     assert output.connect.is_set() == (no_decoder or event in ("active", "opening"))
     assert turns.reader is output and not output.submitted.is_set() and turns.current is None
@@ -455,6 +460,73 @@ def test_first_accepted_voiced_packet_opens_only_a_muted_reader(call, monkeypatc
     if no_decoder or event in ("active", "opening"):
         prepare.assert_called_once_with(service, live, turns, "local_1", None)
     decoder.FinalResult.assert_not_called()
+    handler.assert_not_called()
+
+
+@pytest.mark.parametrize("event", ["ready", "revoked", "replaced", "final", "silent"])
+def test_cold_decoder_preserves_the_opening_until_the_last_quiet_frame(call, monkeypatch, tmp_path, event):
+    import base64
+
+    from eva.operations import display_stream, wall_task_audio as wall
+    from eva.operations.voice_core_session import microphone, prepare_voice_audio
+
+    service, request, handler = call
+    _, turns = microphone(service._realtime_hub, request)
+    turns.server_audio = turns.server_pcm = turns.bind_speaker_turn = turns.task_enabled = True
+    decoder = Mock()
+    decoder.AcceptWaveform.return_value = False
+    decoder.FinalResult.return_value = '{"text":"is de kaart klaar"}'
+    monkeypatch.setattr(wall, "_model_path", lambda _: tmp_path)
+    monkeypatch.setattr(wall, "_model", None)
+    monkeypatch.setattr(wall, "_first_decoder", None)
+    monkeypatch.setattr(wall, "_loading", tmp_path)
+    monkeypatch.setattr(wall, "_last_use", 0.0)
+    monkeypatch.setattr(wall, "_clips", {})
+    monkeypatch.setattr(wall, "threading", SimpleNamespace(Timer=Mock()))
+    reader = Mock()
+    monkeypatch.setattr(display_stream, "prepare_task_reader", reader)
+    monkeypatch.setattr(display_stream, "prepare", Mock())
+
+    def publish(predicate, timeout):
+        # Connect while the turn is still live. The reader is muted and no
+        # audio may be decoded if the turn changes during the wait.
+        reader.assert_called_once()
+        wall._model, wall._first_decoder, wall._loading = (tmp_path, object()), decoder, None
+        if event == "revoked":
+            service._voice_call_client_bindings.clear()
+        if event == "replaced":
+            turns.current = "replacement"
+        return predicate()
+
+    wait = Mock(side_effect=publish)
+    monkeypatch.setattr(wall._LOCK, "wait_for", wait)
+    voiced = bytes(10240) if event == "silent" else bytes((0, 8)) * 5120
+    prefix = voiced + bytes(8 * 640)
+    opening = dict(request, task_audio=True, turn_id="local_1", final=event == "final",
+                   pcm=base64.b64encode(prefix).decode(), offset=0)
+    if event == "revoked":
+        with pytest.raises(RuntimeError):
+            prepare_voice_audio(service, opening)
+    else:
+        assert not prepare_voice_audio(service, opening)["matched"]
+    if event in ("final", "silent"):
+        wait.assert_not_called()
+    else:
+        assert wait.call_count == 1 and wait.call_args.kwargs["timeout"] == .02
+    if event == "ready":
+        decoder.AcceptWaveform.assert_called_once_with(prefix)
+        decoder.FinalResult.assert_not_called()
+        tail = bytes(640)
+        last = dict(opening, final=True, offset=len(prefix) // 2, pcm=base64.b64encode(tail).decode())
+        assert prepare_voice_audio(service, last)["matched"]
+        assert decoder.AcceptWaveform.call_count == 2
+        decoder.AcceptWaveform.assert_called_with(tail)
+        decoder.FinalResult.assert_called_once_with()
+    else:
+        decoder.AcceptWaveform.assert_not_called()
+        assert turns.task_match is None
+    assert reader.call_count == int(event != "silent")
+    assert not wall._clips
     handler.assert_not_called()
 
 

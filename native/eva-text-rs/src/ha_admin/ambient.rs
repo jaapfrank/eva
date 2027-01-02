@@ -216,7 +216,10 @@ fn ha_room_measurement<'p>(
         }
         let status = field(row, "state")?;
         let state = status.extract::<&str>().unwrap_or_default().trim();
-        if matches!(state, "" | "unknown" | "unavailable") {
+        if state.is_empty()
+            || state.eq_ignore_ascii_case("unknown")
+            || state.eq_ignore_ascii_case("unavailable")
+        {
             continue;
         }
         if let Some(value) = reading(&attrs, state, sensor, humidity)? {

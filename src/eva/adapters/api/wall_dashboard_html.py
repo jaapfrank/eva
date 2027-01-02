@@ -1898,7 +1898,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       showEvaReply('De spraakinstelling wordt nog geladen.'); return;
     }
     const choice=window.evaVoiceChoice?.(snapshot.realtime_voice) || {};
-    if (!wokenByVoice) window.evaWallStandby?.(snapshot.realtime_voice);
+    if (!wokenByVoice || window.evaNativeMic) window.evaWallStandby?.(snapshot.realtime_voice,true);
     const gemini=choice.gemini;
     if (typeof RTCPeerConnection !== 'function') {
       showEvaReply('WebRTC wordt niet ondersteund op deze browser.'); return;

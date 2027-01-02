@@ -1,6 +1,6 @@
 //! Ordered admission and reload of a bounded plan. Python retains the schema
-//! validators, canonical serialization and the host's proof projection.
-use super::Obj;
+//! validators and canonical serialization. Both admission paths share action_validation.
+use super::{action_validation, Obj};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 use std::collections::{HashMap, HashSet};
@@ -13,11 +13,11 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(chain_authority, m)?)
 }
 
-fn reject<T>(py: Python<'_>, message: &str) -> PyResult<T> {
+pub(super) fn reject<T>(py: Python<'_>, message: &str) -> PyResult<T> {
     Err(PyErr::from_value(py.import(API)?.call_method1("ActionChainValidationError", (message,))?))
 }
 
-fn kind(action: &Obj<'_>) -> PyResult<&'static str> {
+pub(super) fn kind(action: &Obj<'_>) -> PyResult<&'static str> {
     Ok(if action.getattr("kind")?.eq("request_read")? { "read" } else { "effect" })
 }
 
@@ -66,8 +66,9 @@ fn chain_steps<'p>(py: Python<'p>, decision: &Obj<'p>, input: &Obj<'p>, catalog:
     let mut has_read = HashMap::new();
     for action in actions.try_iter()? {
         let action = action?;
-        let op = action.getattr("operation")?.extract::<String>()?;
-        let descriptor = catalog.call_method1("require", (&op,))?;
+        let operation = action.getattr("operation")?;
+        let op = operation.extract::<String>()?;
+        let descriptor = action_validation::action_require(catalog, &operation)?;
         if !names.contains(op.as_str()) { return reject(py, "model plan requested an unadmitted tool"); }
         let expected = kind(&action)?;
         if descriptor.getattr("effect_class")?.ne(expected)? {
@@ -83,7 +84,7 @@ fn chain_steps<'p>(py: Python<'p>, decision: &Obj<'p>, input: &Obj<'p>, catalog:
         if rule.getattr("proof_floor")?.ne(descriptor.getattr("proof_floor")?)? {
             return reject(py, "tool proof floor differs from the active policy");
         }
-        api.call_method1("_validate_request", (&action, &descriptor, false))?;
+        action_validation::validate_request(&action, &descriptor, false)?;
         // A single propagated bit suffices. No transitive ancestor sets.
         let mut read = expected == "read";
         for dep in action.getattr("depends_on")?.extract::<Vec<String>>()? {
@@ -160,7 +161,7 @@ fn sha(value: &Obj<'_>) -> bool {
     value.extract::<&str>().is_ok_and(crate::valid_sha256)
 }
 
-fn identifier(value: &Obj<'_>) -> bool {
+pub(super) fn identifier(value: &Obj<'_>) -> bool {
     value.extract::<&str>().is_ok_and(|s| (1..=192).contains(&s.len())
         && s.as_bytes()[0].is_ascii_alphanumeric()
         && s.bytes().all(|c| c.is_ascii_alphanumeric() || b":._/@+-=".contains(&c)))
@@ -204,7 +205,7 @@ fn chain_authority<'p>(py: Python<'p>, snapshot: &Obj<'p>) -> PyResult<(Bound<'p
         }
         if let Some(value) = verification.filter(|v| !v.is_none()) {
             if !class.eq("effect")? { return reject(py, "read authority cannot define effect verification"); }
-            api.call_method1("_validate_projection", (value,))?;
+            action_validation::validate_projection(&value)?;
         }
         let proof = row.get_item("proof_floor")?;
         if !identifier(&row.get_item("permission_class")?) || !proof.is_instance_of::<pyo3::types::PyString>()

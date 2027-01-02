@@ -143,6 +143,21 @@ def test_compacted_then_erased_source_keeps_no_text_and_valid_status(selected_pr
     assert snapshot.memory_diagnostic is None
     assert case.document.content not in str(snapshot.to_payload())
 
+    # The original proof remains intact. Only the later erasure marker is moved.
+    from eva.adapters.postgres.memory_outbox import _validate_erased_queued_data
+    from eva.adapters.postgres.people_memory_overview import _erased_memory_status_source
+
+    thread = case.outbox._thread_id(case.document.document_id)
+    data = deepcopy(overview._timeline.events(thread)[0].payload["data"])
+    assert isinstance(data, dict)
+    erasure = data["content_erasure"]
+    assert isinstance(erasure, dict)
+    erasure["erased_at"] = (NOW - timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    with pytest.raises(PeopleMemoryOverviewError, match="precedes its compaction"):
+        _erased_memory_status_source(data)
+    with pytest.raises(RuntimeError, match="precedes its compaction"):
+        _validate_erased_queued_data(dict(data))
+
 
 def _legacy_closed(people_memory_engine, label):
     document, outbox, overview = _setup(people_memory_engine, label)

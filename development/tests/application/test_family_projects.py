@@ -184,6 +184,95 @@ def test_delivery_replay_names_original_source_and_checks_history_and_selection(
     assert "Voorstel voor" not in str(ask(state, "Ja, doe maar"))
 
 
+def test_verified_continuation_keeps_one_proposal_and_its_existing_decision(portfolio, monkeypatch):
+    state = portfolio
+    at = NOW.replace(minute=0, hour=13)
+    _, _, (key, _), _ = family._read(state, "B", at)
+    state.delivery = at, "Zal ik de twee ontwerpen vergelijken?", {"private_family_source": key}
+    recent = tuple(family.RecentConversationMessage(
+        "Gebruiker" if i % 2 else "Eva", f"Tussendoor {i}", f"2026-12-14T13:50:{i:02}Z")
+        for i in range(12))
+    seen = []
+
+    def decision(runtime, turn, prefs, project, now):
+        seen.append((turn.principal_id, project))
+        return {"project_id": project, "goal": "Alleen de tweede versie", "is_execution_permission": False}
+
+    monkeypatch.setattr("eva.bootstrap.project_commitment.project_commitment", decision)
+    result = ask(state, "Ja, doe maar", recent=recent)
+    facts = json.loads(result[0].text)
+    assert seen == [("B", "red")]
+    assert facts["resuming_project"]["project_id"] == facts["project_commitment"]["project_id"] == "red"
+    assert facts["project_commitment"]["is_execution_permission"] is False
+    assert len(result) == 12 and result[1].text == state.delivery[1] and result[2:] == recent[-10:]
+    assert sum(row.text == state.delivery[1] for row in result) == 1
+
+    # No previous injected context can revive a removed checkout or cross speakers.
+    state.cfg["projects"].pop(0)
+    state.save()
+    for person in ("B", "A"):
+        after = ask(state, "Ga door", who=person, recent=result)
+        assert state.delivery[1] not in repr(after) and "Alleen de tweede versie" not in repr(after)
+    assert seen == [("B", "red")]
+
+
+@pytest.mark.parametrize("role,text", [
+    ("Eva", "Wil je een herinnering?"),
+    ("assistant", "Wil je dat ik die afspraak verzet?"),
+    ("Gebruiker", "Laat maar"),
+    ("Eerder privégesprek", "Eerdere reactie van Eva (model): Zal ik je overhoren?"),
+    (family.REMINDER_ROLE, "Tijd om te oefenen"),
+])
+def test_newer_question_or_withdrawal_blocks_implicit_project_link(portfolio, monkeypatch, role, text):
+    state = portfolio
+    _, _, (key, _), _ = family._read(state, "B", NOW)
+    state.delivery = NOW, "Privévoorstel voor Ruby", {"private_family_source": key}
+    newer = family.RecentConversationMessage(role, text, "2026-12-14T14:01:00Z")
+    monkeypatch.setattr("eva.bootstrap.project_commitment.project_commitment",
+                        lambda *_: pytest.fail("unbound project decision"))
+    if role == family.REMINDER_ROLE:
+        # A delivered timer can surface only during the personal day read.
+        monkeypatch.setattr(family, "add_personal_day", lambda *_: (newer,))
+        recent = ()
+    else:
+        monkeypatch.setattr(family, "project_progress", lambda *_: pytest.fail("ambiguous checkout"))
+        recent = (newer,)
+    result = ask(state, "Ja", recent=recent)
+    assert result[-1] == newer and "Ruby" not in repr(result)
+    assert "resuming_project" not in json.loads(result[0].text)
+
+
+def test_muted_and_unanswered_reviews_do_not_open_any_checkout(portfolio, monkeypatch):
+    state = portfolio
+    meal, base, red, blue = family._read(state, "B", NOW)
+    state.delivery = NOW, "Een voorstel", {"private_family_source": red[0]}
+    state._private_followup_store.family_responses = lambda *a, **kw: {
+        key["topic_binding"]: (NOW, "mute", key, "checked") for key, _ in (base, blue)}
+    monkeypatch.setattr(family, "project_progress", lambda *_: pytest.fail("suppressed checkout"))
+    (remaining, context), = family._read(state, "B", NOW)
+    assert remaining["topic"] == meal[0]["topic"]
+    assert context["family_moment"]["previous_opening_unanswered"] is True
+
+
+def test_single_project_topic_precedes_shared_keyword_and_cannot_reopen_an_older_topic(portfolio, monkeypatch):
+    cfg = portfolio.cfg
+    for option in cfg["openings"]:
+        option["terms"] = ["ontwerp"]
+    portfolio.save()
+    matched = []
+
+    def corrected(runtime, now, option, owner):
+        matched.append((option.get("project_id"), owner))
+        return None
+
+    monkeypatch.setattr(family, "_related", corrected)
+    facts = json.loads(ask(portfolio, "Hoe staat het met het ontwerp van Ruby?")[0].text)
+    assert "earlier_on_topic" not in facts
+    assert matched == [("red", "B")]
+    ask(portfolio, "Vergelijk het ontwerp van Ruby en Ocean")
+    assert matched[-1] == (None, "B") and len(matched) == 2
+
+
 def test_duplicate_ids_missing_sources_and_invalid_ref_do_not_fall_back(portfolio):
     state = portfolio
     cfg = state.cfg

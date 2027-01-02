@@ -7,18 +7,26 @@
     voice:rt?.selected_voice || rt?.voice || '',
     gemini:(rt?.selected_model || rt?.model || '').startsWith('gemini')
   });
-  // The local worker expires after 15 minutes. Only input events can renew it.
-  let pending=false, nextStandby=0;
-  window.evaWallStandby=rt=>{
+  // The worker lives for 15 minutes, but local recognition retires after 60s.
+  // A real native tap or wake may prepare it again. No periodic refresh.
+  let pending=false, nextStandby=0, nextRecognition=0;
+  window.evaWallStandby=(rt,activating=false)=>{
+    const now=Date.now();
+    const due=activating && window.evaNativeMic ? nextRecognition : nextStandby;
     if (typeof document==='undefined' || document.visibilityState!=='visible' || !rt || rt.ready===false ||
         typeof RTCPeerConnection!=='function' || !(window.evaNativeMic || window.navigator?.mediaDevices?.getUserMedia) ||
-        !/^gpt-realtime-2\.1(?:-mini)?$/.test(rt.selected_model || rt.model) || pending || Date.now()<nextStandby) return;
+        !/^gpt-realtime-2\.1(?:-mini)?$/.test(rt.selected_model || rt.model) || pending || now<due) return;
     pending=true;
     fetch('/internal/v1/appliance/living/realtime/standby',{
       method:'POST', credentials:'same-origin', signal:window.AbortSignal?.timeout?.(10000)
     }).then(async r=>r.ok && (await r.json()).ok===true)
-      .then(ready=>{nextStandby=Date.now()+(ready ? 14*60000 : 10000);},
-            ()=>{nextStandby=Date.now()+10000;}).finally(()=>{pending=false;});
+      .catch(()=>false).then(ready=>{
+        if (ready) {
+          nextStandby=now+14*60000;
+          nextRecognition=now+55000;
+        } else nextStandby=nextRecognition=Date.now()+10000;
+        pending=false;
+      });
   };
   // Only the first authorized snapshot may warm a native screen on load.
   // This never arms a disabled microphone or runs on periodic updates.
@@ -28,7 +36,7 @@
   window.evaBindWallTalk=({idle,toggle})=>{
     const button=$('eva-orb-btn');
     button.addEventListener('pointerdown',event=>{
-      if (event.isPrimary && event.button===0) window.evaWallStandby(idle());
+      if (event.isPrimary && event.button===0) window.evaWallStandby(idle(),true);
     });
     document.addEventListener('visibilitychange',()=>{
       if (button.classList.contains('listening')) window.evaWallStandby(idle());

@@ -132,6 +132,42 @@ def test_member_can_continue_the_reminder_privately(tmp_path, monkeypatch, kind,
                                      "telegram:8", "other", "Hallo", turn.occurred_at)
     assert "Toets Frans" not in repr(family_life.with_family_context(runtime, other, result))
 
+def test_only_current_bound_reminders_enter_the_personal_window():
+    from eva.adapters.postgres.private_postponement import delivery_key
+    from eva.bootstrap.personal_day import add_personal_day
+
+    issued = NOW - timedelta(minutes=10)
+    recipient = "B"
+    base = dict(principal_id=recipient, trigger_kind="one_shot", execution_mode="deterministic",
+                created_at=issued, status="active", last_fired_at=None, match_config={},
+                tenant_id="tenant", installation_id="installation")
+    upcoming = [SimpleNamespace(**base, fire_at=NOW + timedelta(minutes=m),
+                                action_payload={"message": f"Plan {m}"}) for m in (5, 2, 4, 1, 3)]
+    latest = SimpleNamespace(**{**base, "status": "completed", "last_fired_at": issued,
+        "match_config": {"_fires": [{"token": "fire", "state": "delivered"}]}})
+    other = SimpleNamespace(**{**vars(upcoming[0]), "principal_id": "A", "fire_at": NOW + timedelta(seconds=1)})
+    note = dict(principal_id=recipient, channel="telegram", outcome="pending", created_at=issued,
+                tenant_id="tenant", installation_id="installation", title="Plan", body="Samen kijken?",
+                notification_id=delivery_key("fire", "1", timer=True, requested=True))
+    notes = [SimpleNamespace(**{**note, "body": "Andere melding", **change}) for change in (
+        {"principal_id": "A"}, {"installation_id": "elsewhere"}, {"tenant_id": "other"},
+        {"notification_id": delivery_key("fire", "2")}, {"created_at": NOW - timedelta(hours=5)},
+        {"created_at": NOW + timedelta(seconds=1)}, {"outcome": "dismissed"})]
+    notes.append(SimpleNamespace(**note))
+    runtime = SimpleNamespace(heartbeat=SimpleNamespace(
+        store=SimpleNamespace(list_triggers=lambda **kw: [other, *upcoming, latest]),
+        private_feedback=SimpleNamespace(list_recent=lambda **kw: notes)))
+    member = (None, recipient, "Name", "telegram:1", "binding")
+    turn = SimpleNamespace(occurred_at="2026-12-14T14:00:00Z")
+    facts = {}
+    recent = add_personal_day(runtime, member, turn, (), facts, NOW.astimezone(ZONE))
+    assert [r["text"] for r in facts["planned_reminders"]] == ["Plan 1", "Plan 2", "Plan 3", "Plan 4"]
+    assert len(recent) == 1 and recent[0].text == "Plan\nSamen kijken?"
+    assert add_personal_day(runtime, member, turn, recent, facts, NOW.astimezone(ZONE)) == recent
+    latest.principal_id = "A"
+    assert add_personal_day(runtime, member, turn, (), facts, NOW.astimezone(ZONE)) == ()
+
+
 def test_strict_calendar_does_not_inherit_other_members_or_dst_gap(tmp_path, monkeypatch):
     cfg = {"members": [{"id": "person-a", "name": "Student", "calendar_entity": "calendar.private"},
                        {"id": "owner-only", "name": "Owner", "calendar_entity": "calendar.own"}],
