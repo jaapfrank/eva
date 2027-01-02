@@ -283,9 +283,17 @@ pub(crate) fn needs_context(recent: &Obj<'_>) -> PyResult<bool> {
                 if index + 1 < recent.len()? {
                     let reply = recent.get_item(index + 1)?;
                     if reply.getattr_opt("room_measurement")?.as_ref().is_some_and(yes) {
-                        // A verified series can end with a correction or an
-                        // elliptical question. Neither is a standing instruction.
-                        if pending || measured_room(recent, index + 2, &raw, field(&reply, "occurred_at")?, false)?.is_none() {
+                        // Closing one answered request never borrows a subject.
+                        // Its original anchor may have left the history window.
+                        if pending || !completed_pair(&item, &reply)? || !yes(&reply.getattr("local_answer")?) {
+                            return Ok(true);
+                        }
+                        let direct = item.py().import("eva.application.direct_contact")?;
+                        let Some(speaker) = room_speaker(&direct, &raw)? else { return Ok(true) };
+                        let words = direct.call_method1("routing_text", (&raw,))?;
+                        let Some(request) = room_request(words.extract::<&str>()?) else { return Ok(true) };
+                        if !speaker.is_empty() && !matches!(request, RoomRequest::Complete(..))
+                            && !reply.getattr("playback_status")?.eq("completed")? {
                             return Ok(true);
                         }
                         pending = true;
@@ -455,7 +463,7 @@ fn room_speaker(direct: &Obj<'_>, raw: &str) -> PyResult<Option<String>> {
 // value of each field. Require a complete source within the journal window
 // even if two partial questions happen to specify both fields.
 fn measured_room(
-    recent: &Obj<'_>, n: usize, raw: &str, mut before: String, bind_subject: bool,
+    recent: &Obj<'_>, n: usize, raw: &str, mut before: String,
 ) -> PyResult<Option<(String, bool)>> {
     let direct = recent.py().import("eva.application.direct_contact")?;
     let Some(speaker) = room_speaker(&direct, raw)? else { return Ok(None) };
@@ -477,18 +485,13 @@ fn measured_room(
             return Ok(None);
         }
         let previous = field(&user, "text")?;
-        if room_speaker(&direct, &previous)?.as_ref() != Some(&speaker) {
+        if room_speaker(&direct, &previous)?.as_ref() != Some(&speaker)
+            || (!speaker.is_empty() && !reply.getattr("playback_status")?.eq("completed")?) {
             return Ok(None);
         }
         let subject = direct.call_method1("routing_text", (&previous,))?;
         let Some(request) = room_request(subject.extract::<&str>()?) else { return Ok(None) };
         let complete = matches!(request, RoomRequest::Complete(..));
-        // A self-contained, source-checked question is not an instruction.
-        // It cannot supply any missing words without playback confirmation.
-        if !speaker.is_empty() && (bind_subject || !complete || !series.is_empty())
-            && !reply.getattr("playback_status")?.eq("completed")? {
-            return Ok(None);
-        }
         series.push(request);
         if complete {
             return Ok(series.into_iter().rev().fold(None, |state, request| request.resolve(state)));
@@ -513,7 +516,7 @@ pub(super) fn room_reference(
     if !turn.py().import("eva.application.direct_contact")?.call_method1("routing_text", (&raw,))?.eq(words)? {
         return Ok(None);
     }
-    let previous = measured_room(recent, recent.len()?, &raw, field(turn, "occurred_at")?, true)?;
+    let previous = measured_room(recent, recent.len()?, &raw, field(turn, "occurred_at")?)?;
     Ok(request.resolve(previous))
 }
 

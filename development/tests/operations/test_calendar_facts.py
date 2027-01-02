@@ -400,6 +400,27 @@ def test_room_series_rejects_weather_ambiguous_or_compound_changes(words):
     assert route.room_reference(replace(PRIVATE, text=words), _room_pair(), words) is None
 
 
+def test_closed_room_read_can_leave_history_without_lending_its_missing_subject(case, monkeypatch):
+    from eva.bootstrap import room_facts
+
+    station = Mock()
+    station._device_context.room_measurement.return_value = 18
+    monkeypatch.setattr(room_facts, "_station", lambda *_: station)
+    turn = replace(PRIVATE, message_id="dashboard:next", text="Hoe warm is het in de hal?")
+    pair = _task_history(turn, "Wat is daar nu de temperatuur?", message_id="dashboard:previous",
+                         response="Daar is het nu 19 graden.", provider="core:room-measurement")
+    route = native_text()
+    assert not route.prompt_needs_context(pair)
+    assert route.prompt_needs_context((pair[0], replace(pair[1], playback_status="interrupted")))
+    assert route.prompt_needs_context((replace(pair[0], text="Vertaal mijn volgende zin."), pair[1]))
+    followup = replace(turn, text="En de luchtvochtigheid?")
+    assert route.room_reference(followup, pair, followup.text) is None
+    case.journal.recent.return_value = pair
+    assert case.run(turn).text == "Daar is het nu 18 graden."
+    station._device_context.room_measurement.assert_called_once_with("hal", False, allow_sensor=True)
+    case.model.assert_not_called()
+
+
 def test_room_series_requires_a_complete_anchor_and_all_intervening_proofs():
     from tests.model.test_completed_spoken_knowledge import LABEL
 
