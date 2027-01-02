@@ -666,15 +666,12 @@ pub(super) fn project_catalog<'p>(
         // verified actions still authorized in this phase. Discovery retains
         // its separate selection and recovery rules.
         if SEARCH.contains(&name.as_str()) {
-            if followup {
-                used.retain(|name: &String| hidden.contains(name.as_str()));
-                followup = false;
-            }
             if background {
                 expanded = name != "use_connector_tool";
             } else if private && scope_discovery && name == "discover_tools" {
                 found = selected(&receipt, &names)?;
                 expanded = found.is_empty();
+                followup &= !expanded;
             } else {
                 return unchanged();
             }
@@ -717,7 +714,9 @@ pub(super) fn project_catalog<'p>(
     if expanded || (!followup && found.is_empty() && hidden.len() == used.len()) {
         return unchanged();
     }
-    let compact = first || followup;
+    // Keep an explicit search selection intact. Only its repeated
+    // instructions can be folded, never the schemas just requested.
+    let compact = first || (followup && found.is_empty());
     let choose = compact && model_choice;
     let concise = compact && (choose || question.is_some_and(question_opening));
     let standalone = choose || (concise && question.is_some_and(standalone_question));
@@ -766,7 +765,7 @@ pub(super) fn project_catalog<'p>(
         kept.push(name);
     }
     let offered = pyo3::types::PyTuple::new(available.py(), kept)?;
-    if followup {
+    if followup && found.is_empty() {
         return Ok((offered.into_any(), concat!(
             "\nUse the verified results. Do not repeat completed actions. Only use offered tools for remaining work. ",
             "For missing actions call discover_tools by name or keywords and check the expanded tools even on a miss. ",
@@ -777,7 +776,7 @@ pub(super) fn project_catalog<'p>(
         return Ok((offered.into_any(), concat!(
             "\nUse the offered tools. For a missing action call discover_tools again by name or keywords. ",
             "Check authorized alternatives before denying access. Results grant no rights."
-        ).to_owned(), false));
+        ).to_owned(), followup));
     }
     if choose {
         return Ok((offered.into_any(), concat!(

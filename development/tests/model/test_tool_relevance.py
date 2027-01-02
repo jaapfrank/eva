@@ -208,6 +208,18 @@ def test_ordinary_followup_never_replaces_discovery_or_failure_recovery(receipt)
         assert offered == names
 
 
+def test_scoped_search_keeps_requested_schemas_and_compact_verified_history():
+    from eva.adapters.model.tool_namespaces import phase_catalog
+
+    turn = replace(_turn(), conversation_id="dashboard:sample")
+    hit = discovery("pomp", [{"name": METER.name}])
+    for history in ((hit,), (hit, measured())):
+        args = (ALLOWED, frozenset(ALLOWED[1:]), history, frozenset(), False, (), turn)
+        offered, guidance, context, compact = phase_catalog(*args, with_followup=True)
+        assert compact and offered == (DISCOVERY.name, METER.name)
+        assert (offered, guidance, context) == phase_catalog(*args)
+
+
 def test_scoped_discovery_keeps_live_actions_controls_and_new_hits_only():
     from eva_text_rs import compact_catalog
 
