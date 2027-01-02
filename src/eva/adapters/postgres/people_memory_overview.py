@@ -819,10 +819,6 @@ def _memory_status_timestamp(value: object) -> datetime:
     return memory_engine().people_memory_timestamp(value)
 
 
-def _erased_memory_status_source(data: dict):
-    return memory_engine().people_memory_erased(data, True)
-
-
 class PostgresPeopleMemoryOverview:
     """Read only the durable status cursors and discard every identifying value."""
 

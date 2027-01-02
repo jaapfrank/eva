@@ -653,7 +653,7 @@ def negotiate_voice(service, payload: Mapping[str, Any]) -> tuple[bool, dict[str
             offer_sdp=offer_sdp, model=req_model, voice=req_voice, stage_snapshot=snap,
             openai_api_key=key, codex_lease_path=lease_path,
             codex_fallback_auth_path=service.codex_auth_file,
-            media=mode,
+            media=mode, task_audio=bool(client),
             client_id=str(payload.get("client_id") or "").strip() or None,
         )
         if live and response.get("media") == "input" and payload.get("core_voice") != 1:

@@ -75,12 +75,12 @@ def call(tmp_path, monkeypatch):
     monkeypatch.setattr(hub, "_ensure_reaper_unlocked", lambda: None)
     monkeypatch.setattr(hub, "warm_standby_async", lambda *_, **kw: None)
 
-    def start(dialogue=False):
+    def start(dialogue=False, *, task_audio=False):
         snapshot = {"direct_dialogue": True, "voice_surface": "Testscherm.",
                     "household": {"guest_mode_active": True, "owner_name": "PrivateMarker"}} if dialogue else {}
         return hub.negotiate_openai_or_codex_webrtc(
             offer_sdp="v=0", model="gpt-realtime-2.1", voice="juniper", stage_snapshot=snapshot,
-            media="input" if dialogue else "", client_id="display_test" if dialogue else None,
+            media="input" if dialogue else "", client_id="display_test" if dialogue else None, task_audio=task_audio,
             codex_lease_path=tmp_path / "synthetic", openai_api_key=None)
 
     yield hub, worker, start
@@ -138,6 +138,55 @@ def test_actual_codex_start_sends_public_identity_in_both_channels(call, monkeyp
         assert "ChatGPT en Codex zijn technologie" in text
         assert "Stel je nooit voor als het achterliggende model" in text
         assert "eerlijk" in text and "techniek" in text
+
+
+@pytest.mark.parametrize("warm, dialogue, task_audio, early", [
+    (True, True, True, True),
+    (False, True, True, False),
+    (True, True, False, False),
+    (True, False, True, False),
+])
+def test_only_warm_wall_task_replenishes_once_before_input_sdp(
+        call, monkeypatch, warm, dialogue, task_audio, early):
+    hub, worker, start = call
+    hub.close_all()  # Exercise a nonzero generation.
+    if dialogue:
+        worker.bridge_lease = voice._LoopbackEvaVoiceBridge(lambda _: pytest.fail("delegation")).new_worker()
+    if warm:
+        monkeypatch.setattr(worker, "is_usable", lambda _: True, raising=False)
+        hub._standby_pool.append(worker)
+        monkeypatch.setattr(hub, "_spawn_warm_codex_worker", lambda **_: pytest.fail("duplicate dial"))
+    refills = []
+
+    def replenish(*_, target_count, generation):
+        assert not hub._standby_pool
+        refills.append((worker.seq, len(hub._codex_sessions), target_count, generation))
+
+    monkeypatch.setattr(net.socket, "getaddrinfo", lambda *_, **kw: [True])
+    monkeypatch.setattr(hub, "warm_standby_async", replenish)
+    result = start(dialogue, task_audio=task_audio)
+    assert result["answer_sdp"] == "v=0" and worker.seq == 1
+    assert refills == [(0 if early else 1, 0 if early else 1, 1, hub._standby_generation)]
+
+
+def test_replacement_cannot_follow_a_warm_wall_call_into_another_generation(call, monkeypatch):
+    hub, worker, start = call
+    worker.bridge_lease = voice._LoopbackEvaVoiceBridge(lambda _: pytest.fail("delegation")).new_worker()
+    monkeypatch.setattr(net.socket, "getaddrinfo", lambda *_, **kw: [True])
+    monkeypatch.setattr(worker, "is_usable", lambda _: True, raising=False)
+    hub._standby_pool.append(worker)
+    monkeypatch.setattr(hub, "_ensure_reaper_unlocked", lambda: pytest.fail("stale worker reserved"))
+
+    def close_before_refill(*args, **kwargs):
+        assert worker.seq == 0 and not hub._standby_pool
+        hub.close_all()
+        voice.RealtimeVoiceHub.warm_standby_async(hub, *args, **kwargs)
+
+    monkeypatch.setattr(hub, "warm_standby_async", close_before_refill)
+    with pytest.raises(RuntimeError, match="gesloten"):
+        start(True, task_audio=True)
+    assert worker.closed and worker.seq == 0
+    assert not hub._warming and not hub._standby_pool and not hub._codex_sessions
 
 
 def test_stalled_resolver_cannot_outlive_call_or_start_later(call, monkeypatch):

@@ -55,6 +55,7 @@ from eva.application.memory_audience import (
 from eva.application.preference_feedback import PrivateSources
 from eva.application.task_runtime import engine
 from eva.contracts.canonical_json import canonical_json_bytes, canonical_sha256
+from eva.contracts.runtime_budget import RECALL_NODE_RANGE, RECALL_TOKEN_RANGE
 
 _RECALL_QUERY_TOKEN_LIMIT = 500
 _RECALL_ENCODING_URL = "https://openaipublic.blob.core.windows.net/encodings/cl100k_base.tiktoken"
@@ -340,10 +341,10 @@ class HindsightProjectionConfig:
             raise ValueError("Hindsight candidate limit must be between 1 and 256")
         if self.recall_budget not in {"low", "mid", "high"}:
             raise ValueError("Hindsight recall budget is invalid")
-        if not 2_000 <= self.recall_max_tokens <= 4_000:
-            raise ValueError("Hindsight recall token budget must be 2000..4000")
-        if not 20 <= self.recall_node_budget <= 100:
-            raise ValueError("Hindsight recall node budget must be 20..100")
+        if not RECALL_TOKEN_RANGE.contains(self.recall_max_tokens):
+            raise ValueError(f"Hindsight recall token budget must be {RECALL_TOKEN_RANGE}")
+        if not RECALL_NODE_RANGE.contains(self.recall_node_budget):
+            raise ValueError(f"Hindsight recall node budget must be {RECALL_NODE_RANGE}")
         if not 0.0 < self.minimum_final_score <= 1.5:
             raise ValueError("Hindsight recall score floor must be within 0..1.5")
         if not (

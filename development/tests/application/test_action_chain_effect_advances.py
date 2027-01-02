@@ -9,9 +9,11 @@ from eva.application.action_chain_effect_advances import (
     verify_action_chain_effect_proof,
 )
 from eva.application.effect_verification import (
+    EffectVerificationError,
     EffectVerificationField,
     EffectVerificationProjection,
 )
+from eva.contracts.base import JsonValue
 from eva.contracts.canonical_json import canonical_sha256
 from eva.contracts.execution import EffectReadback
 
@@ -52,16 +54,22 @@ def _readback(**updates: object) -> EffectReadback:
     return EffectReadback.model_validate(payload)
 
 
-def _verify(*, actual_state: object = None, readback: EffectReadback | None = None):
+def _verify(
+    *,
+    actual_state: JsonValue = None,
+    readback: EffectReadback | None = None,
+    provider_accepted_at: datetime = NOW - timedelta(seconds=6),
+    deadline: datetime = NOW + timedelta(minutes=1),
+):
     return verify_action_chain_effect_proof(
         projection=_projection(),
         resource="input_boolean.eva_test",
         arguments={"state": "on", "target": "input_boolean.eva_test"},
         actual_state={"state": "on"} if actual_state is None else actual_state,
         readback=readback or _readback(),
-        provider_accepted_at=NOW - timedelta(seconds=6),
+        provider_accepted_at=provider_accepted_at,
         verified_at=NOW,
-        deadline=NOW + timedelta(minutes=1),
+        deadline=deadline,
     )
 
 
@@ -84,7 +92,7 @@ def test_provider_nonmatch_never_earns_success(status: str) -> None:
 
 
 def test_provider_match_claim_cannot_hide_actual_state_mismatch() -> None:
-    state = {"state": "off"}
+    state: dict[str, JsonValue] = {"state": "off"}
     with pytest.raises(ActionChainEffectProofError, match="independently expected"):
         _verify(
             actual_state=state,
@@ -110,7 +118,7 @@ def test_boolean_and_number_lookalikes_do_not_match() -> None:
             ),
         )
     )
-    state = {"enabled": 1}
+    state: dict[str, JsonValue] = {"enabled": 1}
     readback = _readback(state_sha256=canonical_sha256(state))
     with pytest.raises(ActionChainEffectProofError, match="independently expected"):
         verify_action_chain_effect_proof(
@@ -123,3 +131,18 @@ def test_boolean_and_number_lookalikes_do_not_match() -> None:
             verified_at=NOW,
             deadline=NOW + timedelta(minutes=1),
         )
+
+
+def test_projection_failure_retains_the_original_cause() -> None:
+    with pytest.raises(ActionChainEffectProofError, match="sealed verification") as failure:
+        _verify(actual_state={}, readback=_readback(state_sha256=canonical_sha256({})))
+    assert isinstance(failure.value.__cause__, EffectVerificationError)
+
+
+def test_observation_may_coincide_with_acceptance_and_verification_but_not_deadline() -> None:
+    readback = _readback(observed_at="2026-08-20T12:00:16Z")
+    _verify(readback=readback, provider_accepted_at=NOW, deadline=NOW + timedelta(seconds=1))
+    with pytest.raises(ActionChainEffectProofError, match="not fresh matching"):
+        _verify(readback=readback, provider_accepted_at=NOW, deadline=NOW)
+    with pytest.raises(ValueError, match="deadline must use whole-second precision"):
+        _verify(readback=readback, provider_accepted_at=NOW, deadline=NOW + timedelta(microseconds=1))

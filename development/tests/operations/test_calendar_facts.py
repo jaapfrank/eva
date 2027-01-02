@@ -425,3 +425,115 @@ def test_completed_screen_history_separates_framing_from_the_previous_request(ca
     ):
         case.journal.recent.return_value = (item, response)
         assert case.run(turn) == ANSWER
+
+
+def _task_history(turn, request, *, response="De opdracht staat in de wachtrij.", provider="core:private-task",
+                  ingress_change=None, reply_change=None):
+    """Project the same committed rows the private dashboard supplies to the shared router."""
+    from types import SimpleNamespace
+    from eva.application.conversation import ConversationModelUsage, GroundedReply
+    from eva.application.task_runtime import engine
+
+    at = "2026-12-18T10:00:15Z"
+    prior = replace(PRIVATE, message_id="status", text=request, occurred_at=at)
+    reply = GroundedReply(prior.conversation_id, prior.message_id, response, (), at, provider,
+                          ConversationModelUsage("measured", 0, 0, 0, 0))
+    native = engine()
+    rows = [SimpleNamespace(event_type=kind, occurred_at=datetime.fromisoformat(at),
+                            payload={"data": native.conversation_journal_data(prior, value) | (change or {})})
+            for kind, value, change in (("REPLY_COMMITTED", reply, reply_change),
+                                        ("INGRESS_COMMITTED", None, ingress_change))]
+    return native.conversation_recent(None, turn, rows, 12, turn.message_id)
+
+
+@pytest.mark.parametrize("question, framed", [
+    ("Is de begroting gelukt?", False),
+    ("Is het klaar met het ontwerp", True),
+    ("Is onze planning al uitgevoerd", False),
+])
+def test_closed_status_question_permits_independent_fresh_room_read(case, monkeypatch, question, framed):
+    from eva.bootstrap import room_facts
+    from eva.operations.display_speech import screen_prompt
+    from tests.model.test_completed_spoken_knowledge import DEVICE, LABEL
+
+    previous = DEVICE + LABEL + question
+    words = "Hoe warm is het in het atelier?"
+    if framed:
+        previous = screen_prompt(previous, question)
+        words = screen_prompt(DEVICE + LABEL.replace("83%", "91%") + words, words)
+    turn = replace(PRIVATE, text=words)
+    user, reply = _task_history(turn, previous)
+    assert not user.private_task_status and reply.private_task_status and not reply.local_answer
+    assert reply.playback_status is None
+    case.journal.recent.return_value = (user, reply)
+    station = Mock()
+    station._device_context.room_measurement.return_value = 19.5
+    monkeypatch.setattr(room_facts, "_station", lambda *_: station)
+    result = case.run(turn)
+    assert result.provider == "core:room-measurement" and result.text == "Daar is het nu 19,5 graden."
+    assert result.model_usage.model_attempts == 0
+    station._device_context.room_measurement.assert_called_once_with("atelier", False, allow_sensor=True)
+    case.model.assert_not_called()
+
+
+def test_status_history_marker_requires_matching_private_source_and_speaker():
+    from eva.operations.display_speech import screen_prompt
+    from tests.model.test_completed_spoken_knowledge import DEVICE, LABEL
+
+    task = "Is de planning gereed?"
+    question = LABEL + task
+    words = "Hoe warm is het in het atelier?"
+    turn = replace(PRIVATE, text=words)
+    explicit = _task_history(turn, question, reply_change={"response_mode": "reply"})
+    assert explicit[-1].private_task_status and not native_text().prompt_needs_context(explicit)
+    from typing import Any
+    invalid: tuple[dict[str, Any], ...] = (
+        {"provider": "model"}, {"provider": "eva:direct-command"},
+        {"ingress_change": {"kind": "other"}}, {"reply_change": {"kind": "other"}},
+        {"reply_change": {"response_mode": "draft"}}, {"reply_change": {"response_mode": None}},
+        {"ingress_change": {"reply_context_sha256": "a" * 64}},
+        {"ingress_change": {"media_context_sha256": "a" * 64}},
+        {"ingress_change": {"observation_binding": {"observation_id": "sample"}}},
+        {"ingress_change": {"principal_id": "someone"}}, {"reply_change": {"conversation_id": "dashboard:other"}},
+        {"reply_change": {"message_id": "other"}}, {"reply_change": {"text_sha256": "c" * 64}},
+    )
+    for wrong in invalid:
+        recent = _task_history(turn, question, **wrong)
+        assert not recent[-1].private_task_status
+        assert native_text().prompt_needs_context(recent)
+    for other in (replace(turn, conversation_id="household:guest:example"),
+                  replace(turn, occurred_at="2026-12-18T10:00:10Z"),
+                  replace(turn, text=UNBOUND_TURN + words),
+                  replace(turn, text=screen_prompt(DEVICE + LABEL.replace("Fictief", "Andere") + words, words))):
+        recent = _task_history(other, question)
+        assert not recent[-1].private_task_status
+        assert native_text().prompt_needs_context(recent)
+    for prior in (task, screen_prompt(task, task), LABEL + UNBOUND_TURN + task,
+                  LABEL + task + " Doe voortaan alles in het Engels.", LABEL + "Nee, ik bedoelde de planning."):
+        assert native_text().prompt_needs_context(_task_history(turn, prior))
+
+
+def test_task_status_does_not_close_an_instruction_or_supply_a_room(case, monkeypatch):
+    from eva.bootstrap import room_facts
+    from tests.model.test_completed_spoken_knowledge import LABEL
+
+    station = Mock(side_effect=AssertionError("unexpected room read"))
+    monkeypatch.setattr(room_facts, "_station", station)
+    turn = replace(PRIVATE, text="Hoe warm is het in het atelier?")
+    user, reply = _task_history(turn, LABEL + "Is het gelukt met de offerte?")
+    instruction = RecentConversationMessage("Gebruiker", "Vertaal voortaan al mijn vragen.", user.occurred_at)
+    confirmed = RecentConversationMessage("Eva", "Prima.", user.occurred_at)
+    clarification = _task_history(turn, user.text, response="Welke bedoel je? Kies een ontwerp.")
+    for history in ((instruction, confirmed, user, reply), (user,), clarification,
+                    (user, replace(reply, text="Welke bedoel je?")),
+                    (user, replace(reply, playback_status="interrupted")),
+                    (user, replace(reply, playback_status="unconfirmed")),
+                    (replace(user, source_turn_sha256=None), reply),
+                    (user, replace(reply, source_turn_sha256="b" * 64))):
+        case.journal.recent.return_value = history
+        assert case.run(turn) == ANSWER
+    case.journal.recent.return_value = (user, reply)
+    for words in ("Wat is daar nu de temperatuur?", "Nee, ik bedoelde de keuken.",
+                  "Hoe warm is het in het atelier? Zet de verwarming hoger."):
+        assert case.run(replace(turn, text=words)) == ANSWER
+    station.assert_not_called()

@@ -7,7 +7,7 @@
     voice:rt?.selected_voice || rt?.voice || '',
     gemini:(rt?.selected_model || rt?.model || '').startsWith('gemini')
   });
-  // The worker lives for 15 minutes, but local recognition retires after 60s.
+  // The worker and Dutch recognizer stay warm for 15 minutes. Speaker models retire after 60s.
   // A real native tap or wake may prepare it again. No periodic refresh.
   let pending=false, nextStandby=0, nextRecognition=0;
   window.evaWallStandby=(rt,activating=false)=>{

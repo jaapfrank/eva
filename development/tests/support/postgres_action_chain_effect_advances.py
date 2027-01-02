@@ -11,7 +11,7 @@ from uuid import UUID, uuid5
 
 import sqlalchemy as sa
 
-from eva.adapters.postgres.action_chain_effect_advance_validation import (
+from tests.support.stored_action_chain_effect import (
     effect_completion_context,
     project_stored_action_chain_effect_proof,
 )

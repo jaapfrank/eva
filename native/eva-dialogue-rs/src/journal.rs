@@ -93,6 +93,7 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(journal_context, m)?)?;
     m.add_function(wrap_pyfunction!(journal_current, m)?)?;
     m.add_function(wrap_pyfunction!(journal_document, m)?)?;
+    m.add_function(wrap_pyfunction!(journal_effect_completion, m)?)?;
     m.add_function(wrap_pyfunction!(journal_effect_context, m)?)?;
     m.add_function(wrap_pyfunction!(journal_effect_evidence, m)?)?;
     m.add_function(wrap_pyfunction!(journal_effect_history, m)?)?;

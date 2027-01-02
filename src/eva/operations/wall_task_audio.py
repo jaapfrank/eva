@@ -14,6 +14,8 @@ from typing import Any
 from eva.adapters.local_tokenizer import native_text, trim_native_heap
 
 _RATE = 16000
+# Match the worker standby window. Never reuse a decoder after a turn.
+_MODEL_IDLE_SECONDS = 15 * 60
 _QUIET = 9 * 320
 _LOCK = threading.Condition()
 _model: tuple[Path, Any] | None = None
@@ -87,7 +89,7 @@ def _load(path: Path) -> None:
         _last_use = time.monotonic()
         _LOCK.notify_all()
         # The loading thread also retires the idle model. No permanent worker.
-        while (remaining := 60 - (time.monotonic() - _last_use)) > 0:
+        while (remaining := _MODEL_IDLE_SECONDS - (time.monotonic() - _last_use)) > 0:
             _LOCK.wait(remaining)
         _model = None
         unused, _first_decoder = _first_decoder, None
@@ -107,20 +109,22 @@ def warm(service) -> bool:
         if _model:
             if _model[0] != path:
                 return False
-            _last_use = time.monotonic()
-            return True
-        if _loading is not None:
-            return _loading == path
-        if _failed == path or not (path / "conf").is_dir():
-            return False
-        _loading = path
-        try:
-            threading.Thread(target=_load, args=(path,), daemon=True, name="eva-wall-stt").start()
-        except RuntimeError:
-            _loading = None
-            return False
-        # The first PCM packet needs Kaldi before the first speaker check.
-        # Start ONNX independently once per cold load, never once per packet.
+            now = time.monotonic()
+            elapsed, _last_use = now - _last_use, now
+            if elapsed < 55:
+                return True
+        else:
+            if _loading is not None:
+                return _loading == path
+            if _failed == path or not (path / "conf").is_dir():
+                return False
+            _loading = path
+            try:
+                threading.Thread(target=_load, args=(path,), daemon=True, name="eva-wall-stt").start()
+            except RuntimeError:
+                _loading = None
+                return False
+        # The speaker models retire independently after a minute.
         try:
             threading.Thread(target=_prepare_speaker, args=(service,), daemon=True, name="eva-wall-speaker").start()
         except RuntimeError:

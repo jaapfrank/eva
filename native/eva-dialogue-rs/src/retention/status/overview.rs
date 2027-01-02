@@ -29,7 +29,7 @@ fn retention_timeline<'p>(
             py,
             "erased memory source proof differs",
         )?;
-        api.call_method1("_erased_memory_status_source", (&queued,))?
+        crate::people_memory::people_memory_erased(&queued, true)?
     } else {
         api.call_method1("conversation_memory_document_from_outbox_data", (&queued,))?
     };

@@ -522,6 +522,8 @@ class RecentConversationMessage:
     playback_status: Literal["completed", "interrupted", "unconfirmed"] | None = None
     source_turn_sha256: str | None = None
     local_answer: bool = False
+    # A committed answer to a private status question, never a work outcome or a room source.
+    private_task_status: bool = False
 
     def __post_init__(self) -> None:
         _native().journal_validate(self, "RecentConversationMessage")

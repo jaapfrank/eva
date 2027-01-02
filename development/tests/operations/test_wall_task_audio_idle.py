@@ -49,6 +49,22 @@ def test_standby_starts_both_local_loaders_once_before_the_worker_lookup(monkeyp
     prepare.assert_called_once_with()
 
 
+def test_idle_tap_reuses_the_dutch_model_and_only_refreshes_speaker_loading(monkeypatch, tmp_path):
+    jobs = []
+    service = object()
+    model = (tmp_path, object())
+    monkeypatch.setattr(wall, "_model", model)
+    monkeypatch.setattr(wall, "_model_path", lambda _: tmp_path)
+    monkeypatch.setattr(wall, "_last_use", 2.0)
+    monkeypatch.setattr(wall, "time", SimpleNamespace(monotonic=lambda: 71.5))
+    monkeypatch.setattr(wall, "threading", SimpleNamespace(Thread=lambda **kw: SimpleNamespace(
+        start=lambda: jobs.append((kw["target"], kw["args"])))))
+    assert wall.warm(service)
+    assert wall.warm(service)
+    assert wall._model is model and wall._last_use == 71.5
+    assert jobs == [(wall._prepare_speaker, (service,))]
+
+
 def test_wall_idle_releases_model_outside_lock(monkeypatch, tmp_path):
     class Model:
         pass
@@ -73,7 +89,7 @@ def test_wall_idle_releases_model_outside_lock(monkeypatch, tmp_path):
 
     def wait(delay):
         nonlocal now
-        assert delay == 60.0 and wall._model == (tmp_path, refs[0]())
+        assert delay == 900.0 and wall._model == (tmp_path, refs[0]())
         assert wall._first_decoder is refs[1]() and wall._first_decoder is not None
         now += delay
 

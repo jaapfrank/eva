@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-import hashlib
 from pathlib import Path
 from typing import Any, Iterator, Literal, Mapping, Protocol
 
 from eva.application.soul_markdown import SoulMarkdownError, soul_markdown_to_draft
-from eva.contracts.canonical_json import canonical_json_bytes
 from eva.contracts.identity import IdentityPack
 from eva.contracts.runtime_budget import RuntimeResourceBudget
 
@@ -230,32 +228,9 @@ def build_budget_for_tier(
     """Translate a friendly hardware tier + monthly Euro cap into a closed RuntimeResourceBudget."""
     profile = HARDWARE_TIERS[tier]
     spend_cents = max(0, min(1_000_000, round(float(monthly_spend_eur) * 100)))
-    budget_fields: dict[str, object] = {
-        "background_reflections_per_installation_day": profile.background_reflections_per_installation_day,
-        "background_reflections_per_person_day": profile.background_reflections_per_person_day,
-        "contract": "EvaInstallerBudget/v2",
-        "external_monthly_spend_cap_eur_cents": spend_cents,
-        "max_input_tokens": profile.max_input_tokens,
-        "max_output_tokens": profile.max_output_tokens,
-        "memory_bytes_per_group": profile.memory_bytes_per_person,
-        "memory_bytes_per_installation": profile.memory_bytes_per_installation,
-        "memory_bytes_per_person": profile.memory_bytes_per_person,
-        "memory_bytes_per_project": profile.memory_bytes_per_person,
-        "memory_records_per_group": profile.memory_records_per_person,
-        "memory_records_per_installation": profile.memory_records_per_installation,
-        "memory_records_per_person": profile.memory_records_per_person,
-        "memory_records_per_project": profile.memory_records_per_person,
-        "profile_context_tokens": profile.profile_context_tokens,
-        "recall_context_tokens": profile.recall_context_tokens,
-        "retention_days": 365,
-        "retrieval_nodes": profile.retrieval_nodes,
-        "unknown_cost_policy": "block_autonomous_spend",
-    }
-    source_sha = hashlib.sha256(canonical_json_bytes(budget_fields)).hexdigest()
-    return RuntimeResourceBudget(
+    return RuntimeResourceBudget.from_limits(
         tenant_id=tenant_id,
         installation_id=installation_id,
-        source_budget_sha256=source_sha,
         recall_context_tokens=profile.recall_context_tokens,
         retrieval_nodes=profile.retrieval_nodes,
         max_input_tokens=profile.max_input_tokens,

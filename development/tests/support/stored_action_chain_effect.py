@@ -1,4 +1,4 @@
-"""Rebuild the exact physical proof that may complete one effect step."""
+"""Construct stored proof fixtures for the PostgreSQL effect replay tests."""
 
 from __future__ import annotations
 
@@ -13,11 +13,9 @@ from eva.adapters.postgres.catalog import metadata
 from eva.adapters.postgres.operational_timeline import TimelineScope
 from eva.application.action_chain_effect_advances import (
     VerifiedActionChainEffectProof,
-    verify_action_chain_effect_proof,
 )
 from eva.application.effect_verification import EffectVerificationProjection
 from eva.contracts.base import JsonValue
-from eva.contracts.canonical_json import canonical_sha256
 from eva.application.task_runtime import engine as _native
 from eva.contracts.execution import EffectReadback, ReadObservation
 
@@ -59,34 +57,12 @@ def project_stored_action_chain_effect_proof(
         observation = ReadObservation.model_validate(
             None if observation_row is None else observation_row.payload
         )
-        normalized = observation.normalized_value
-        if not isinstance(normalized, dict) or set(normalized) != {
-            "idempotencyKey",
-            "matchStatus",
-            "payload",
-            "requestSha256",
-        }:
-            raise ValueError("normalized effect state envelope differs")
-        actual_state = normalized["payload"]
-        proof = verify_action_chain_effect_proof(
-            projection=projection,
-            resource=resource,
-            arguments=arguments,
-            actual_state=actual_state,
-            readback=readback,
-            provider_accepted_at=provider_accepted_at,
-            verified_at=verified_at,
-            deadline=deadline,
-        )
     except (TypeError, ValueError) as error:
         raise corrupt("effect completion proof is invalid") from error
-    if (
-        readback.effect_intent_id != str(effect_intent_id)
-        or readback.read_attempt_id != observation.read_attempt_id
-        or readback.evidence_ref != observation.evidence_ref
-        or readback.state_sha256 != canonical_sha256(actual_state)
-    ):
-        raise corrupt("effect completion proof binding differs")
+    proof = _native().chain_stored_proof(
+        effect_intent_id, projection, resource, arguments, readback,
+        observation, provider_accepted_at, verified_at, deadline, corrupt,
+    )
     return proof, readback, observation
 
 

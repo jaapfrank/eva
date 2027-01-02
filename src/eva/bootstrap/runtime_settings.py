@@ -8,7 +8,9 @@ from eva.data_paths import configured_data_dir
 from uuid import UUID
 
 from eva.providers.runtime import ExternalProviderSettings, load_external_provider_settings
-from eva.contracts.runtime_budget import RuntimeResourceBudget, RuntimeResourceBudgetError
+from eva.contracts.runtime_budget import (
+    RECALL_NODE_RANGE, RECALL_TOKEN_RANGE, RuntimeResourceBudget, RuntimeResourceBudgetError,
+)
 from eva.adapters.credentials.runtime_files import environment_secret, read_private_runtime_file_bytes
 from eva.contracts.dashboard_access_token import validate_dashboard_access_token
 
@@ -189,13 +191,13 @@ class RuntimeSettings:
             40,
             "Eva Hindsight recall configuration is invalid",
         )
-        if not 2_000 <= hindsight_recall_max_tokens <= 4_000:
+        if not RECALL_TOKEN_RANGE.contains(hindsight_recall_max_tokens):
             raise RuntimeError(
-                "EVA_HINDSIGHT_RECALL_MAX_TOKENS must be within 2000..4000"
+                f"EVA_HINDSIGHT_RECALL_MAX_TOKENS must be within {RECALL_TOKEN_RANGE}"
             )
-        if not 20 <= hindsight_recall_node_budget <= 100:
+        if not RECALL_NODE_RANGE.contains(hindsight_recall_node_budget):
             raise RuntimeError(
-                "EVA_HINDSIGHT_RECALL_NODE_BUDGET must be within 20..100"
+                f"EVA_HINDSIGHT_RECALL_NODE_BUDGET must be within {RECALL_NODE_RANGE}"
             )
         identity_name = _environment_value("EVA_IDENTITY_NAME", "Eva")
         identity_description = _environment_value(

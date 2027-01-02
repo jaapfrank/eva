@@ -221,6 +221,63 @@ fn digest_id(s: &str) -> bool {
     s.len() == 32 && s.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
 }
 
+// Only mark a committed, same-owner dashboard exchange. Speaker labels may
+// break continuity, never establish it. Typed input has no speaker label.
+fn private_status_pair(turn: &Obj<'_>, ingress: &Obj<'_>, reply: &Obj<'_>) -> PyResult<bool> {
+    if !turn.getattr("conversation_id")?.extract::<&str>()?.starts_with("dashboard:")
+        || !crate::authority::private_text(turn)?
+        || !turn.getattr("reply_context")?.is_none() || !turn.getattr("reply_context_sha256")?.is_none()
+        || !same(reply, turn, SCOPE)? || !get(reply, "kind")?.eq("conversation_reply")?
+        || (reply.contains("response_mode")? && !get(reply, "response_mode")?.eq("reply")?)
+        || !ingress.getattr("event_type")?.eq("INGRESS_COMMITTED")?
+    {
+        return Ok(false);
+    }
+    let payload = ingress.getattr("payload")?;
+    if !payload.is_instance_of::<PyDict>() {
+        return Ok(false);
+    }
+    let prior = get(&payload, "data")?;
+    if !prior.is_instance_of::<PyDict>() || !same(&prior, turn, SCOPE)?
+        || !get(&prior, "kind")?.eq("conversation_ingress")?
+        || prior.contains("reply_context_sha256")? || prior.contains("media_context_sha256")?
+        || prior.contains("observation_binding")?
+        || !string(&get(reply, "message_id")?)? || !get(&prior, "message_id")?.eq(get(reply, "message_id")?)?
+        || prior.contains("content_erasure")? || prior.contains("content_compaction")?
+        || !string(&get(&prior, "text")?)?
+    {
+        return Ok(false);
+    }
+    let py = turn.py();
+    let digest = py.import("hashlib")?.call_method1("sha256", (get(reply, "text")?.call_method0("encode")?,))?
+        .call_method0("hexdigest")?;
+    if !get(reply, "text_sha256")?.eq(digest)? {
+        return Ok(false);
+    }
+    let direct = py.import("eva.application.direct_contact")?;
+    let previous = get(&prior, "text")?;
+    let current = turn.getattr("text")?;
+    if direct.call_method1("after_unbound_turn", (&previous,))?.is_truthy()?
+        || direct.call_method1("after_unbound_turn", (&current,))?.is_truthy()? {
+        return Ok(false);
+    }
+    let label = |raw: &Obj<'_>| -> PyResult<Option<String>> {
+        let rest = direct.call_method1("split_device", (raw,))?.get_item(1)?;
+        let speaker = direct.getattr("_SPEAKER")?.call_method1("match", (&rest,))?;
+        if speaker.is_none() {
+            return Ok(None);
+        }
+        let prefix = speaker.get_item(0)?.extract::<String>()?;
+        Ok(prefix.rsplit_once(" (").map(|(name, _)| name.to_owned()))
+    };
+    let Some(owner) = label(&previous)? else { return Ok(false) };
+    Ok(match label(&current)? {
+        Some(speaker) => speaker == owner,
+        None => !direct.call_method1("split_device", (&current,))?.get_item(1)?.extract::<&str>()?
+            .trim_start().starts_with('['),
+    })
+}
+
 // Caller provides rows in reverse chronological order. Excluding a silent
 // completion must not turn it into apparent speech in later context.
 #[pyfunction]
@@ -287,12 +344,20 @@ pub(super) fn conversation_recent<'p>(
             },
         )?;
         kw.set_item("text", &text)?;
-        kw.set_item(
-            "occurred_at",
-            row.getattr("occurred_at")?.call_method1("strftime", ("%Y-%m-%dT%H:%M:%SZ",))?,
-        )?;
-        if reply && matches!(get(&d, "provider")?.extract::<&str>(), Ok("core:room-measurement" | "core:public-computation" | "eva:direct-command")) {
-            kw.set_item("local_answer", true)?;
+        let at = row.getattr("occurred_at")?.call_method1("strftime", ("%Y-%m-%dT%H:%M:%SZ",))?;
+        kw.set_item("occurred_at", &at)?;
+        if reply {
+            match get(&d, "provider")?.extract::<&str>() {
+                Ok("core:room-measurement" | "core:public-computation" | "eva:direct-command") => {
+                    kw.set_item("local_answer", true)?;
+                }
+                Ok("core:private-task") if !audience.is_none() && i + 1 < rows.len()?
+                    && at.le(turn.getattr("occurred_at")?)?
+                    && private_status_pair(turn, &rows.get_item(i + 1)?, &d)? => {
+                    kw.set_item("private_task_status", true)?;
+                }
+                _ => (),
+            }
         }
         kw.set_item("playback_status", py.None())?;
         if household && reply {
