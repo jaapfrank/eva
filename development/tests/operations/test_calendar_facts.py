@@ -467,6 +467,8 @@ def test_closed_status_question_permits_independent_fresh_room_read(case, monkey
     assert reply.playback_status is None
     case.journal.recent.return_value = (user, reply)
     station = Mock()
+    station._principal_in_allowlist.return_value = True
+    station.available_for.return_value = True
     station._device_context.room_measurement.return_value = 19.5
     monkeypatch.setattr(room_facts, "_station", lambda *_: station)
     result = case.run(turn)
