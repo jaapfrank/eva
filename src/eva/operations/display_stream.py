@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import queue
+import re
 import select
 import subprocess
 import threading
@@ -61,15 +62,21 @@ class _Output:
         self.idle_since: float | None = None
         self.failed = False
         self.started = time.monotonic()
+        self.offer_until = 0.0
 
     def send(self, text):
+        self.enqueued = time.monotonic()
         self.idle_since = None
         self.connect.set()
         self.text = text
         self.key = _digest(text)
         self.submitted.set()
 
-    def check(self, service, call):
+    def check(self, service, call, turns=None):
+        if self.offer_until and turns is not None:
+            with turns.lock:
+                if self.offer_expired(time.monotonic()):
+                    self.stop.set()
         if self.stop.is_set():
             raise InactiveTurn()
         require_live_microphone(service, call)
@@ -88,11 +95,11 @@ class _Output:
             ) as proc:
                 try:
                     def check():
-                        self.check(service, call)
+                        self.check(service, call, turns)
 
                     offer = json.loads(_line(proc, 65536, 5, check))
-                    # Only the local process and its SDP offer may run ahead of
-                    # the handoff. No second provider session for ordinary talk.
+                    # The local offer alone is harmless. Only an admitted audio
+                    # packet or a normal handoff may connect the muted reader.
                     while not self.connect.wait(.2):
                         check()
                         if time.monotonic() - self.started > 12:
@@ -150,8 +157,13 @@ class _Output:
                 else:
                     _CAPACITY.release()
 
+    def offer_expired(self, now):
+        return bool(self.offer_until and not self.claimed and now >= self.offer_until)
+
     def expired(self):
         now = time.monotonic()
+        if self.offer_expired(now):
+            return True
         if self.idle_since is None:
             return now - self.started > 22
         return now - self.idle_since > 18 or now - self.started > 70
@@ -161,6 +173,7 @@ class _Output:
         t0 = time.monotonic()
         data = bytearray()
         first = True
+        timing = ""
         done = False
         while time.monotonic() - t0 < 61:
             check()
@@ -172,6 +185,9 @@ class _Output:
             data.extend(block)
             while b"\n" in data:
                 packet, _, data = data.partition(b"\n")
+                if first and not timing and (times := re.fullmatch(rb"!timing (\d{1,5}) (\d{1,5})", packet)):
+                    timing = " audio_ms=%d prefix_ms=%d" % (int(times[1]), int(times[2]))
+                    continue
                 if packet in (b"!prefix", b"!final"):
                     print("Eva wall transcript rejected reason=" + ("prefix" if packet == b"!prefix" else "final"), flush=True)
                     raise ValueError("reader transcript mismatch")
@@ -193,7 +209,9 @@ class _Output:
                 base64.b64decode(packet, validate=True)
                 self.packets.put(packet.decode("ascii"), timeout=1)
                 if first:
-                    print("Eva wall first voice packet ms=%d" % ((time.monotonic()-t0)*1000), flush=True)
+                    wait = t0 - getattr(self, "enqueued", t0)
+                    print("Eva wall first voice packet ms=%d queue_ms=%d%s" %
+                          ((time.monotonic()-t0)*1000, wait*1000, timing), flush=True)
                     first = False
             if len(data) > 32768:
                 raise ValueError("oversized packet")
@@ -216,6 +234,7 @@ def _reserve(service, call, turns, wait=0.0, *, local_only=False):
     output = turns.reader
     if output and not output.stop.is_set() and not output.claimed and not output.expired():
         if not local_only:
+            output.offer_until = 0.0
             output.connect.set()
         return output
     if output:
@@ -242,6 +261,24 @@ def warm_reader(service, call, turns, tid=None):
         if (tid is not None and tid in turns.seen) or turns.gemini_language or (turns.reader and turns.reader.claimed):
             return
         _reserve(service, call, turns, local_only=True)
+
+
+def prepare_task_reader(service, call, turns, tid, previous):
+    """Connect only the pinned, unpaid reader while the first packet is decoded."""
+    with turns.lock:
+        now = time.monotonic()
+        output = turns.reader
+        if (turns.current != previous or tid in turns.seen or not turns.server_audio
+                or turns.gemini_language or getattr(turns.reader_voice, "protocol", None) != "codex_v3"
+                or (turns.last_clip and turns.last_clip[1] > now)
+                or (output and (output.claimed or (output.connect.is_set() and not output.stop.is_set())))):
+            return
+        if not turns.seen.preview(tid, True, now):
+            return
+        output = _reserve(service, call, turns, local_only=True)
+        if output:
+            output.offer_until = now + 6
+            output.connect.set()
 
 
 def _fact_scope(turns) -> tuple[str, ...]:

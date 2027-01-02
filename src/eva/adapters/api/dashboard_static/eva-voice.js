@@ -222,7 +222,7 @@
             const start=Date.now()-pcm.length/16;
             for (let i=0;i<pcm.length;i+=960) {
               const frame=pcm.subarray(i,i+960), captured=start+i/16;
-              queue.push({frame,captured,voiced:live && observeInput(frame,captured)});
+              queue.push({frame,captured,opening:!!monitor && !live,voiced:!!monitor && observeInput(frame,captured)});
             }
             pump();
           },
@@ -236,8 +236,8 @@
         ctx.resume().catch(()=>{if (!ended) fail();});
         return {stream:dest.stream,ctx,
           enableAec(stats){ call.aec=nativeAec(ctx,call.enqueue,onError,stats); return call.aec.loaded; },
-          start(mon) {
-            if (ended || live) return;
+          observe(mon) {
+            if (ended || live || monitor) return;
             monitor=mon;
             const opening=[];
             while (queue.length) {
@@ -248,6 +248,10 @@
             }
             queue.push(...opening);
             samples=opening.reduce((n,p)=>n+p.frame.length,0);
+          },
+          start(mon) {
+            if (ended || live) return;
+            this.observe(mon);
             live=true;
             pump();
           }};
@@ -3262,29 +3266,49 @@
         if (!res.ok) { task.failed=true; return; }
         if (!final) return;
         const result=await res.json();
-        if (d!==draft || closed || result.turn_id!==task.id || result.matched!==true ||
-            question?.output || question?.visual || busy || playing || rendering) return;
+        if (d!==draft || closed || result.turn_id!==task.id || result.matched!==true) return;
         task.phrase=taskWords(result.utterance || '');
         if (!task.phrase) return;
-        const current=pcmSource?.();
-        if (!current?.quiet || current.captureId!==task.captureId || current.voiceEnd!==frame.voiceEnd || current.samples<frame.samples ||
-            !atob(current.pcm).startsWith(atob(frame.pcm))) return;
-        const probe=pc.evaTaskSpeaker?.(task.id);
-        if (!probe?.check || probe.reason!=='submitted') return;
-        task.probe=probe;
-        task.providerId=inputId;
-        repeat=task;
-        task.accepted=new Promise(resolve=>{task.resolve=resolve;});
-        speak(false);
-        submit(task.id,'',false,task);
+        // A matched opening is still only a hint until both peers are ready.
+        task.match=frame;
+        resumeTask();
       }).catch(()=>{task.failed=true;});
     }
+    function resumeTask() {
+      const task=draft?.task;
+      if (!started || dc.readyState!=='open' || !task?.match || closed || window.evaWallPrivate ||
+          task.failed || question?.output || question?.visual || busy || playing || rendering) return;
+      const frame=task.match;
+      task.match=null;
+      const current=pcmSource?.();
+      if (!current?.quiet || current.captureId!==task.captureId || current.voiceEnd!==frame.voiceEnd || current.samples<frame.samples ||
+          !atob(current.pcm).startsWith(atob(frame.pcm))) return;
+      const probe=pc.evaTaskSpeaker?.(task.id);
+      if (!probe?.check || probe.reason!=='submitted') return;
+      task.probe=probe;
+      task.providerId=inputId;
+      repeat=task;
+      task.accepted=new Promise(resolve=>{task.resolve=resolve;});
+      speak(false);
+      submit(task.id,'',false,task);
+    }
     if (pcmAudio && earlyWall && data.protocol==='codex_v3') {
+      let opening=false;
+      pc.evaPrepareOpening=(input,mon)=>{
+        if (!input || !mon || !taskCapture || started || closed || opening || window.evaWallPrivate) return;
+        mon.taskCapture(true);
+        // Replay the retained opening as one batch. Only its last snapshot
+        // is sent, including the full quiet tail if already present.
+        input.observe(mon);
+        opening=true;
+        pc.evaPreviewReady();
+      };
+      dc.addEventListener('open',resumeTask,{once:true});
       pc.evaPreviewReady=()=>{
-        if (closed || !started || busy || playing || rendering) return;
+        if (closed || !(started || opening) || busy || playing || rendering) return;
         const d=localDraft();
         if (taskCapture && !window.evaWallPrivate && !question?.output && !question?.visual) previewTask(d);
-        if (d.warmed) return;
+        if (!started || d.warmed) return;
         d.warmed=true;
         // No samples or words cross this boundary. The reader waits locally
         // for the handoff, even on a false start or a direct model reply.
@@ -3325,7 +3349,9 @@
         if (taskCapture) pc.evaTaskCapture?.(true);
         ctx?.resume().catch(()=>{});
         if (!nativeDialogue) sink.call(pc,{streams:[output.stream],track:output.stream.getAudioTracks()[0]});
-        return event(m);
+        event(m);
+        resumeTask();
+        return;
       }
       if (m.type==='delegation.created') {
         // V3 can withhold turn.done until its client acknowledges the

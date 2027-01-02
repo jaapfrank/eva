@@ -50,6 +50,76 @@ test('Android keeps the original opening for one sender and binds the same sampl
   }
 });
 
+test('a bound opening is decoded once before session.started and claimed only while still current',async()=>{
+  for (const change of ['none','resume','guest','close']) {
+    let listen;
+    const sent=[], requests=[];
+    const window={EvaDisplayNative:{hasWallMicrophone:()=>true},addEventListener:(_,fn)=>{listen=fn;}};
+    window.top=window;
+    class AudioContext {
+      currentTime=0;
+      async resume(){} async close(){}
+      createMediaStreamDestination(){return {stream:{getTracks:()=>[]}};}
+      createBuffer(_,len){const a=new Float32Array(len);return {getChannelData:()=>a,duration:len/16000};}
+      createBufferSource(){return {playbackRate:{},connect(){},start(){sent.push(this.buffer.duration);}};}
+    }
+    window.AudioContext=AudioContext;
+    vm.runInNewContext(src,{window,location:{pathname:'/wand'},AudioContext,atob,btoa,AbortController,setTimeout,clearTimeout,
+      fetch:async (url,opts)=>{
+        const body=JSON.parse(opts.body);
+        requests.push([url.split('/').pop(),body]);
+        return {ok:true,json:async()=>({turn_id:body.turn_id,matched:true,utterance:'is de kaart klaar',
+          match:{status:'household_voice_candidate'},task_miss:true,text:null})};
+      }});
+    const port={postMessage(){}};
+    listen({source:null,ports:[port],data:'eva-wall-mic-v1'});
+    const mic=window.evaNativeMic.open(()=>assert.fail());
+    const push=pcm=>port.onmessage({data:':'+Buffer.from(pcm.buffer).toString('base64')});
+    const pc={ontrack(){},addEventListener(){}};
+    const speakerMon=window.createEvaLiveSpeakerMonitor(mic.stream,{ctx:mic.ctx,sharedFrames:true,wallMonitor:true,
+      onPreviewReady:()=>pc.evaPreviewReady?.()});
+    const sess={pc,speakerMon,sessionId:'mic'};
+    const dc={readyState:'open',addEventListener(){},onmessage:m=>{
+      const ev=JSON.parse(m.data);
+      window.evaWallSpeakerEvent(sess,ev);
+      if (ev.type==='session.started') mic.start(speakerMon);
+    }};
+    const ready=()=>dc.onmessage({data:JSON.stringify({type:'session.started'})});
+    const settle=()=>new Promise(resolve=>setImmediate(resolve));
+    const speech=Int16Array.from({length:960},(_,i)=>2000*Math.sin(i*Math.PI/10));
+    try {
+      for (let i=0;i<10;i++) push(speech);
+      for (let i=0;i<4;i++) push(new Int16Array(960));
+      window.evaBindCoreVoice(pc,dc,{protocol:'codex_v3',media:'input',session_id:'mic',turn_token:'opaque',
+        task_audio:true,direct_dialogue:true,display_audio:true,display_pcm:true,stream_preview:true},null,
+        ()=>speakerMon.previewPcm());
+      pc.evaPrepareOpening(mic,speakerMon);
+      await settle();
+      assert.equal(sent.length,0);
+      assert.deepEqual(requests.map(([name])=>name),['prepare-audio']);
+      const clip=requests[0][1];
+      assert.equal(clip.offset,0);
+      assert.equal(clip.final,true);
+      assert.deepEqual(Buffer.from(clip.pcm,'base64'),Buffer.concat([
+        ...Array(10).fill(Buffer.from(speech.buffer)),Buffer.alloc(4*1920)]));
+      if (change==='resume') push(speech);
+      if (change==='guest') window.evaWallPrivate=true;
+      if (change==='close') pc.evaCloseCore();
+      ready();
+      ready();
+      await settle();
+      assert.deepEqual(requests.map(([name])=>name),change==='none'
+        ? ['prepare-audio','voice-check','turn'] : ['prepare-audio']);
+      if (change==='none') {
+        assert.equal(requests[1][1].speaker_turn,'mic:'+clip.turn_id);
+        assert.equal(requests[1][1].audio_pcm_b64,clip.pcm);
+        assert.equal(requests[2][1].turn_id,clip.turn_id);
+        assert.equal(requests[2][1].transcript,undefined);
+      }
+    } finally {pc.evaCloseCore?.();speakerMon.stop();window.evaNativeMic.finish();}
+  }
+});
+
 test('both native providers preserve the opening and send AEC output using the shared speaker reference',async()=>{
   const dashboard=fs.readFileSync(path.resolve(__dirname,'../../../src/eva/adapters/api/wall_dashboard_html.py'),'utf8');
   const setup=dashboard.match(/let pc, dc, echoReady;([\s\S]*?)window\.prepareEvaSpeechAudio\?\.\(\);/)[0];

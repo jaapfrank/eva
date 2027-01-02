@@ -381,6 +381,66 @@ def test_local_task_checks_exact_quiet_suffix_across_pcm_chunks():
             read(base64.b64encode(raw).decode(), offset)
 
 
+@pytest.mark.parametrize("event", ["active", "opening", "silent", "bad_pcm", "bad_offset", "cached", "paid", "busy", "lost"])
+def test_first_accepted_voiced_packet_opens_only_a_muted_reader(call, monkeypatch, tmp_path, event):
+    import base64
+
+    from eva.operations import display_stream, wall_task_audio
+    from eva.operations.voice_core_session import microphone, prepare_voice_audio
+
+    service, request, handler = call
+    live, turns = microphone(service._realtime_hub, request)
+    turns.server_audio = turns.server_pcm = turns.bind_speaker_turn = turns.task_enabled = True
+    turns.reader_voice = SimpleNamespace(protocol="openai_realtime" if event == "paid" else "codex_v3")
+    clock = SimpleNamespace(monotonic=lambda: 10.0)
+    monkeypatch.setattr(display_stream, "time", clock)
+    output = turns.reader = display_stream._Output(local_only=True)
+    if event == "cached":
+        turns.last_clip = (b"key", 30.0, ("pcm",), ("owner", "test"))
+    if event == "busy":
+        output.claimed = True
+    decoder = Mock()
+
+    def decode(_):
+        assert output.connect.is_set() == (event in ("active", "opening"))
+        assert not output.submitted.is_set() and not output.text and turns.expected is None
+        return False
+
+    decoder.AcceptWaveform.side_effect = decode
+    monkeypatch.setattr(wall_task_audio, "_model", (tmp_path, object()))
+    monkeypatch.setattr(wall_task_audio, "_model_path", lambda _: tmp_path)
+    monkeypatch.setattr(wall_task_audio, "_last_use", 0.0)
+    monkeypatch.setattr(wall_task_audio, "import_module", lambda _: SimpleNamespace(KaldiRecognizer=lambda *_: decoder))
+    monkeypatch.setattr(wall_task_audio, "threading", SimpleNamespace(Timer=Mock()))
+    monkeypatch.setattr(wall_task_audio, "_clips", {})
+    data = b"\0\0" if event == "silent" else b"\x00\x08"
+    packet = dict(request, task_audio=True, turn_id="local_1", final=event == "opening",
+                  pcm=base64.b64encode(data * 5120).decode(), offset=0)
+    if event == "bad_pcm":
+        packet["pcm"] = "!"
+    if event == "bad_offset":
+        packet["offset"] = 320
+    if event == "lost":
+        service._realtime_hub.stop_session(request["session_id"])
+        with pytest.raises(InactiveTurn):
+            prepare_voice_audio(service, packet)
+    else:
+        assert not prepare_voice_audio(service, packet)["matched"]
+    assert output.connect.is_set() == (event in ("active", "opening"))
+    assert turns.reader is output and not output.submitted.is_set() and turns.current is None
+    if event == "active":
+        clock.monotonic = lambda: 12.0
+        assert not prepare_voice_audio(service, dict(packet, offset=5120))["matched"]
+        assert output.offer_until == 16.0 and not output.expired()
+        clock.monotonic = lambda: 16.0
+        assert output.expired()
+        with pytest.raises(InactiveTurn):
+            output.check(service, live, turns)
+        assert output.stop.is_set()
+    decoder.FinalResult.assert_not_called()
+    handler.assert_not_called()
+
+
 def test_first_spoken_task_read_only_miss_and_fresh_result(call, monkeypatch):
     from eva.operations import appliance_maintenance_status, display_stream, voice_speaker_routing, wall_dashboard, wall_task_audio
     from eva.operations.voice_core_session import microphone, prepare_voice_audio

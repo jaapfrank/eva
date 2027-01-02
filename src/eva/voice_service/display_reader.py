@@ -8,6 +8,7 @@ import io
 import json
 import re
 import sys
+import time
 import unicodedata
 import wave
 from collections import deque
@@ -93,6 +94,16 @@ class PcmPackets:
             print(base64.b64encode(block).decode("ascii"), flush=True)
 
 
+class _Signal(asyncio.Event):
+    """Keep the first instant only, even when many transcript fragments match."""
+    at = 0.0
+
+    def set(self):
+        if not self.is_set():
+            self.at = time.monotonic()
+        super().set()
+
+
 async def stream_audio(track, submitted, matched, ended, *, pcm=False):
     # Drain RTP during negotiation. Keep a little lead-in for soft consonants.
     codec = PcmPackets() if pcm else Encoder()
@@ -100,6 +111,8 @@ async def stream_audio(track, submitted, matched, ended, *, pcm=False):
     lead = deque(maxlen=5)
     window = _native().DisplaySpeechWindow()
     pending = []
+    onset = None
+    opening = pcm
     while True:
         for chunk in resample.resample(await track.recv()):
             if not submitted.is_set():
@@ -111,6 +124,8 @@ async def stream_audio(track, submitted, matched, ended, *, pcm=False):
             if first is None:
                 lead.append((output, nonzero))
                 continue
+            if onset is None:
+                onset = time.monotonic()
             if lead:
                 # The wall already schedules a jitter buffer. Keep soft onsets
                 # and one guard frame, without sending a packet of silence.
@@ -123,8 +138,17 @@ async def stream_audio(track, submitted, matched, ended, *, pcm=False):
             if len(pending) > 125:
                 raise ValueError("unconfirmed speech")
             if matched.is_set():
+                if opening and isinstance(submitted, _Signal) and isinstance(matched, _Signal):
+                    audio_ms = int(1000 * (onset - submitted.at))
+                    prefix_ms = int(1000 * (matched.at - submitted.at))
+                    print(f"!timing {audio_ms} {prefix_ms}", flush=True)
                 for frame in pending:
                     codec.send(frame)
+                if opening:
+                    # Send the verified onset immediately. The wall has 85 ms
+                    # of playout lead for the next regular 80 ms block.
+                    codec.send(None)
+                    opening = False
                 pending.clear()
             if finished:
                 codec.send(None)
@@ -136,7 +160,7 @@ async def stream_script(channel, messages, track, *, pcm=False, reuse=False):
     # script, codec, timing window or transcript agreement across turns.
     seen = set() if reuse is True and pcm is True else None
     while True:
-        submitted, matched, ended = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        submitted, matched, ended = _Signal(), _Signal(), asyncio.Event()
         # Drain RTP while waiting for the next text, including any late tail
         # of the preceding response. Do not feed it into this turn's codec.
         capture = asyncio.create_task(stream_audio(track, submitted, matched, ended, pcm=pcm))
