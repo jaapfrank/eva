@@ -60,11 +60,21 @@ class DelegatedWorkOwnerService:
         """Structural owner gate; each store operation revalidates current authority."""
         return task_engine().delegation_available(self, turn)
 
-    def validate_authority(self, turn: ConversationTurn) -> None:
-        """Recheck the current binding before returning even a saved action receipt."""
+    def _require_owner_scope(self, turn: ConversationTurn) -> None:
         if not self.available_for(turn):
             raise DelegatedWorkConflict("delegated work requires its private owner scope")
+
+    def validate_authority(self, turn: ConversationTurn) -> None:
+        """Recheck the current binding before returning even a saved action receipt."""
+        self._require_owner_scope(turn)
         self.store.validate_admission_authority(**self._owner)
+
+    def named_work_candidates(self, turn: ConversationTurn, topic: str) -> tuple[StoredDelegatedWork, ...]:
+        """Check the channel here and the live owner binding inside the read."""
+        self._require_owner_scope(turn)
+        # list_owned holds the same principal and binding locks as
+        # validate_admission_authority until it has checked every candidate.
+        return self.store.list_owned(**self._owner, query=topic, limit=9, retained_at=self.now())
 
     def admission_identity(self, turn: ConversationTurn, request_key: str) -> UUID:
         return task_engine().delegation_identity(self, turn, request_key)

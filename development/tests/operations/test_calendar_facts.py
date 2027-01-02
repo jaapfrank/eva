@@ -400,6 +400,67 @@ def test_room_series_rejects_weather_ambiguous_or_compound_changes(words):
     assert route.room_reference(replace(PRIVATE, text=words), _room_pair(), words) is None
 
 
+def test_home_read_never_bridges_an_earlier_room_or_standing_instruction(case, monkeypatch):
+    from eva.bootstrap import room_facts
+
+    station = Mock()
+    station._device_context = Mock(spec=["room_measurement"])
+    measure = station._device_context.room_measurement
+    measure.return_value = None
+    station.available_for.return_value = station._principal_in_allowlist.return_value = True
+    monkeypatch.setattr(room_facts, "_station", lambda *_: station)
+    home = replace(PRIVATE, text="Hoe warm is het in huis?")
+    case.journal.recent.return_value = _room_pair()
+    reply = case.run(home)
+    assert reply.provider == "core:room-unavailable" and "Welke kamer" in reply.text
+    measure.assert_called_once_with("huis", False, allow_sensor=True)
+    case.model.assert_not_called()
+    history = _room_pair() + tuple(replace(item, source_turn_sha256="b" * 64) for item in _room_pair(home.text))
+    followup = replace(PRIVATE, text="Wat is daar nu de temperatuur?")
+    assert native_text().room_reference(followup, history, followup.text) is None
+    case.journal.recent.return_value = (
+        RecentConversationMessage("Gebruiker", "Vertaal mijn volgende vraag.", TURN.occurred_at),
+        RecentConversationMessage("Eva", "Prima.", TURN.occurred_at),
+    )
+    assert case.run(home) == ANSWER
+    measure.assert_called_once()
+    case.model.assert_called_once()
+
+
+def test_spoken_home_read_closes_without_lending_a_room_to_the_next_turn(case, monkeypatch):
+    from eva.bootstrap import room_facts
+    from tests.model.test_completed_spoken_knowledge import LABEL
+
+    station = Mock()
+    station.available_for.return_value = station._principal_in_allowlist.return_value = True
+    measure = station._device_context.room_measurement
+    measure.return_value = 19.5
+    monkeypatch.setattr(room_facts, "_station", lambda *_: station)
+    question = replace(PRIVATE, message_id="dashboard:next", text=LABEL + "Wat is de temperatuur in de keuken?")
+    user, reply = _task_history(question, LABEL + "Hoe warm is het in huis?", message_id="dashboard:previous",
+                                response="In huis is het nu 21 graden.", provider="core:room-measurement")
+    assert reply.local_answer and reply.room_measurement and reply.playback_status is None
+    case.journal.recent.return_value = (user, reply)
+    route = native_text()
+    assert not route.prompt_needs_context((user, reply))
+    assert route.prompt_needs_context((user, replace(reply, playback_status="interrupted")))
+    result = case.run(question)
+    assert result.provider == "core:room-measurement" and result.text == "Daar is het nu 19,5 graden."
+    measure.assert_called_once_with("keuken", False, allow_sensor=True)
+    case.model.assert_not_called()
+    words = "Wat is daar nu de temperatuur?"
+    followup = replace(PRIVATE, text=LABEL + words)
+    assert route.room_reference(followup, (user, replace(reply, playback_status="completed")), words) is None
+    missing = replace(reply, text="Welke kamer bedoel je?")
+    assert route.prompt_needs_context((user, missing))
+    assert route.prompt_needs_context((user, replace(missing, playback_status="interrupted")), indoor=True)
+    assert route.prompt_needs_context((user, replace(missing, room_measurement=False)), indoor=True)
+    case.journal.recent.return_value = (user, missing)
+    assert case.run(question).provider == "core:room-measurement"
+    assert measure.call_count == 2
+    case.model.assert_not_called()
+
+
 def test_closed_room_read_can_leave_history_without_lending_its_missing_subject(case, monkeypatch):
     from eva.bootstrap import room_facts
 

@@ -128,13 +128,21 @@ def test_retained_work_preserves_exact_source_then_releases_without_starving_or_
     for mode in ("retained_snapshot", "pending_appointment"):
         location=tmp_path/mode;location.mkdir()
         _, installation=_case(delegated_engine,location)
-        source=complete_dream_exchange(delegated_engine,_dream(installation,"source"))
-        store, profile, spec, owner=_retained_work(delegated_engine,source,"pin-"+mode,admit=mode=="retained_snapshot")
+        # A scheduled resume needs an actual private return channel. Use the
+        # same binding the store seeds, not the generic memory conversation.
+        label = "pin-" + mode
+        channel = "dashboard:" + str(_id(label, "binding"))
+        document = _dream(installation, "source")
+        document = replace(document, conversation_id=channel, document_id=f"{channel}:exchange:{document.source_ref}")
+        source = complete_dream_exchange(delegated_engine, document)
+        store, profile, spec, owner=_retained_work(delegated_engine,source,label,admit=mode=="retained_snapshot")
         clock=[NOW]
         actual=DelegatedWorkOwnerService(store,**owner,digital_profile=profile,clock=lambda:clock[0],
             conversation_scope=source.outbox._scope_value,
             private_bridge_principal_loader=lambda:source.turn.principal_id)
         scheduler=ScheduledOwnerWork(actual)
+        assert not scheduler.original_owner({"source": {"conversation_id": "conversation:person:memory"}})
+        assert scheduler.original_owner({"source": {"conversation_id": source.turn.conversation_id}})
         if mode=="pending_appointment":
             scheduled=scheduler.schedule(source.turn,request_key="future-start",request={
                 "task":"A genuine future synthetic task","run_at":(NOW+timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%SZ")})

@@ -337,6 +337,20 @@ def _sample_unavailable(
         return "unbound"
 
 
+def observe_speaker(service, audio, client_id, *, speaker_turn=None, reservation=None):
+    """Use one publication gate for a wall sample and a wake-word sample."""
+    event, started = reservation or begin_speaker_probe(service)
+    try:
+        match = (service._observe_verified_speaker_pcm(audio) if isinstance(audio, bytes)
+                 else service._observe_speaker_pcm_if_valid(audio))
+        accepted = isinstance(match, dict) and record_live_speaker_match(
+            service, match, started_at=started, client_id=client_id, speaker_turn=speaker_turn,
+        )
+        return match, accepted
+    finally:
+        finish_speaker_probe(service, event)
+
+
 def start_async_speaker_probe(
     service: Any,
     pcm_b64: str | bytes,
@@ -349,30 +363,23 @@ def start_async_speaker_probe(
         return
     if not _SPEAKER_PROBE_SEM.acquire(blocking=False):
         return
-    inflight_ev, probe_started = begin_speaker_probe(service)
+    # Reserve before scheduling so a slower thread cannot claim a later turn.
+    reservation = begin_speaker_probe(service)
 
     def _probe() -> None:
         try:
-            match = (service._observe_verified_speaker_pcm(audio) if isinstance(audio, bytes)
-                     else service._observe_speaker_pcm_if_valid(audio))
-            if isinstance(match, dict) and record_live_speaker_match(
-                service, match, started_at=probe_started, client_id=client_id
-            ):
-                pct = _safe_similarity_pct(match)
-                print(
-                    f"Eva wake-speaker status={match.get('status')} pct={pct}",
-                    flush=True,
-                )
+            match, accepted = observe_speaker(service, audio, client_id, reservation=reservation)
+            if accepted:
+                print(f"Eva wake-speaker status={match.get('status')} pct={_safe_similarity_pct(match)}", flush=True)
         except Exception:
             pass
         finally:
-            finish_speaker_probe(service, inflight_ev)
             _SPEAKER_PROBE_SEM.release()
 
     try:
         threading.Thread(target=_probe, daemon=True, name="eva-wake-speaker-id").start()
     except Exception:
-        finish_speaker_probe(service, inflight_ev)
+        finish_speaker_probe(service, reservation[0])
         _SPEAKER_PROBE_SEM.release()
 
 
@@ -448,6 +455,15 @@ def _speaker_route(service, session_id, speaker_turn, *, claim=False, recheck=Fa
     if changed or _unresolved_probe(service) or recorded is not getattr(service, "_latest_live_speaker_match", None):
         return guest("changed_during_lookup")
     return speaker_match, speaker_id, aud_mode, aud_member_id
+
+
+def same_speaker(service, session_id, speaker_turn, speaker, audience, member, *, claim=False):
+    """Recheck the admitted voice without waiting for another sample or rebuilding the prompt."""
+    if not speaker or _unresolved_probe(service):
+        return False
+    _, current, mode, participant = _speaker_route(service, session_id, speaker_turn, claim=claim, recheck=True)
+    return ((current, mode, participant) == (speaker, audience, member)
+            and native_text().voice_audience_valid(current, mode or "", bool(participant)))
 
 
 def prepare_shared_voice_core_turn(
@@ -643,14 +659,10 @@ def live_codex_reply(service, call, clean, prepare, *, timeout):
                 require_live_microphone(service, call)
                 if not current():
                     raise RuntimeError("Continuation was disconnected")
-                if _unresolved_probe(service):
-                    valid = False
-                elif shared_route:
-                    _, speaker_id, mode, participant = _speaker_route(service, sid, speaker_turn, recheck=True)
-                    valid = (bound_speaker == speaker_id and (mode, participant) == (audience, member)
-                             and native_text().voice_audience_valid(speaker_id, mode or "", bool(participant)))
+                if shared_route:
+                    valid = same_speaker(service, sid, speaker_turn, bound_speaker, audience, member)
                 else:
-                    valid = prepare(service, clean, session_id=sid)[1:] == (audience, member)
+                    valid = not _unresolved_probe(service) and prepare(service, clean, session_id=sid)[1:] == (audience, member)
                 if not valid:
                     note_guest_turn(call)
                     raise RuntimeError("Speaker changed during continuation")
@@ -787,7 +799,8 @@ def live_codex_reply(service, call, clean, prepare, *, timeout):
                         if speaker_turn != f"{sid}:{turns.current}":
                             result = Superseded()
                             return
-                        turns.reader_identity = (audience, str(member or ""))
+                        if bound_speaker:
+                            turns.reader_identity = (audience, str(member or ""), bound_speaker)
                         if bound_speaker and isinstance(reply, PrivateTask) and (named_task or task_parent):
                             from eva.operations.voice_core_session import _TaskReference
                             turns.task_ref = _TaskReference(
@@ -813,15 +826,16 @@ def live_codex_reply(service, call, clean, prepare, *, timeout):
 
 def voice_session_snapshot(service: Any, state: Mapping[str, Any], client_id: object) -> dict[str, Any]:
     """Resolve the audience before collecting private context for a new live session."""
-    client = _clean_client_id(client_id)
-    recorded = getattr(service, "_latest_live_speaker_match", None)
-    match = (None if not client or _unresolved_probe(service)
-             else service._recent_live_speaker_match(max_age_s=_DEFAULT_SHARED_VOICE_TTL_S))
-    reason, _ = _speaker_access(service, match, preview=client)
-    if (not reason
-            and not service._stage_guest({"channel": "Wandscherm", "speaker_match": match})
-            and recorded is getattr(service, "_latest_live_speaker_match", None)
-            and not _unresolved_probe(service)):
-        return service._fast_realtime_stage_snapshot(state)
+    # A new microphone is intentionally unbound. Do not look up the last
+    # person or acquire the speaker lock while negotiating that connection.
+    if client_id and (client := _clean_client_id(client_id)) and not _unresolved_probe(service):
+        recorded = getattr(service, "_latest_live_speaker_match", None)
+        match = service._recent_live_speaker_match(max_age_s=_DEFAULT_SHARED_VOICE_TTL_S)
+        reason, _ = _speaker_access(service, match, preview=client)
+        if (not reason
+                and not service._stage_guest({"channel": "Wandscherm", "speaker_match": match})
+                and recorded is getattr(service, "_latest_live_speaker_match", None)
+                and not _unresolved_probe(service)):
+            return service._fast_realtime_stage_snapshot(state)
     profile = state.get("profile") or {}
     return {"household": {"guest_mode_active": True, "language": profile.get("language") or "nl-NL"}}

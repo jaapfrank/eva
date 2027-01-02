@@ -208,12 +208,18 @@ class HomeAssistantDeviceContext:
     def room_measurement(self, room: str, humidity: bool, *, allow_sensor: bool) -> float | None:
         return self.room_reading(room, humidity, allow_sensor=allow_sensor)[1]
 
+    def home_temperature(self, room: str) -> tuple[float | None, tuple[int, float, float] | None]:
+        """A house reading or labelled thermostat bounds from the same resident-only snapshot."""
+        return self._ambient(native_text().ha_home_temperature, (None, None), room)
+
     def room_reading(self, room: str, humidity: bool, *, allow_sensor: bool) -> tuple[bool, float | None]:
         """Check room identity and the requested measurement behind the same barrier."""
+        return self._ambient(native_text().ha_room_reading, (False, None), room, humidity, allow_sensor)
+
+    def _ambient(self, resolve, unavailable, *args):
         def project():
             try:
-                return native_text().ha_room_reading(
-                    self._registries, self._states, room, humidity, allow_sensor)
+                return resolve(self._registries, self._states, *args)
             except (WorkInterrupted, ConversationConflict):
                 raise
             except RuntimeError as exc:
@@ -224,7 +230,7 @@ class HomeAssistantDeviceContext:
             return self._read(project, timeout=0.65)
         except _RegistryChanged:
             # A moved thermostat can still carry its former room in its ID.
-            return False, None
+            return unavailable
 
     def read_entity(self, entity_id: str) -> dict | None:
         """Read one exact entity only, never for effect verification."""

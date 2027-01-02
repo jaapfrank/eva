@@ -126,7 +126,7 @@ enum Source {
 // Inventory and REST have no fenced live registry. Never admit sensors there.
 #[pyfunction]
 fn ha_thermostat(data: &Map<'_>, room: &str, humidity: bool) -> PyResult<Option<f64>> {
-    Ok(measurement(data, None, room, humidity, false)?.1)
+    Ok(measurement(data, None, room, humidity, false, None)?.1)
 }
 
 #[pyfunction]
@@ -148,7 +148,22 @@ fn ha_room_reading<'p>(
     humidity: bool,
     allow_sensor: bool,
 ) -> PyResult<(bool, Option<f64>)> {
-    measurement(registry, Some(states), room, humidity, allow_sensor)
+    measurement(registry, Some(states), room, humidity, allow_sensor, None)
+}
+
+// Only an admitted resident can request this projection. An individual
+// thermostat is never evidence for a whole-house temperature.
+type Bounds = (usize, f64, f64);
+
+#[pyfunction]
+fn ha_home_temperature<'p>(
+    registry: &Map<'p>,
+    states: &Map<'p>,
+    room: &str,
+) -> PyResult<(Option<f64>, Option<Bounds>)> {
+    let mut bounds = Some((0, f64::INFINITY, f64::NEG_INFINITY));
+    let (known, exact) = measurement(registry, Some(states), room, false, true, Some(&mut bounds))?;
+    Ok((exact, bounds.filter(|b| !known && exact.is_none() && b.0 > 0)))
 }
 
 fn measurement<'p>(
@@ -157,6 +172,7 @@ fn measurement<'p>(
     room: &str,
     humidity: bool,
     allow_sensor: bool,
+    mut bounds: Option<&mut Option<Bounds>>,
 ) -> PyResult<(bool, Option<f64>)> {
     let py = registry.py();
     let areas = field(registry, "areas")?;
@@ -250,6 +266,9 @@ fn measurement<'p>(
         let device = field(reg, "device_id")?;
         let dev = if states.is_some() && !device.is_none() {
             let Some(dev) = devices.get(device.extract::<&str>()?) else {
+                if let Some(range) = bounds.as_deref_mut().filter(|_| !sensor) {
+                    *range = None;
+                }
                 continue;
             };
             dev
@@ -267,11 +286,24 @@ fn measurement<'p>(
         let area = first(py, &[(reg, "area_id"), (dev, "area_id")], "")?;
         let area = area.extract::<&str>()?;
         let assigned = !area.is_empty() && selected == Some(area);
+        let attrs = field(row, "attributes")?.cast_into::<PyDict>()?;
+        let status = field(row, "state")?;
+        let state = status.extract::<&str>().unwrap_or_default().trim();
+        let available = !state.is_empty()
+            && !state.eq_ignore_ascii_case("unknown")
+            && !state.eq_ignore_ascii_case("unavailable");
+        if let Some(range) = bounds.as_deref_mut().filter(|r| r.is_some() && !known && !sensor) {
+            // Never present a partial range as complete.
+            *range = range.zip(reading(&attrs, state, false, false)?).filter(|_| available)
+                .map(|((n, lo, hi), value)| (n + 1, lo.min(value), hi.max(value)));
+        }
+        if !available {
+            continue;
+        }
         // A label cannot override an explicit binding to a different area.
         if !area.is_empty() && (states.is_some() || !areas.is_empty()) && !assigned {
             continue;
         }
-        let attrs = field(row, "attributes")?.cast_into::<PyDict>()?;
         let source = if sensor {
             if !assigned || !ambient_sensor(reg, &attrs, dev, room, &canonical, humidity)? {
                 continue;
@@ -298,14 +330,6 @@ fn measurement<'p>(
             }
             Source::Label
         };
-        let status = field(row, "state")?;
-        let state = status.extract::<&str>().unwrap_or_default().trim();
-        if state.is_empty()
-            || state.eq_ignore_ascii_case("unknown")
-            || state.eq_ignore_ascii_case("unavailable")
-        {
-            continue;
-        }
         if let Some(value) = reading(&attrs, state, sensor, humidity)? {
             // Equal evidence is ambiguous. A weaker label can neither
             // displace nor break a tie between explicitly bound sources.
@@ -320,6 +344,7 @@ fn measurement<'p>(
 }
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(ha_home_temperature, m)?)?;
     m.add_function(wrap_pyfunction!(ha_thermostat, m)?)?;
     m.add_function(wrap_pyfunction!(ha_room_reading, m)?)?;
     m.add_function(wrap_pyfunction!(ha_room_measurement, m)?)

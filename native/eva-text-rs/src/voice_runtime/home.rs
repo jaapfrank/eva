@@ -8,7 +8,11 @@ use std::collections::HashSet;
 fn voice_read_plan(low: &str, room: &str) -> Vec<&'static str> {
     let mut plan = Vec::new();
     if re!(r"\b(?:hoe\s+(?:koud|warm)\s+is\s+het\s+buiten|wat\s+is\s+de\s+buitentemperatuur|hoe\s+is\s+het\s+weer\s+(?:nu|buiten|thuis))\b").is_match(low){plan.push("lees_weer");}
-    if room!="buiten" && re!(r"\b(?:hoe\s+(?:warm|koud)\s+is\s+het|wat\s+is\s+de\s+temperatuur|waar\s+staat\s+de\s+(?:thermostaat|verwarming)\s+op)\b").is_match(low){plan.push("lees_klimaat");}
+    // Ambient readings require Core's scoped lookup. Only the distinct
+    // thermostat setting request belongs to this legacy tool plan.
+    if room != "buiten" && re!(r"\bwaar\s+staat\s+de\s+(?:thermostaat|verwarming)\s+op\b").is_match(low) {
+        plan.push("lees_klimaat");
+    }
     if re!(r"\b(?:welke\s+lampen\s+staan\s+(?:er\s+)?aan|staat\s+(?:het\s+licht|de\s+lamp|er\s+licht)\b.*\baan)\b").is_match(low){plan.push("lees_status");}
     plan
 }

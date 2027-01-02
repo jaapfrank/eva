@@ -1327,13 +1327,12 @@ class ApplianceFastPathEngine:
     def verified_home_read(self, text: str) -> str | None:
         """Only for an independently verified owner and a complete, single read.
 
-        Use the existing whole-turn recognizers for measurements. A room name
-        requires a registry lookup and stays on the normal Core path.
+        Indoor readings always go through Core's scoped registry lookup.
         """
         from datetime import date
 
         action = native_text().voice_read(text, date.today().weekday())[2]
-        if not action:
+        if action not in {"lees_status", "lees_weer"}:
             return None
 
         try:
@@ -1366,32 +1365,17 @@ class ApplianceFastPathEngine:
                     return f"Home Assistant meldt {count} lampen aan. Van {missing} lampen is de stand onbekend."
                 return result.get("reply_text")
 
-            outside = action == "lees_weer"
-            rows = rank_ha_entities(states, "weather." if outside else "climate.", "")
-            if not rows or (outside and len(rows) != 1):
+            rows = rank_ha_entities(states, "weather.", "")
+            if len(rows) != 1 or rows[0].get("state") not in _WEATHER_STATE_NL:
                 return None
-            values = []
-            for row in rows:
-                if row.get("state") in {None, "", "unknown", "unavailable"}:
-                    return None
-                if outside and row["state"] not in _WEATHER_STATE_NL:
-                    return None
-                attrs = row.get("attributes")
-                if not isinstance(attrs, dict) or attrs.get("temperature_unit", "°C") != "°C":
-                    return None
-                current = attrs.get("temperature" if outside else "current_temperature")
-                if not isinstance(current, (float, int)) or isinstance(current, bool) or not -50 <= current <= 60:
-                    return None
-                values.append(float(current))
-            if len(values) > 1:
-                from eva.operations.spoken_facts import _fmt
-
-                low_temp, high_temp = _fmt(min(values)), _fmt(max(values))
-                if low_temp == high_temp:
-                    return f"De thermostaten meten allemaal {low_temp} graden."
-                return f"De thermostaten meten tussen {low_temp} en {high_temp} graden."
-            result = self._home_read(action, "", rows, None if outside else "")
-            return result.get("samenvatting_nl" if outside else "reply_text") if result else None
+            attrs = rows[0].get("attributes")
+            if not isinstance(attrs, dict) or attrs.get("temperature_unit", "°C") != "°C":
+                return None
+            current = attrs.get("temperature")
+            if not isinstance(current, (float, int)) or isinstance(current, bool) or not -50 <= current <= 60:
+                return None
+            result = self._home_read(action, "", rows, None)
+            return result.get("samenvatting_nl") if result else None
         except (OSError, ValueError, TypeError, OverflowError):
             return None
 

@@ -774,7 +774,8 @@ def test_unconfirmed_monitor_never_returns_a_stale_identity(service, capsys):
 
 
 @pytest.mark.parametrize("guest", [True, False])
-def test_home_read_needs_the_current_bound_owner(service, monkeypatch, guest):
+@pytest.mark.parametrize("question", ["Welke lampen staan er aan?", "Hoe warm is het in huis?", "Wat is de temperatuur?"])
+def test_home_read_needs_the_current_bound_owner(service, monkeypatch, guest, question):
     from dataclasses import replace
     from types import SimpleNamespace
     from eva.operations.display_speech import GuestReply
@@ -793,14 +794,17 @@ def test_home_read_needs_the_current_bound_owner(service, monkeypatch, guest):
         }, client_id="wall", started_at=stamp, speaker_turn=call.speaker_turn)
     finally:
         routing.finish_speaker_probe(service, event)
-    answer = delegate(service, call, "Hoe warm is het in huis?")
-    if guest:
-        assert isinstance(answer, GuestReply)
+    answer = delegate(service, call, question)
+    if guest or "lampen" not in question:
+        assert isinstance(answer, GuestReply) == guest
         read.assert_not_called()
         service._try_core_conversation_turn.assert_called_once()
+        request = service._try_core_conversation_turn.call_args
+        assert request.kwargs["audience_mode"] == ("guest" if guest else "owner")
+        assert request.args[0].endswith(question)
     else:
         assert answer == "Meetwaarde"
-        read.assert_called_once_with("Hoe warm is het in huis?")
+        read.assert_called_once_with(question)
         service._try_core_conversation_turn.assert_not_called()
 
 

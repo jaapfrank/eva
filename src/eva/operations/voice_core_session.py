@@ -475,7 +475,8 @@ def _spoken_task(service, payload):
     """Use a fresh speaker claim and current owner grant for every spoken question."""
     from eva.operations.display_speech import authorize
     from eva.operations.spoken_continuation import note_guest_turn
-    from eva.operations.voice_speaker_routing import _speaker_route, prepare_shared_voice_core_turn, require_live_microphone
+    from eva.application.task_runtime import engine
+    from eva.operations.voice_speaker_routing import _prepare_speaker_turn, require_live_microphone, same_speaker
     from eva.operations.wall_dashboard import wall_guest
 
     call, turns = microphone(service._realtime_hub, payload)
@@ -491,34 +492,25 @@ def _spoken_task(service, payload):
             raise InactiveTurn()
         turns.task_match = None
         previous = turns.current
-    words = match[1]
+    words, _ = engine().speaker_text(match[1])
     speaker_turn = f"{call.session_id}:{tid}"
-    prompt, audience, member = prepare_shared_voice_core_turn(
-        service, words, session_id=call.session_id, speaker_turn=speaker_turn,
-    )
-    if audience != "owner" or wall_guest(service, service._load_state()):
+    prompt, audience, member, speaker = _prepare_speaker_turn(service, words, call.session_id, speaker_turn, False)
+    if not speaker or audience != "owner" or wall_guest(service, service._load_state()):
         raise InactiveTurn()
     text, token = read_spoken_task(service, prompt)
     if not text:
         # Leave this fresh speaker sample available for the final provider transcript.
         return {"turn_id": tid, "text": None, "task_miss": True}
     require_live_microphone(service, call)
-    confirmed = prepare_shared_voice_core_turn(
-        service, words, session_id=call.session_id, speaker_turn=speaker_turn, claim=True,
-    )
-    if confirmed[1:] != (audience, member) or wall_guest(service, service._load_state()):
+    if (wall_guest(service, service._load_state())
+            or not same_speaker(service, call.session_id, speaker_turn, speaker, audience, member, claim=True)):
         raise InactiveTurn()
-    reference = None
-    if token:
-        _, speaker, mode, participant = _speaker_route(service, call.session_id, speaker_turn, recheck=True)
-        if not speaker or (mode, participant) != (audience, member):
-            raise InactiveTurn()
-        reference = _TaskReference(token, speaker, tid, time.monotonic() + 300)
+    reference = _TaskReference(token, speaker, tid, time.monotonic() + 300) if token else None
     with turns.lock:
         if turns.current != previous or match[2] < time.monotonic() or turns.task_match is not None:
             raise InactiveTurn()
         turns._admit_locked(tid)
-        turns.reader_identity = (audience, str(member or ""))
+        turns.reader_identity = (audience, str(member or ""), speaker)
         turns.private_task = True
         turns.task_ref = reference
         # This read is outside the conversation journal. A later pronoun

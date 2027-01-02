@@ -143,9 +143,12 @@ def retained_source_guard(service, spec, *, supplied_turn=None, compacted_result
     source = spec.source.model_dump(mode="json")
     outbox = PostgresMemoryOutbox(service.store._engine,
         tenant_id=source["tenant_id"], installation_id=source["installation_id"])
-    from eva.adapters.postgres.operational_timeline import PostgresOperationalTimeline, operational_events
-    with outbox.retention_guard(), service.store._engine.begin() as connection:
-        PostgresOperationalTimeline(service.store._engine, service.conversation_scope)._scope(connection)
+    from eva.adapters.postgres.operational_timeline import operational_events
+    if outbox._scope_value != service.conversation_scope:
+        raise WorkSourceUnavailable("The original task source scope differs")
+    # Take the installation lock first, then fence the exact ingress on the
+    # same transaction. Both locks survive until the guarded work exits.
+    with outbox.retention_guard() as connection:
         e = operational_events.c
         row = connection.execute(sa.select(e.event_id, e.payload, e.payload_sha256, e.occurred_at).where(
             e.tenant_id == service.conversation_scope.tenant_id,

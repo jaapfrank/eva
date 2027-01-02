@@ -142,6 +142,10 @@ fn open_question(text: &str) -> bool {
 // A previous spoken question can lack its punctuation. Only use this
 // relaxation for a completed local pair. A label never authenticates anyone.
 fn completed_pair(user: &Obj<'_>, reply: &Obj<'_>) -> PyResult<bool> {
+    recorded_pair(user, reply, false)
+}
+
+fn recorded_pair(user: &Obj<'_>, reply: &Obj<'_>, clarification: bool) -> PyResult<bool> {
     if !matches!(
         field(reply, "role")?.to_lowercase().as_str(),
         "assistant" | "eva"
@@ -160,7 +164,7 @@ fn completed_pair(user: &Obj<'_>, reply: &Obj<'_>) -> PyResult<bool> {
             .getattr("occurred_at")?
             .le(reply.getattr("occurred_at")?)?
         && !answer.trim().is_empty()
-        && !open_question(&answer)
+        && (clarification || !open_question(&answer))
         && !answer.contains("[Fragment;"))
 }
 
@@ -270,9 +274,14 @@ fn previous_question(item: &Obj<'_>, reply: &Obj<'_>, raw: &str) -> PyResult<boo
         && closed_request(question))
 }
 
-#[pyfunction(name = "prompt_needs_context")]
 pub(crate) fn needs_context(recent: &Obj<'_>) -> PyResult<bool> {
+    check_context(recent, false)
+}
+
+#[pyfunction(name = "prompt_needs_context", signature = (recent, *, indoor=false))]
+pub(super) fn check_context(recent: &Obj<'_>, indoor: bool) -> PyResult<bool> {
     let mut pending = false;
+    let mut clarification = false;
     for (index, item) in recent.try_iter()?.enumerate() {
         let item = item?;
         let raw = field(&item, "text")?;
@@ -285,14 +294,21 @@ pub(crate) fn needs_context(recent: &Obj<'_>) -> PyResult<bool> {
                     if reply.getattr_opt("room_measurement")?.as_ref().is_some_and(yes) {
                         // Closing one answered request never borrows a subject.
                         // Its original anchor may have left the history window.
-                        if pending || !completed_pair(&item, &reply)? || !yes(&reply.getattr("local_answer")?) {
+                        if pending || !yes(&reply.getattr("local_answer")?) {
                             return Ok(true);
                         }
                         let direct = item.py().import("eva.application.direct_contact")?;
                         let Some(speaker) = room_speaker(&direct, &raw)? else { return Ok(true) };
                         let words = direct.call_method1("routing_text", (&raw,))?;
                         let Some(request) = room_request(words.extract::<&str>()?) else { return Ok(true) };
-                        if !speaker.is_empty() && !matches!(request, RoomRequest::Complete(..))
+                        // Only a new, self-contained indoor request may answer a
+                        // local question about a missing location. Never reuse
+                        // that exchange as a source of a room or a measurement.
+                        clarification = indoor && matches!(request, RoomRequest::Home(..));
+                        if !recorded_pair(&item, &reply, clarification)? {
+                            return Ok(true);
+                        }
+                        if !speaker.is_empty() && !request.standalone() && !matches!(request, RoomRequest::Complete(..))
                             && !reply.getattr("playback_status")?.eq("completed")? {
                             return Ok(true);
                         }
@@ -338,7 +354,10 @@ pub(crate) fn needs_context(recent: &Obj<'_>) -> PyResult<bool> {
                     return Ok(true);
                 }
             }
-            "assistant" | "eva" => pending = open_question(&text),
+            "assistant" | "eva" => {
+                pending = !clarification && open_question(&text);
+                clarification = false;
+            }
             "eva via privé-telegram" | "eva via persoonlijke herinnering" => {
                 pending |= open_question(&text)
             }
@@ -491,6 +510,9 @@ fn measured_room(
         }
         let subject = direct.call_method1("routing_text", (&previous,))?;
         let Some(request) = room_request(subject.extract::<&str>()?) else { return Ok(None) };
+        if request.standalone() {
+            return Ok(None);
+        }
         let complete = matches!(request, RoomRequest::Complete(..));
         series.push(request);
         if complete {
@@ -507,7 +529,7 @@ pub(super) fn room_reference(
     turn: &Obj<'_>, recent: &Obj<'_>, words: &str,
 ) -> PyResult<Option<(String, bool)>> {
     let Some(request) = room_request(words) else { return Ok(None) };
-    if matches!(request, RoomRequest::Complete(..)) || recent.len()? < 2 || !plain_private(turn)?
+    if request.standalone() || matches!(request, RoomRequest::Complete(..)) || recent.len()? < 2 || !plain_private(turn)?
         || turn.py().import("eva.application.guest_conversation")?
             .call_method1("guest_turn", (turn,))?.is_truthy()? {
         return Ok(None);
