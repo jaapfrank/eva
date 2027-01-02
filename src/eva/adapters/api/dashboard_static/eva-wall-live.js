@@ -42,6 +42,17 @@
       if (button.classList.contains('listening')) window.evaWallStandby(idle());
     });
     button.onclick=toggle;
+    // Chromium initializes its audio codecs synchronously on the first peer.
+    // Do it once on an idle native wall. No offer, device access or network.
+    if (window.evaNativeMic && window.requestIdleCallback && window.RTCRtpSender?.getCapabilities) {
+      window.setTimeout(()=>window.requestIdleCallback(()=>{
+        const rt=idle();
+        if (!rt || rt.ready===false || !window.evaNativeMic || document.visibilityState!=='visible' ||
+            !/^gpt-realtime-2\.1(?:-mini)?$/.test(rt.selected_model || rt.model) ||
+            window.navigator?.scheduling?.isInputPending?.()) return;
+        try { window.RTCRtpSender.getCapabilities('audio'); } catch (_) {}
+      }),8000);
+    }
   };
   window.evaBindWallStage=(embedded,session,bridge)=>{
     const button=$('btn-open-3d-stage'), overlay=$('stage-live-overlay');

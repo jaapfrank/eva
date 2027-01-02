@@ -10,7 +10,7 @@ from eva.operations.display_speech import speak
 
 from eva.operations import display_stream as ds
 from eva.operations.voice_core_session import CoreTurns, InactiveTurn, microphone, submit_voice_turn
-from tests.operations.test_voice_core_session import call as voice_call
+from tests.operations.test_voice_core_session import call as voice_call, local_reader, wall_open
 
 
 def fake_output(monkeypatch, turns):
@@ -19,6 +19,52 @@ def fake_output(monkeypatch, turns):
     output.packets.put(None)
     monkeypatch.setattr(ds._Output, "run", lambda *_: ds._CAPACITY.release())
     return output
+
+
+@pytest.mark.parametrize("voiced", [False, True])
+def test_prepared_offer_stays_local_to_one_microphone(voice_call, wall_open, local_reader, monkeypatch, voiced):
+    import base64
+
+    from eva.operations import wall_task_audio
+    from eva.operations.voice_core_session import prepare_voice_audio
+
+    service, previous, handler = voice_call
+    hub = service._realtime_hub
+    data = wall_open(service)
+    live, turns = microphone(hub, data)
+    output = turns.reader
+    assert output and output.local_only and not output.connect.is_set()
+    assert not output.submitted.is_set() and not turns.expected
+    ds.warm_reader(service, live, turns)
+    assert turns.reader is output
+    other, old = microphone(hub, previous)
+    ds.warm_reader(service, other, old)
+    assert old.reader is None
+    local_reader.spawn.assert_called_once()
+    packet = dict(session_id=data["session_id"], turn_id="local_1", turn_token=data["turn_token"],
+                  task_audio=True, offset=0, final=False, pcm=base64.b64encode(bytes(10240)).decode())
+    monkeypatch.setattr(wall_task_audio, "_clips", {})
+    monkeypatch.setattr(wall_task_audio, "_start", lambda *_: None)
+    with pytest.raises(InactiveTurn):
+        prepare_voice_audio(service, dict(packet, turn_token=previous["turn_token"]))
+    assert not prepare_voice_audio(service, packet)["matched"]
+    assert not output.connect.is_set()
+    local_reader.provider.assert_not_called()
+    if voiced:
+        packet["pcm"] = base64.b64encode(bytes((0, 8)) * 5120).decode()
+        assert not prepare_voice_audio(service, packet)["matched"]
+        assert local_reader.ready.wait(2)
+        local_reader.provider.assert_called_once()
+        assert local_reader.provider.call_args.args[1] == {
+            "session_id": data["session_id"], "turn_token": data["turn_token"], "offer_sdp": "local SDP",
+            "core_voice": 1, "for_live_call": False, "media": "render"}
+        assert not output.submitted.is_set() and not output.text
+    hub.stop_session(data["session_id"])
+    local_reader.released()
+    local_reader.spawn.assert_called_once()
+    assert output.stop.is_set()
+    assert microphone(hub, previous)[1] is old
+    handler.assert_not_called()
 
 
 def test_stream_requires_exact_core_text_and_new_authority_for_every_replay(voice_call, monkeypatch):

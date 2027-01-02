@@ -56,6 +56,29 @@ test('a tap without wake shares a pending standby and retries only on a later ac
   assert.deepEqual(states,[]);
 });
 
+test('prepare local codecs once at idle without acquiring a device or opening a peer',()=>{
+  for (const mode of ['idle','hidden','active','busy','disabled','other','unavailable','plain']) {
+    let later,prepare;
+    const calls=[];
+    const {window,document}=standbyFixture(()=>assert.fail('standby'));
+    document.addEventListener=()=>{};
+    document.getElementById=()=>({addEventListener(){}});
+    if (mode==='plain') delete window.evaNativeMic;
+    window.navigator={scheduling:{isInputPending:()=>mode==='busy'}};
+    window.RTCRtpSender={getCapabilities:kind=>{calls.push(kind);if(mode==='unavailable') throw Error('unsupported');}};
+    window.requestIdleCallback=fn=>{assert.equal(prepare,undefined);prepare=fn;};
+    window.setTimeout=(fn,delay)=>{assert.ok(delay>0);assert.equal(later,undefined);later=fn;};
+    const rt={ready:mode!=='disabled',model:mode==='other'?'gemini-live':'gpt-realtime-2.1'};
+    window.evaBindWallTalk({idle:()=>mode==='active'?false:rt,toggle:()=>assert.fail('call')});
+    if (mode==='plain') { assert.equal(later,undefined);continue; }
+    later();
+    assert.deepEqual(calls,[]);
+    if (mode==='hidden') document.visibilityState='hidden';
+    prepare();
+    assert.deepEqual(calls,['idle','unavailable'].includes(mode)?['audio']:[]);
+  }
+});
+
 test('the first native snapshot can warm but cannot start a call, hidden and busy taps stay idle',async()=>{
   let posts=0, calls=0, busy=true;
   const {window,document,advance}=standbyFixture(async()=>{posts++;return {ok:true,json:async()=>({ok:true})};});
