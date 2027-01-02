@@ -1,6 +1,6 @@
 """A second request must not hijack the result or a targeted stop."""
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 import hashlib
 from pathlib import Path
 
@@ -299,14 +299,74 @@ def test_named_result_uses_the_assigned_subject_and_same_execution_only(monkeypa
     assert find("plattegrond") is None
 
 
+def test_dashboard_followup_reads_only_the_immediately_preceding_pair(delegated_engine):
+    from sqlalchemy import event
+
+    from eva.adapters.postgres.work_reply import previous_dashboard_topic
+
+    _, service, journal, _, message, _ = _private_work_fixture(delegated_engine, "dashboard-followup")
+    dashboard = f"dashboard:{service.principal_binding_id}"
+
+    def question(second, words="Is het gelukt?", *, guest=False):
+        source = message(second, words)
+        principal = "guest-room-visitor" if guest else source.principal_id
+        return ConversationTurn.private(source.tenant_id, source.installation_id, principal,
+            dashboard, f"dashboard:{second}", words, source.occurred_at)
+
+    def status(second, *, delay=0):
+        turn = question(second, "Hoe staat het met de plattegrond?")
+        answered_at = (NOW + timedelta(seconds=second + delay)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        journal.admit(turn)
+        journal.commit_reply(turn, GroundedReply(turn.conversation_id, turn.message_id,
+            "De plattegrond staat klaar.", (), answered_at, "core:private-task"))
+        return turn
+
+    status(1, delay=1)
+    journal.admit(message(2, "Op een ander kanaal"))
+    current = question(3)
+    journal.admit(current)
+    statements = []
+
+    def observe(connection, cursor, statement, *args):
+        if "operational_events" in statement:
+            statements.append(statement)
+
+    event.listen(delegated_engine, "before_cursor_execute", observe)
+    try:
+        assert previous_dashboard_topic(service, current) == ("plattegrond", NOW + timedelta(seconds=1))
+    finally:
+        event.remove(delegated_engine, "before_cursor_execute", observe)
+    assert len(statements) == 1 and statements[0].startswith("SELECT")
+    assert previous_dashboard_topic(service, replace(current, installation_id="installation:other")) is None
+    assert previous_dashboard_topic(service, question(3, guest=True)) is None
+    assert previous_dashboard_topic(service, message(3, "Is het gelukt?")) is None
+    assert previous_dashboard_topic(service, replace(current, occurred_at=question(1).occurred_at)) is None
+    assert previous_dashboard_topic(service, replace(current, occurred_at=question(302).occurred_at)) is None
+    # Even a guest's incomplete turn interrupts the most recent owner exchange.
+    status(4)
+    journal.admit(question(5, "Hoi", guest=True))
+    assert previous_dashboard_topic(service, question(6)) is None
+    # The competing ingress sorts after both same-second events of the status.
+    named = status(7)
+    journal.admit(replace(question(0), occurred_at=named.occurred_at))
+    assert previous_dashboard_topic(service, question(8)) is None
+    # A redacted exchange may not disappear and expose an earlier topic.
+    status(9)
+    erased = status(10)
+    journal.erase_message_content(principal_id=erased.principal_id, message_id=erased.message_id,
+                                  operation_sha256="b" * 64, erased_at=NOW + timedelta(seconds=11))
+    assert previous_dashboard_topic(service, question(12)) is None
+
+
 def test_wall_follows_only_a_unique_current_owner_task_from_another_channel(delegated_engine):
     from types import SimpleNamespace
 
     from eva.application.memory_audience import HouseholdConsentReference, MemoryAudience
+    from eva.application.work_result_presentation import UNCONFIRMED_WORK
     from eva.bootstrap.delegated_work_commands import wall_task_reply
     from eva.contracts.delegated_digital_work import DelegatedDigitalWorkResult
 
-    runtime, service, _, clock, message, start_digital = _private_work_fixture(
+    runtime, service, journal, clock, message, start_digital = _private_work_fixture(
         delegated_engine, "wall-status-owner")
     store, binding = service.store, service.principal_binding_id
     dashboard = f"dashboard:{binding}"
@@ -333,9 +393,17 @@ def test_wall_follows_only_a_unique_current_owner_task_from_another_channel(dele
     prefix = "[Stemherkenning: geverifieerde spreker is Test (89% stemmatch)] "
     question = replace(message(6, prefix + "Is de plattegrond gelukt?"),
                        conversation_id=dashboard, message_id="wall:6")
-    answer = wall_task_reply(runtime, question)
+    saved = []
+    answer = wall_task_reply(runtime, question, remember=saved.append)
     assert answer and "ingesteld" in answer and "onbevestigd" in answer
     assert "https://" not in answer
+    assert len(saved) == 1
+    again = replace(question, text=prefix.replace("89%", "91%") + "Hoe staat het ermee?")
+    assert wall_task_reply(runtime, again, spoken_reference=saved[0]) == answer
+    assert wall_task_reply(runtime, replace(again, text=again.text.replace("Test", "Ander")),
+                           spoken_reference=saved[0]) is None
+    assert wall_task_reply(runtime, question, spoken_reference=saved[0]) is None
+    assert wall_task_reply(runtime, again, spoken_reference=(*saved[0][:2], "other")) == UNCONFIRMED_WORK
     assert wall_task_reply(runtime, replace(question, text=prefix + "Is het gelukt met de plattegrond?")) == answer
     runtime._dashboard_owner_principal_id = service.owner_principal_id
     runtime._dashboard_principal_binding_id = binding
@@ -369,17 +437,48 @@ def test_wall_follows_only_a_unique_current_owner_task_from_another_channel(dele
     assert store.load(first, **service._owner).state == "succeeded"
     budget_question = replace(question, text=prefix + "Is het gelukt met de begrotingen?")
     assert "wachtrij" in (wall_task_reply(runtime, budget_question) or "")
+    named = replace(typed, text="Hoe staat het met de begrotingen?")
+    journal.admit(named)
+    queued = wall_task_reply(runtime, named, owner_channel=True)
+    assert queued and "wachtrij" in queued
+    journal.commit_reply(named, GroundedReply(named.conversation_id, named.message_id,
+        queued, (), named.occurred_at, "core:private-task"))
     start_digital(message(7, "Controleer de plattegrond van de schuur"))
     assert wall_task_reply(runtime, replace(question, occurred_at=message(8, "Vraag").occurred_at)) is None
     service.execute("stop", message(9, "Stop de begrotingen"), work_id=budget_id, request_key="stop-budget")
-    service.execute("resume", message(10, "Hervat de begrotingen"), work_id=budget_id, request_key="resume-budget")
-    current = replace(budget_question, occurred_at=message(11, "Vraag").occurred_at, message_id="wall:11")
+    followup = replace(message(10, "Is het gelukt?"), conversation_id=dashboard, message_id="dashboard:10")
+    journal.admit(followup)
+    updated = wall_task_reply(runtime, followup, owner_channel=True)
+    assert updated and "gestopt" in updated and "wachtrij" not in updated
+    assert store.load(budget_id, **service._owner).state == "stopped"
+    journal.commit_reply(followup, GroundedReply(followup.conversation_id, followup.message_id,
+        updated, (), followup.occurred_at, "core:private-task"))
+    service.execute("resume", message(11, "Hervat de begrotingen"), work_id=budget_id, request_key="resume-budget")
+    current = replace(budget_question, occurred_at=message(12, "Vraag").occurred_at, message_id="wall:12")
     assert "wachtrij" in (wall_task_reply(runtime, current) or "")
+    from eva.adapters.postgres.work_reply import named_owner_work
+    resumed = named_owner_work(service, current, "begrotingen", (dashboard, "telegram:101"),
+                               before=datetime.fromisoformat(named.occurred_at))
+    assert resumed and resumed.spec.generation == 2 and resumed.state == "admitted"
     assert wall_task_reply(runtime, budget_question) is None  # The resume postdates this question.
-    quoted = message(12, "Is het gelukt?", budget_request)
+    quoted = message(13, "Is het gelukt?", budget_request)
     status = DelegatedWorkConversationCommands(service=service).handle(quoted, principal_binding_id=binding)
     assert status and "wachtrij" in status.text
     assert len(service.replied_work(quoted)) == 2  # A stop still requires an unambiguous target.
+
+    # Only the previous exchange remains for an old assignment. A newly
+    # admitted task with the same name must not take over that reference.
+    older = replace(message(14, "Hoe staat het met de tuinkalender?"),
+                    conversation_id=dashboard, message_id="dashboard:14")
+    journal.admit(older)
+    journal.commit_reply(older, GroundedReply(older.conversation_id, older.message_id,
+        "De tuinkalender is klaar.", (), older.occurred_at, "core:private-task"))
+    start_digital(message(15, "Werk de tuinkalender bij voor het volgende jaar"))
+    unrelated = replace(message(16, "Is het gelukt?"), conversation_id=dashboard, message_id="dashboard:16")
+    journal.admit(unrelated)
+    assert wall_task_reply(runtime, unrelated, owner_channel=True) == UNCONFIRMED_WORK
+    explicit = replace(message(17, older.text), conversation_id=dashboard, message_id="dashboard:17")
+    assert "wachtrij" in (wall_task_reply(runtime, explicit, owner_channel=True) or "")
 
 
 def test_private_retrieval_of_voice_work_never_publishes_to_the_wall(delegated_engine, tmp_path, monkeypatch):

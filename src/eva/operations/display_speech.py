@@ -15,6 +15,7 @@ from eva.application.direct_contact import SPOKEN_ONLY, WALL_GUIDANCE
 _READER = Path(__file__).resolve().parents[1] / "voice_service" / "display_reader.py"
 _CAPACITY = threading.BoundedSemaphore(2)
 NOTICE = "Ik miste het einde van je vraag. Wil je die nog eens stellen?"
+TASK_NOTICE = "Wil je je vraag met de naam van de opdracht herhalen?"
 
 
 class GuestReply(str):
@@ -81,7 +82,7 @@ def speak(service, payload, *, permitted=None):
     tid, text = payload.get("speech_for"), payload.get("text")
     if not turns.server_audio or not isinstance(tid, str) or not isinstance(text, str) or not text:
         raise InactiveTurn()
-    if tid.startswith("notice_") and text == NOTICE and len(tid) <= 64:
+    if tid.startswith("notice_") and text in (NOTICE, TASK_NOTICE) and len(tid) <= 64:
         turns.admit(tid)
     else:
         with turns.lock:

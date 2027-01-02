@@ -653,6 +653,26 @@ def test_cold_decoder_preserves_the_opening_until_the_last_quiet_frame(call, mon
     handler.assert_not_called()
 
 
+@pytest.mark.parametrize("final, words", [
+    (False, "Is de kaart klaar?"), (True, "Hoe ver ben je?"), (True, "Is de kaart klaar? Stop ook de lamp."),
+])
+def test_partial_or_unnamed_local_audio_cannot_claim_a_task(call, monkeypatch, final, words):
+    from eva.operations import wall_task_audio
+    from eva.operations.voice_core_session import microphone, prepare_voice_audio
+
+    service, request, handler = call
+    _, turns = microphone(service._realtime_hub, request)
+    turns.server_audio = turns.server_pcm = turns.bind_speaker_turn = turns.task_enabled = True
+    monkeypatch.setattr(wall_task_audio, "process", lambda *_: words)
+    packet = dict(request, turn_id="local_1", task_audio=True, stream_audio=True)
+    packet.pop("transcript")
+    result = prepare_voice_audio(service, dict(packet, pcm="AA==", offset=0, final=final))
+    assert not result["matched"] and result["utterance"] is None and turns.task_match is None
+    with pytest.raises(InactiveTurn):
+        submit_voice_turn(service, packet)
+    handler.assert_not_called()
+
+
 def test_first_spoken_task_read_only_miss_and_fresh_result(call, monkeypatch):
     from eva.operations import appliance_maintenance_status, display_stream, voice_speaker_routing, wall_dashboard, wall_task_audio
     from eva.operations.voice_core_session import microphone, prepare_voice_audio
@@ -688,6 +708,113 @@ def test_first_spoken_task_read_only_miss_and_fresh_result(call, monkeypatch):
             submit_voice_turn(service, data)
     assert checks == [False] + [False, True] * 4
     handler.assert_not_called()
+    # A local answer is not in the conversation journal. Do not silently
+    # attach the next question to an older named task in that journal.
+    from time import monotonic
+    from eva.application.direct_contact import after_unbound_turn
+    from eva.operations.spoken_continuation import deliver_once
+
+    current, _ = microphone(service._realtime_hub, request)
+    submit = Mock(return_value=("Welke opdracht?", None))
+    words = "Hoe ver ben je?"
+    deliver_once(service, current, words, "owner", None, words, monotonic() + 1, None, submit)
+    assert after_unbound_turn(submit.call_args.args[1])
+
+
+@pytest.mark.parametrize("event", [
+    "changed", "different_owner", "guest", "lost_label", "expired", "interrupted", "gone", "home",
+])
+def test_local_task_followup_needs_completed_audio_and_same_fresh_speaker(call, monkeypatch, event):
+    import asyncio
+    from time import monotonic
+    from eva.application.direct_contact import after_unbound_turn
+    from eva.application.work_result_presentation import UNCONFIRMED_WORK
+    from eva.operations import appliance_maintenance_status, display_stream, voice_speaker_routing as routing
+    from eva.operations import wall_dashboard, wall_task_audio
+    from eva.operations.display_speech import speak
+    from eva.operations.voice_core_session import microphone, prepare_voice_audio
+
+    service, request, handler = call
+    _, turns = microphone(service._realtime_hub, request)
+    turns.server_audio = turns.server_pcm = turns.bind_speaker_turn = turns.task_enabled = True
+    service._load_state = lambda: {}
+    service.core_base_url = "http://127.0.0.1"
+    service._secrets_dir = lambda: Path(".")
+    service.private_pocket_handoff = None
+    service._foreground_work = Mock()
+    service._try_core_conversation_turn = Mock(return_value=("Welke opdracht?", None))
+    service._fastpath = SimpleNamespace(verified_home_read=Mock(return_value="Twintig graden."))
+    handler.side_effect = lambda text: routing.live_codex_reply(
+        service, voice.current_codex_voice_call(), text, routing.prepare_shared_voice_core_turn, timeout=2,
+    )
+    monkeypatch.setattr(wall_dashboard, "wall_guest", lambda *_: False)
+    monkeypatch.setattr(display_stream, "prepare", lambda *a, **k: None)
+    monkeypatch.setattr(wall_task_audio, "process", lambda *_: "is de kaart klaar")
+    monkeypatch.setattr(wall_task_audio, "warm", lambda _: True)
+    identity = {"display_name": "Test", "similarity_pct": 90}
+    probe = Mock(return_value=(identity, "owner-test", "owner", None))
+    monkeypatch.setattr(routing, "_speaker_route", probe)
+    token = "A" * 32
+    lookup = Mock(side_effect=[
+        {"text": "Nog bezig.", "task_ref": token},
+        {"text": None if event == "gone" else "De kaart is geplaatst."},
+    ])
+    monkeypatch.setattr(appliance_maintenance_status, "local_work_read", lookup)
+    audio = dict(request, turn_id="local_1", task_audio=True, stream_audio=True)
+    audio.pop("transcript")
+    assert prepare_voice_audio(service, dict(audio, pcm="AA==", offset=0, final=True))["matched"]
+    first = submit_voice_turn(service, audio)
+    assert first == {"turn_id": "local_1", "task_audio": True, "text": "Nog bezig."}
+    assert turns.task_ref and not turns.task_ref.delivered
+    turns.last_clip = (display_stream._digest(first["text"]), monotonic() + 10, ("AQI=",), ("owner", ""))
+
+    async def consume():
+        from collections.abc import AsyncGenerator
+        from starlette.responses import StreamingResponse
+        response = speak(service, dict(audio, speech_for="local_1", text=first["text"]))
+        assert isinstance(response, StreamingResponse)
+        assert isinstance(response.body_iterator, AsyncGenerator)
+        async for _ in response.body_iterator:
+            if event == "interrupted":
+                await response.body_iterator.aclose()
+                break
+
+    asyncio.run(consume())
+    if event == "interrupted":
+        assert turns.task_ref is None
+    else:
+        assert turns.task_ref and turns.task_ref.delivered
+    if event == "different_owner":
+        probe.return_value = (identity, "owner-other", "owner", None)
+    elif event == "guest":
+        probe.return_value = (None, "", "guest", None)
+    elif event == "lost_label":
+        identity["display_name"] = ""
+    elif event == "expired":
+        turns.task_ref = turns.task_ref._replace(until=monotonic() - 1)
+    elif event == "home":
+        submit_voice_turn(service, dict(request, turn_id="home", transcript="Hoe warm is het binnen?"))
+
+    final = dict(request, transcript="Hoe ver ben je?", stream_audio=True)
+    result = submit_voice_turn(service, final)
+    with pytest.raises(InactiveTurn):
+        submit_voice_turn(service, final)
+    assert turns.task_ref is None and token not in repr(result)
+    if event in {"changed", "gone"}:
+        assert lookup.call_count == 2
+        payload = lookup.call_args.kwargs["payload"]
+        assert payload["task_ref"] == token and payload["text"].endswith(final["transcript"])
+        assert result["text"] == ("De kaart is geplaatst." if event == "changed" else UNCONFIRMED_WORK)
+        service._try_core_conversation_turn.assert_not_called()
+    else:
+        lookup.assert_called_once()
+        service._try_core_conversation_turn.assert_called_once()
+        sent = service._try_core_conversation_turn.call_args
+        if event == "guest":
+            assert sent.kwargs["audience_mode"] == "guest"
+        else:
+            assert after_unbound_turn(sent.args[0])
+        assert result["text"] == "Welke opdracht?"
 
 
 @pytest.mark.parametrize("role", ["owner", "guest"])

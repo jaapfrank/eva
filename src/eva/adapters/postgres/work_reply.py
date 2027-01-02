@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timedelta
 import re
 from uuid import NAMESPACE_URL, uuid5
 
@@ -12,7 +12,7 @@ from eva.application.task_runtime import engine as task_engine
 from eva.adapters.postgres.current_catalog import delegated_work_runs as runs
 from eva.adapters.postgres.delegated_work_delivery import PostgresDelegatedWorkDeliveryStore, _read as read_destination
 from eva.adapters.postgres.telegram_delivery_authority import TelegramDeliveryAuthority
-from eva.adapters.postgres.operational_timeline import PostgresOperationalTimeline, operational_events
+from eva.adapters.postgres.operational_timeline import PostgresOperationalTimeline, _event_from_row, operational_events
 
 
 def _original_message(service, turn):
@@ -124,7 +124,39 @@ def preceding_work(service, turn):
     return _source_work(service, turn, rows[0][0], status=True)
 
 
-def named_owner_work(service, turn, topic: str, channels: tuple[str, ...]):
+def previous_dashboard_topic(service, turn) -> tuple[str, datetime] | None:
+    """Return the proven subject and the time the owner originally asked."""
+    if (turn.principal_id != str(service.owner_principal_id)
+            or turn.conversation_id != f"dashboard:{service.principal_binding_id}"
+            or not service.available_for(turn)):
+        return None
+    scope = service.conversation_scope
+    now = datetime.fromisoformat(turn.occurred_at)
+    events = operational_events.c
+    # Never filter out interruptions by another speaker, project or erasure.
+    # Sequence orders a same-second reply within its thread. The next timestamp
+    # detects a competing thread at the cut without fetching a third payload.
+    order = (events.occurred_at.desc(), events.thread_id.desc(), events.sequence.desc())
+    following = sa.func.lead(events.occurred_at).over(order_by=order).label("following_at")
+    statement = sa.select(operational_events, following).where(
+        events.tenant_id == scope.tenant_id, events.installation_id == scope.installation_id,
+        events.event_type.in_(("INGRESS_COMMITTED", "REPLY_COMMITTED")),
+        events.occurred_at >= now - timedelta(minutes=5),
+        events.payload["data"]["conversation_id"].astext == turn.conversation_id,
+        events.thread_id != f"conversation:{turn.message_id}",
+    ).order_by(*order).limit(2)
+    with service.store.engine.begin() as connection:
+        PostgresOperationalTimeline(service.store.engine, scope).apply_scope(connection)
+        rows = connection.execute(statement).all()
+    if (len(rows) != 2 or rows[0].occurred_at >= now
+            or rows[1].occurred_at == rows[1].following_at):
+        return None
+    reply, ingress = map(_event_from_row, rows)
+    topic = task_engine().conversation_previous_task(turn, (reply, ingress))
+    return (topic, ingress.occurred_at) if topic else None
+
+
+def named_owner_work(service, turn, topic: str, channels: tuple[str, ...], *, before: datetime | None = None):
     """Resolve a single retained task whose original user request names the subject.
 
     The work index also searches generated titles and results. Neither is
@@ -162,6 +194,12 @@ def named_owner_work(service, turn, topic: str, channels: tuple[str, ...]):
             if selected is not None:
                 return None
             selected = work
+    # Rust has already checked the complete parent chain among these rows.
+    # A resumed generation may postdate the question, its execution may not.
+    if selected is not None and before is not None and not any(
+        row.spec.execution_id == selected.spec.execution_id and row.created_at < before for row in rows
+    ):
+        return None
     service.validate_authority(turn)
     return selected
 

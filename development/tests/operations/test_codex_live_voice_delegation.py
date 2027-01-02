@@ -804,10 +804,11 @@ def test_home_read_needs_the_current_bound_owner(service, monkeypatch, guest):
         service._try_core_conversation_turn.assert_not_called()
 
 
+@pytest.mark.parametrize("question", ["Is de plattegrond gelukt?", "Hoe ver ben je?"])
 @pytest.mark.parametrize("event", [
     "hit", "miss", "guest", "visual", "no_pcm", "compound", "local_miss", "shield", "shield_on_miss", "new_probe", "lease_lost",
 ])
-def test_named_task_only_uses_the_current_owner_and_rechecks_before_delivery(service, monkeypatch, event):
+def test_final_task_question_uses_one_conversation_turn_and_rechecks_before_delivery(service, monkeypatch, event, question):
     from dataclasses import replace
     from threading import Lock
     from types import SimpleNamespace
@@ -836,30 +837,32 @@ def test_named_task_only_uses_the_current_owner_and_rechecks_before_delivery(ser
     home = Mock(return_value=None)
     monkeypatch.setattr(service._fastpath, "verified_home_read", home)
 
-    def read(owner, prompt):
-        assert owner is service and prompt.endswith(question)
+    def respond(prompt, *, audience_mode):
         if event in {"shield", "shield_on_miss"}:
             service.shield = True
         if event == "new_probe":
             routing.begin_speaker_probe(service)
         if event == "lease_lost":
             revoked.set()
-        return None if event in {"miss", "shield_on_miss"} else PrivateTask("Taakresultaat.")
+        if event in {"miss", "shield_on_miss", "guest", "visual", "compound"}:
+            return "Geen resultaat.", None
+        return PrivateTask("Taakresultaat."), None
 
-    lookup = Mock(side_effect=read)
+    service._try_core_conversation_turn.side_effect = respond
+    lookup = Mock(side_effect=AssertionError("a final turn cannot bypass conversation history"))
     monkeypatch.setattr(voice_core_session, "read_spoken_task", lookup)
-    question = "Is de plattegrond gelukt?"
     if event == "compound":
         question += " En zet de lamp aan."
     answer = delegate(service, call, question)
     assert build.call_count == (0 if event == "guest" else 1)
-    assert lookup.call_count == int(event not in {"guest", "visual", "no_pcm", "compound", "local_miss"})
-    assert home.call_count == int(event in {"no_pcm", "compound", "local_miss"})
-    if event == "hit":
+    lookup.assert_not_called()
+    service._try_core_conversation_turn.assert_called_once()
+    sent = service._try_core_conversation_turn.call_args
+    assert sent.kwargs["audience_mode"] == ("guest" if event == "guest" else "owner")
+    assert sent.args[0].endswith(question)
+    assert ("[Stemherkenning:" in sent.args[0]) == (event != "guest")
+    assert home.call_count == int(event == "compound")
+    if event in {"hit", "no_pcm", "local_miss"}:
         assert isinstance(answer, PrivateTask) and answer == "Taakresultaat."
     else:
         assert "Taakresultaat" not in answer
-    if event in {"miss", "guest", "visual", "no_pcm", "compound", "local_miss"}:
-        service._try_core_conversation_turn.assert_called_once()
-    else:
-        service._try_core_conversation_turn.assert_not_called()

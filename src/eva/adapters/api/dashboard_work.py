@@ -1,5 +1,7 @@
 """Thin owner dashboard adapter for the existing delegated-work lifecycle."""
 from posixpath import normpath
+from secrets import token_urlsafe
+from threading import Lock
 from time import monotonic
 from urllib.parse import unquote
 
@@ -62,12 +64,20 @@ def install_dashboard_work(app, *, access, runtime):
             result = {"operation": operation, "private_view": False}
         return JSONResponse(result, status_code=status, headers={"Cache-Control": "no-store"})
 
+    # Local audio can finish before a conversation is admitted. Hold only a
+    # short-lived subject and execution binding, never the answer or audio.
+    references: dict[str, tuple[float, tuple]] = {}
+    reference_lock = Lock()
+
     @app.post("/internal/v1/dashboard/work/spoken")
     def spoken_work(request: Request, payload: dict):
         """One private lookup. A miss cannot start a conversation, tool or model."""
         access.require_local_work(request)
         text = payload.get("text")
-        if request.query_params or set(payload) != {"text"} or not isinstance(text, str) or not 1 <= len(text) <= 400:
+        token = payload.get("task_ref")
+        if (request.query_params or set(payload) - {"text", "task_ref"}
+                or not isinstance(text, str) or not 1 <= len(text) <= 400
+                or ("task_ref" in payload and (not isinstance(token, str) or len(token) != 32))):
             raise HTTPException(422, "invalid spoken request")
         require_private_view()
         from eva.bootstrap.dashboard_work_context import _validate_current, owner_turn
@@ -76,7 +86,16 @@ def install_dashboard_work(app, *, access, runtime):
             started = monotonic()
             service, turn = owner_turn(runtime, text)
             admitted = monotonic()
-            answer = wall_task_reply(runtime, turn)
+            with reference_lock:
+                while references and references[next(iter(references))][0] <= monotonic():
+                    references.pop(next(iter(references)))
+                prior = references.pop(token, None) if token else None
+            captured: list[tuple] = []
+            if token and not prior:
+                answer = None
+            else:
+                answer = wall_task_reply(runtime, turn, spoken_reference=prior[1] if prior else None,
+                                         remember=captured.append)
             read = monotonic()
             _validate_current(runtime, service, turn)
         except Exception:
@@ -88,7 +107,14 @@ def install_dashboard_work(app, *, access, runtime):
                   f"recheck_ms={round((monotonic() - read) * 1000)} found={bool(answer)}", flush=True)
         except (OSError, ValueError):
             pass
-        return JSONResponse({"text": answer}, headers={"Cache-Control": "no-store"})
+        response = {"text": answer}
+        if answer and captured and not token:
+            with reference_lock:
+                if len(references) >= 32:
+                    references.pop(next(iter(references)))
+                response["task_ref"] = key = token_urlsafe(24)
+                references[key] = (monotonic() + 300, captured[0])
+        return JSONResponse(response, headers={"Cache-Control": "no-store"})
 
     @app.post(DASHBOARD_WORK_RETURN_PREFIX + "/{operation}")
     def work_return(request: Request, operation: str, payload: dict):
@@ -121,69 +147,55 @@ def install_dashboard_work(app, *, access, runtime):
         require_private_view()
         return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
-    @app.post("/internal/v1/dashboard/work/traces")
-    def traces(request: Request, payload: dict):
-        access.require_local_work(request)
-        if request.query_params or payload:
-            raise HTTPException(422, "conversation scope is server-bound")
-        if request.headers.get("origin") not in {None, str(request.base_url).rstrip("/")}:
-            raise HTTPException(403, "conversation history origin differs")
-        require_private_view()
-        from eva.bootstrap.dashboard_learning import conversation_history
-        try:
-            result = conversation_history(runtime)
-        except Exception:
-            raise HTTPException(503, "private history unavailable") from None
-        require_private_view()
-        return JSONResponse(result, headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
+    # Only the registered route determines the read. A client cannot switch
+    # operations, supply a principal, or opt out of either privacy check.
+    reads = {
+        "traces": ("conversation scope is server-bound", "conversation history", "private history"),
+        "context": ("work context request is invalid", "work context", "work context"),
+        "projects": ("project selection is server-bound", "project context", "project overview"),
+        "work_privacy": ("work scope is server-bound", "work", "private view"),
+    }
 
-    @app.post("/internal/v1/dashboard/work/context")
-    def context(request: Request, payload: dict):
+    @app.post("/internal/v1/dashboard/work/traces", name="traces")
+    @app.post("/internal/v1/dashboard/work/context", name="context")
+    @app.post("/internal/v1/dashboard/work/projects", name="projects")
+    @app.post("/internal/v1/dashboard/work/privacy", name="work_privacy")
+    def private_read(request: Request, payload: dict):
         access.require_local_work(request)
-        if request.query_params or set(payload) != {"work_id"} or not isinstance(payload["work_id"], str) or not 1 <= len(payload["work_id"]) <= 240:
-            raise HTTPException(422, "work context request is invalid")
+        kind = request.scope["route"].name
+        invalid, origin, unavailable = reads[kind]
+        if kind == "context":
+            valid = (set(payload) == {"work_id"} and isinstance(payload["work_id"], str)
+                     and 1 <= len(payload["work_id"]) <= 240)
+        else:
+            valid = not payload
+        if request.query_params or not valid:
+            raise HTTPException(422, invalid)
         if request.headers.get("origin") not in {None, str(request.base_url).rstrip("/")}:
-            raise HTTPException(403, "work context origin differs")
+            raise HTTPException(403, f"{origin} origin differs")
         require_private_view()
-        from eva.bootstrap.dashboard_work_context import work_context
-        try: result = work_context(runtime, payload["work_id"])
-        except LookupError: raise HTTPException(404, "work context unavailable") from None
-        except Exception: raise HTTPException(503, "work context unavailable") from None
-        require_private_view()
-        return JSONResponse(result, headers={"Cache-Control": "no-store"})
-
-    @app.post("/internal/v1/dashboard/work/projects")
-    def projects(request: Request, payload: dict):
-        access.require_local_work(request)
-        if request.query_params or payload:
-            raise HTTPException(422, "project selection is server-bound")
-        if request.headers.get("origin") not in {None, str(request.base_url).rstrip("/")}:
-            raise HTTPException(403, "project context origin differs")
-        require_private_view()
-        from eva.bootstrap.dashboard_projects import project_overview
+        headers = {"Cache-Control": "no-store"}
         try:
-            result = project_overview(runtime)
-        except Exception:
-            raise HTTPException(503, "project overview unavailable") from None
+            if kind == "traces":
+                from eva.bootstrap.dashboard_learning import conversation_history
+                result = conversation_history(runtime)
+                headers["X-Content-Type-Options"] = "nosniff"
+            elif kind == "context":
+                from eva.bootstrap.dashboard_work_context import work_context
+                result = work_context(runtime, payload["work_id"])
+            elif kind == "projects":
+                from eva.bootstrap.dashboard_projects import project_overview
+                result = project_overview(runtime)
+            else:
+                from eva.bootstrap.dashboard_work_context import owner_turn
+                owner_turn(runtime)
+                result = {"state": "private"}
+        except Exception as exc:
+            status = 404 if kind == "context" and isinstance(exc, LookupError) else 503
+            raise HTTPException(403 if kind == "work_privacy" else status,
+                                f"{unavailable} unavailable", headers=headers) from None
         require_private_view()
-        return JSONResponse(result, headers={"Cache-Control": "no-store"})
-
-    @app.post("/internal/v1/dashboard/work/privacy")
-    def work_privacy(request: Request, payload: dict):
-        """Check the current binding without fetching, claiming or acknowledging work."""
-        access.require_local_work(request)
-        if request.query_params or payload:
-            raise HTTPException(422, "work scope is server-bound")
-        if request.headers.get("origin") not in {None, str(request.base_url).rstrip("/")}:
-            raise HTTPException(403, "work origin differs")
-        require_private_view()
-        from eva.bootstrap.dashboard_work_context import owner_turn
-        try:
-            owner_turn(runtime)
-        except Exception:
-            raise HTTPException(403, "private view unavailable", headers={"Cache-Control": "no-store"}) from None
-        require_private_view()
-        return JSONResponse({"state": "private"}, headers={"Cache-Control": "no-store"})
+        return JSONResponse(result, headers=headers)
 
     @app.get("/internal/v1/dashboard/work")
     def jobs(request: Request):
