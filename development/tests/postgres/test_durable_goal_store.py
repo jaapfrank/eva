@@ -1,17 +1,20 @@
 from __future__ import annotations
 
+import asyncio
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
 import pytest
 
 from eva.adapters.postgres.durable_goals import PostgresDurableGoalStore
-from eva.adapters.postgres.operational_timeline import OperationalTimelineError
+from eva.adapters.postgres.operational_timeline import CheckpointConflict, OperationalTimelineError
 from eva.application.durable_goals import (
     DurableGoalError,
     DurableGoalSpec,
+    DurableGoalWorker,
     GoalArtifact,
     GoalEvidence,
     GoalWakeCondition,
@@ -184,13 +187,16 @@ def test_projection_prioritizes_cancellation_and_counts_dispatches() -> None:
     store.admit(goal)
     for kind in ("GOAL_EFFECT_DISPATCH_RESERVED", "GOAL_EFFECT_DISPATCH_RESERVED",
                  "GOAL_COMPLETED", "GOAL_NEEDS_HELP", "GOAL_CANCELLED"):
-        timeline.rows.append(SimpleNamespace(
-            event_type=kind, payload={"data": {"reason": "cancel", "status": "accepted"}}
-        ))
+        data = ({"reason": "cancel", "goal_sha256": goal.sha256}
+                if kind == "GOAL_CANCELLED" else {"status": "accepted"})
+        timeline.rows.append(SimpleNamespace(event_type=kind, payload={"data": data}))
     state = store.state(goal.goal_id, goal.owner_id)
     assert state is not None and state.status == "cancelled"
     assert state.cancellation_reason == "cancel" and state.delivery_status is None
     assert state.effect_dispatch_reservations == 2
+    assert store.cancel(goal.goal_id, goal.owner_id, "cancel", NOW) == "already_cancelled"
+    with pytest.raises(DurableGoalError, match="terminal"):
+        store.mark_needs_help(goal, "not cancelled", NOW)
 
 
 @pytest.mark.parametrize("kind", ["GOAL_COMPLETED", "GOAL_PLAN_PIVOTED", "GOAL_DELIVERY_FAILED"])
@@ -201,6 +207,166 @@ def test_projection_rejects_malformed_result(kind: str) -> None:
     timeline.rows.append(SimpleNamespace(event_type=kind, payload={"data": {}}))
     with pytest.raises(DurableGoalError):
         store.state(goal.goal_id, goal.owner_id)
+
+
+@pytest.mark.parametrize(("kind", "status", "reason"), [
+    ("GOAL_COMPLETED", "rejected", "delivery result is malformed"),
+    ("GOAL_DELIVERY_FAILED", "accepted", "delivery result is malformed"),
+    ("GOAL_COMPLETED", "accepted", "artifact is missing"),
+])
+def test_read_and_write_reject_the_same_inconsistent_receipt(kind, status, reason):
+    store, timeline = store_with_timeline()
+    goal = spec()
+    store.admit(goal)
+    timeline.rows.append(SimpleNamespace(event_type=kind, payload={"data": {"status": status}}))
+    with pytest.raises(DurableGoalError, match=reason):
+        store.state(goal.goal_id, goal.owner_id)
+    with pytest.raises(DurableGoalError, match=reason):
+        store.schedule_wake(goal)
+    assert len(timeline.rows) == 2
+
+
+@pytest.mark.parametrize(("row", "field"), [
+    (-1, "artifact_sha256"), (-1, "goal_sha256"), (-1, "recipient"), (-1, "reason"),
+    (-2, "artifact_sha256"), (-2, "goal_sha256"), (-2, "recipient"), (-2, "idempotency_key"),
+    (-1, "status_only"), (-2, "missing_preparation"),
+])
+def test_completed_receipt_must_match_preparation_owner_and_result(row, field):
+    store, timeline = store_with_timeline()
+    goal = spec()
+    artifact = GoalArtifact("final", "Resultaat", "text/plain", NOW)
+    store.admit(goal)
+    store.schedule_wake(goal)
+    store.record_wake(goal, GoalEvidence("goal-test", "release-1", {"ready": "yes"}, NOW, "1"))
+    store.prepare_effect(goal, goal.primary_instruction)
+    store.record_effect(goal, artifact)
+    store.prepare_delivery(goal, artifact)
+    store.record_delivery(goal, artifact, "accepted", None)
+    if field == "missing_preparation":
+        del timeline.rows[row]
+    elif field == "status_only":
+        timeline.rows[row].payload["data"] = {"status": "accepted"}
+    else:
+        timeline.rows[row].payload["data"][field] = "different"
+    with pytest.raises(DurableGoalError, match="delivery"):
+        store.state(goal.goal_id, goal.owner_id)
+    with pytest.raises(DurableGoalError, match="delivery"):
+        store.schedule_wake(goal)
+
+
+@pytest.mark.parametrize("when", ["before_preparation", "during_readback"])
+def test_worker_rechecks_exact_evidence_without_dispatching_when_observation_changes(when):
+    store, timeline = store_with_timeline()
+    goal = spec()
+    original = GoalEvidence("goal-test", "release-1", {"ready": "yes"}, NOW, "1")
+    changed = replace(original, provider_revision="2")
+    store.admit(goal)
+    store.schedule_wake(goal)
+    store.record_wake(goal, original)
+    evidence, work, delivery = AsyncMock(), AsyncMock(), AsyncMock()
+    prepare = store.prepare_effect
+
+    def before_prepare(*args, **kwargs):
+        if when == "before_preparation":
+            store.record_wake(goal, changed)
+        return prepare(*args, **kwargs)
+
+    async def readback(**kwargs):
+        assert store.record_wake(goal, original) == "already_recorded"
+        with pytest.raises(DurableGoalError, match="evidence changed"):
+            store.record_wake(goal, changed)
+        # Simulate another writer still running an earlier release.
+        timeline.rows.append(SimpleNamespace(event_type="GOAL_EVIDENCE_READ", payload={"data": {
+            "condition_matched": True, "evidence": changed.to_payload(),
+            "evidence_sha256": changed.sha256, "goal_sha256": goal.sha256,
+        }}))
+        return None
+
+    work.readback.side_effect = readback
+    with (patch.object(timeline, "create_thread", side_effect=CheckpointConflict),
+          patch.object(store, "prepare_effect", side_effect=before_prepare),
+          pytest.raises(DurableGoalError, match="evidence changed")):
+        asyncio.run(DurableGoalWorker(store, evidence, work, delivery).on_wake(goal))
+    assert work.readback.await_count == int(when == "during_readback")
+    work.execute.assert_not_awaited()
+    delivery.deliver.assert_not_awaited()
+
+
+def test_two_step_journal_preserves_preparations_and_accepts_only_the_final_result():
+    store, timeline = store_with_timeline()
+    goal = replace(spec(), followup_instruction="Controleer het resultaat")
+    first = GoalArtifact("first", "Concept", "text/plain", NOW)
+    final = GoalArtifact("final", "Gecontroleerd", "text/plain", NOW)
+    evidence = GoalEvidence("goal-test", "release-1", {"ready": "yes"}, NOW, "1")
+    store.admit(goal)
+    with patch.object(timeline, "transition", wraps=timeline.transition) as writes:
+        store.bind_document_plan(goal, "a" * 64, "b" * 64)
+        store.schedule_wake(goal)
+        with pytest.raises(DurableGoalError, match="crossed its wake scope"):
+            store.record_wake(goal, replace(evidence, resource="release-2"))
+        store.record_wake(goal, evidence)
+        store.prepare_effect(goal, goal.primary_instruction)
+        store.reserve_effect_dispatch(goal, followup=False)
+        store.record_effect(goal, first)
+        assert store.prepare_effect(goal, goal.primary_instruction) == "already_completed"
+        with pytest.raises(DurableGoalError, match="outside prepared step"):
+            store.reserve_effect_dispatch(goal, followup=False)
+        with pytest.raises(DurableGoalError, match="evidence changed"):
+            store.prepare_followup(goal, evidence_sha256=replace(evidence, provider_revision="2").sha256)
+        store.prepare_followup(goal)
+        store.reserve_effect_dispatch(goal, followup=True)
+        store.record_followup(goal, final)
+        with pytest.raises(DurableGoalError, match="delivery artifact differs"):
+            store.prepare_delivery(goal, first)
+        store.prepare_delivery(goal, final)
+        state = store.state(goal.goal_id, goal.owner_id)
+        assert state is not None and state.status == "waiting" and state.completed_steps == 2
+        assert state.effect_dispatch_reservations == 2
+        assert state.first_artifact == first and state.artifact == final
+        assert store.record_delivery(goal, final, "accepted", None) == "recorded"
+        assert store.record_delivery(goal, final, "accepted", None) == "already_recorded"
+        with pytest.raises(DurableGoalError, match="terminal state differs"):
+            store.record_delivery(goal, final, "rejected", "conflict")
+    assert [call.kwargs["checkpoint_id"].split(":")[-1] for call in writes.call_args_list] == [
+        "document-plan-bound", "wake-scheduled", f"evidence-{evidence.sha256[:16]}",
+        "effect-prepared", "dispatch-1", "effect-completed", "followup-prepared",
+        "dispatch-2", "followup-completed", "delivery-prepared", "completed",
+    ]
+    assert [call.kwargs["status"] for call in writes.call_args_list] == ["active"] * 10 + ["completed"]
+
+
+def test_restart_recovers_only_the_missing_followup_receipt_before_one_delivery():
+    store, timeline = store_with_timeline()
+    goal = replace(spec(), followup_instruction="Controleer het resultaat")
+    first = GoalArtifact("first", "Concept", "text/plain", NOW)
+    final = GoalArtifact("final", "Gecontroleerd", "text/plain", NOW)
+    store.admit(goal)
+    store.schedule_wake(goal)
+    store.record_wake(goal, GoalEvidence("goal-test", "release-1", {"ready": "yes"}, NOW, "1"))
+    store.prepare_effect(goal, goal.primary_instruction)
+    store.record_effect(goal, first)
+    store.prepare_followup(goal)
+    store.reserve_effect_dispatch(goal, followup=True)
+
+    evidence, work, delivery = AsyncMock(), AsyncMock(), AsyncMock()
+    work.readback.return_value = final
+    delivery.readback.return_value = None
+    delivery.deliver.return_value = ("accepted", None)
+    worker = DurableGoalWorker(store, evidence, work, delivery)
+    with patch.object(timeline, "create_thread", side_effect=CheckpointConflict):
+        state = asyncio.run(worker.on_wake(goal))
+        assert asyncio.run(worker.on_wake(goal)) == state
+    assert state.status == "completed" and state.artifact == final
+    assert state.effect_dispatch_reservations == 1
+    evidence.read.assert_not_awaited()
+    work.readback.assert_awaited_once_with(
+        goal=goal, idempotency_key=worker.followup_idempotency_key(goal, first),
+    )
+    work.execute.assert_not_awaited()
+    delivery.deliver.assert_awaited_once_with(
+        recipient=goal.delivery_recipient, content=final.content, content_sha256=final.content_sha256,
+        idempotency_key=worker.delivery_idempotency_key(goal, final),
+    )
 
 
 def test_waiting_batches_verified_sources_in_order_and_rejects_cross_owner_history():

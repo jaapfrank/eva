@@ -292,7 +292,7 @@ def test_one_wall_reader_checks_each_script_and_rejects_old_turns(monkeypatch, c
 
     from eva.voice_service import display_reader
 
-    scripts = ["De lamp staat aan.", "De lamp staat uit."]
+    scripts = ["De lamp staat aan.", 'De lamp "Entrée" staat uit.']
     monkeypatch.setattr(sys, "stdin", StringIO("".join(json.dumps(s) + "\n" for s in scripts)))
     messages = asyncio.Queue()
     messages.put_nowait(json.dumps({"type": "session.started"}))
@@ -300,9 +300,11 @@ def test_one_wall_reader_checks_each_script_and_rejects_old_turns(monkeypatch, c
 
     def send(raw):
         event = json.loads(raw)
-        if event["channel"] != "speakable":
-            return
-        text = event["content"][0]["text"]
+        assert event["type"] == "session.context.append" and event["channel"] == "speakable"
+        assert len(event["content"]) == 1
+        prefix, literal = event["content"][0]["text"].split(": ", 1)
+        assert prefix == "Spreek exact uit"
+        text = json.loads(literal)
         sent.append(text)
         turn_id = f"answer-{len(sent)}"
         if stale and len(sent) == 2:

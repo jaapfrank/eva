@@ -257,3 +257,83 @@ def test_climate_write_and_independent_readback_units(home, monkeypatch, source,
     if status == "verified":
         celsius = (value - 32) / 1.8 if readback.get("temperature_unit") == "°F" else value
         assert float(output["climate"]["target_temperature_c"]) == pytest.approx(celsius, abs=0.0001)
+
+
+@pytest.mark.parametrize("channel", ["dashboard:fixture", "voice:room:owner"])
+def test_room_followup_fences_new_measurement_and_never_reuses_previous_value(home, channel):
+    from eva.application.conversation import RecentConversationMessage
+    from tests.model.test_completed_spoken_knowledge import LABEL
+
+    runtime, _, _, socket = home
+    label = LABEL if channel.startswith("voice:") else ""
+    first = "Hoe warm is het in het atelier?"
+    request = turn(label + first, channel=channel)
+    answer = room_answer(runtime, request, first, ())
+    assert answer == "Daar is het nu 20,5 graden."
+    at, key = request.occurred_at, "a" * 64
+    recent = (
+        RecentConversationMessage("Gebruiker", request.text, at, source_turn_sha256=key),
+        RecentConversationMessage("Eva", answer, at, "completed" if label else None, key, local_answer=True),
+    )
+    words = "Wat is daar nu de temperatuur?"
+    followup = replace(request, message_id="next", text=label + words, occurred_at="2026-03-15T10:00:02Z")
+    socket.delta({"c": {"sensor.t": {"+": {"s": "19"}}}})
+    assert room_answer(runtime, followup, words, recent) == "Daar is het nu 19 graden."
+    guest = turn(words, channel="household:guest:1", who="guest-room-visitor")
+    assert room_answer(runtime, guest, words, recent) is None
+    if label:
+        changed = replace(followup, text=followup.text.replace("Fictief", "Andere"))
+        assert room_answer(runtime, changed, words, recent) is None
+    socket.delta({"r": ["sensor.t"]})
+    assert room_answer(runtime, followup, words, recent) is None
+
+
+def test_fallback_thermostat_requires_unique_binding_and_never_admits_sensors(home):
+    from types import SimpleNamespace
+
+    runtime, provider, _, _ = home
+    request = turn("Hoe warm is het op de werkplek?")
+    sensor = {"entity_id": "sensor.t", "area_id": "a", "state": "22", "attributes": {
+        "device_class": "temperature", "unit_of_measurement": "°C", "friendly_name": "Temperatuur"}}
+    rows = [sensor]
+    data = {"areas": [{"area_id": "a", "name": "Atelier"}], "entities": rows,
+            "_search_aliases": {"areas": {"a": ["Werkplek"]}}}
+    provider._device_context = SimpleNamespace(inventory=lambda: data)
+    assert room_answer(runtime, request, request.text) is None
+    rows.append({"entity_id": "climate.zone", "area_id": "a", "state": "heat",
+                 "attributes": {"current_temperature": 18}})
+    assert room_answer(runtime, request, request.text) == "Daar is het nu 18 graden."
+    rows.append(dict(rows[-1]))
+    assert room_answer(runtime, request, request.text) is None
+    rows.pop()
+    data["_search_aliases"]["areas"].clear()
+    assert room_answer(runtime, request, request.text) is None
+
+
+@pytest.mark.parametrize("units, expected", [
+    ({}, 50),
+    ({"temperature_unit": "°F"}, 10),
+    ({"temperature_unit": "°F", "unit_of_measurement": "°F"}, 10),
+    ({"temperature_unit": "°F", "unit_of_measurement": "°C"}, None),
+    ({"temperature_unit": "°F", "unit_of_measurement": None}, None),
+    ({"temperature_unit": "K"}, None),
+    ({"temperature_unit": None}, None),
+    ({"temperature_unit": {"private": "omit"}}, None),
+    ({"unit_of_measurement": None}, None),
+])
+def test_inventory_thermostat_preserves_declared_units_before_fallback(units, expected):
+    from eva.adapters.local_tokenizer import native_text
+    from eva.bootstrap.room_facts import _thermostat
+
+    data = native_text().ha_inventory(
+        [{"area_id": "a", "name": "Atelier"}], [],
+        [{"entity_id": "climate.zone", "area_id": "a"}],
+        [{"entity_id": "climate.zone", "state": "heat", "attributes": {
+            "current_temperature": 50, "current_humidity": 47, **units}}],
+        "2026-03-15T10:00:00Z",
+    )
+    attrs = data["entities"][0]["attributes"]
+    for key, value in units.items():
+        assert attrs[key] == (value if isinstance(value, str) else None)
+    assert _thermostat(None, "atelier", False, lambda: data) == expected
+    assert _thermostat(None, "atelier", True, lambda: data) == 47

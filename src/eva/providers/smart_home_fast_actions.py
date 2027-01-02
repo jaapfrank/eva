@@ -9,10 +9,9 @@ from __future__ import annotations
 
 from datetime import datetime
 import json
-import re
 import os
 from typing import TYPE_CHECKING, Any
-from urllib import error, parse
+from urllib import error
 from zoneinfo import ZoneInfo
 
 from eva.application.guest_conversation import guest_turn as guest_turn
@@ -173,12 +172,11 @@ class SmartHomeFastActions:
         try:
             ctx = HouseholdHeadSettings().build_turn_context(
                 principal_id=turn.principal_id, conversation_id=turn.conversation_id)
+        except (ConversationConflict, WorkInterrupted):
+            raise
         except (OSError, ValueError, RuntimeError):
             return ""
-        if (not ctx["allowed"] or not ctx["member_id"] or ctx["speaker_role"] not in ("gezinshoofd", "gezin")
-                or ctx["home_location"] or ctx["person_principal_id"] != turn.principal_id):
-            return ""
-        return zone_town(read())
+        return zone_town(read()) if native_text().ha_home_resident(ctx, turn.principal_id) else ""
 
     def active_context(self, turn: Any) -> tuple[str, ...]:
         town = self.resident_home_town(turn)
@@ -285,7 +283,8 @@ class SmartHomeFastActions:
                    else (domain,) if domain else tuple(_READABLE_DOMAINS))
         if entity_id is None:
             return self._catalog(domains[0] if len(domains) == 1 else domains)
-        exact = entity_id.partition(".")[0]
+        native = native_text()
+        exact = native.ha_source_domain(entity_id)
         read = getattr(self._device_context, "read_entity", None)
         if exact not in domains or is_forbidden_ha_domain(exact) or not callable(read):
             return None
@@ -295,10 +294,8 @@ class SmartHomeFastActions:
             raise
         except (OSError, RuntimeError, ValueError):
             return None
-        if (isinstance(row, dict) and row.get("entity_id") == entity_id
-                and isinstance(row.get("state"), str) and isinstance(row.get("attributes"), dict)):
-            return [row]
-        return None
+        current = native.ha_source_row(row, entity_id, live=True)
+        return [current] if current is not None else None
 
     def _fetch_states(self) -> list[dict[str, Any]]:
         rows = self._ha_request("GET", "/api/states")
@@ -307,13 +304,13 @@ class SmartHomeFastActions:
         return [r for r in rows if isinstance(r, dict) and isinstance(r.get("entity_id"), str)]
 
     def _fetch_entity_state(self, entity_id: str) -> dict[str, Any] | None:
-        domain, dot, obj = entity_id.partition(".")
-        if not dot or not domain or not obj or is_forbidden_ha_domain(domain):
+        native = native_text()
+        domain = native.ha_source_domain(entity_id)
+        if domain is None or is_forbidden_ha_domain(domain):
             return None
-        safe_id = f"{domain}.{re.sub(r'[^a-z0-9_]', '', obj.casefold())}"
         try:
-            res = self._ha_request("GET", f"/api/states/{parse.quote(safe_id, safe='._')}")
-            return res if isinstance(res, dict) else None
+            res = self._ha_request("GET", f"/api/states/{entity_id}")
+            return native.ha_source_row(res, entity_id)
         except (ConversationConflict, WorkInterrupted):
             raise
         except error.HTTPError as exc:

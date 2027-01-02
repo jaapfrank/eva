@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime
 import re
 
@@ -26,12 +27,22 @@ from eva.application.task_runtime import engine as task_engine
 from eva.contracts.canonical_json import canonical_sha256, is_lowercase_sha256
 
 
-_TERMINAL_EVENTS = {
-    "GOAL_CANCELLED",
-    "GOAL_COMPLETED",
-    "GOAL_DELIVERY_FAILED",
-    "GOAL_NEEDS_HELP",
-}
+@dataclass(frozen=True, slots=True)
+class _GoalJournal:
+    events: tuple[TimelineEvent, ...]
+    state: DurableGoalState
+    latest: dict[str, TimelineEvent]
+    terminal: TimelineEvent | None
+
+    def require_waiting(self) -> None:
+        if self.state.status != "waiting":
+            raise DurableGoalError("terminal durable goal cannot advance")
+
+    def artifact(self, *, first: bool = False) -> GoalArtifact:
+        value = self.state.first_artifact if first else self.state.artifact
+        if value is None:
+            raise DurableGoalError("durable goal artifact is missing")
+        return value
 
 
 class PostgresDurableGoalStore:
@@ -130,7 +141,7 @@ class PostgresDurableGoalStore:
         return task_engine().goal_state(self._timeline.events(self._thread_id(goal_id, owner_id)))
 
     def document_plan_binding(self, goal: DurableGoalSpec) -> tuple[str, str] | None:
-        return self._plan_binding(goal, self._events(goal))
+        return self._plan_binding(goal, self._journal(goal))
 
     @staticmethod
     def _plan_digest(value: object) -> str:
@@ -138,8 +149,8 @@ class PostgresDurableGoalStore:
             raise DurableGoalError("document plan digest is invalid")
         return value
 
-    def _plan_binding(self, goal, events):
-        event = self._last(events, "GOAL_DOCUMENT_PLAN_BOUND")
+    def _plan_binding(self, goal, journal: _GoalJournal):
+        event = journal.latest.get("GOAL_DOCUMENT_PLAN_BOUND")
         if event is None:
             return None
         data = self._data(event)
@@ -156,20 +167,20 @@ class PostgresDurableGoalStore:
         self._plan_digest(authority_configuration_sha256)
         if goal.followup_instruction is None:
             raise DurableGoalError("document plan requires a two-step goal")
-        events = self._events(goal)
-        existing = self._plan_binding(goal, events)
+        journal = self._journal(goal)
+        existing = self._plan_binding(goal, journal)
         if existing is not None:
             if existing != (plan_sha256, authority_configuration_sha256):
                 raise DurableGoalError("document plan binding differs")
             return "already_bound"
-        self._require_waiting(events)
-        if self._last(events, "GOAL_EFFECT_PREPARED") is not None:
+        journal.require_waiting()
+        if journal.latest.get("GOAL_EFFECT_PREPARED") is not None:
             raise DurableGoalError("document plan must precede effect preparation")
         self._append(
-            goal, events, event_type="GOAL_DOCUMENT_PLAN_BOUND", phase="goal_document_bound",
-            status="active", occurred_at=goal.created_at, suffix="document-plan-bound",
-            data={"goal_sha256": goal.sha256, "plan_sha256": plan_sha256,
-                  "authority_configuration_sha256": authority_configuration_sha256},
+            journal, "GOAL_DOCUMENT_PLAN_BOUND", goal.created_at,
+            {"goal_sha256": goal.sha256, "plan_sha256": plan_sha256,
+             "authority_configuration_sha256": authority_configuration_sha256},
+            phase="goal_document_bound", suffix="document-plan-bound",
         )
         return "bound"
 
@@ -204,14 +215,14 @@ class PostgresDurableGoalStore:
     ) -> str:
         if not error_text.strip():
             raise ValueError("durable goal worker error is empty")
-        events = self._events(goal)
-        self._require_waiting(events)
+        journal = self._journal(goal)
+        journal.require_waiting()
         thread_id = self._thread_id(goal.goal_id, goal.owner_id)
         # Recovery checks the current checkpoint against this observed revision.
         result = self._timeline.record_recovery_failure(
             thread_id=thread_id,
-            expected_revision=len(events),
-            checkpoint_id=f"checkpoint:{thread_id}:recovery-{len(events) + 1}",
+            expected_revision=len(journal.events),
+            checkpoint_id=f"checkpoint:{thread_id}:recovery-{len(journal.events) + 1}",
             operation_id=goal.goal_id,
             error_text=error_text[:1000],
             occurred_at=at,
@@ -227,40 +238,37 @@ class PostgresDurableGoalStore:
         return "retryable_failure"
 
     def schedule_wake(self, goal: DurableGoalSpec) -> str:
-        events = self._events(goal)
+        journal = self._journal(goal)
         data = {
             "goal_sha256": goal.sha256,
             "wake": goal.wake.to_payload(),
         }
-        if self._recorded(events, "GOAL_WAKE_SCHEDULED", data, "durable wake condition differs"):
+        if self._recorded(journal, "GOAL_WAKE_SCHEDULED", data, "durable wake condition differs"):
             return "already_scheduled"
-        self._require_waiting(events)
         self._append(
-            goal, events,
-            event_type="GOAL_WAKE_SCHEDULED",
-            phase="goal_waiting",
-            status="active",
-            occurred_at=goal.created_at,
-            suffix="wake-scheduled",
-            data=data,
+            journal, "GOAL_WAKE_SCHEDULED", goal.created_at, data,
+            phase="goal_waiting", suffix="wake-scheduled",
         )
         return "scheduled"
 
     def record_wake(self, goal: DurableGoalSpec, evidence: GoalEvidence) -> str:
-        events = self._events(goal)
-        if self._last(events, "GOAL_WAKE_SCHEDULED") is None:
+        journal = self._journal(goal)
+        if journal.latest.get("GOAL_WAKE_SCHEDULED") is None:
             raise DurableGoalError("durable wake was not scheduled")
-        self._require_waiting(events)
+        journal.require_waiting()
         digest = evidence.sha256
+        prepared = journal.latest.get("GOAL_EFFECT_PREPARED")
+        if prepared is not None and self._data(prepared).get("evidence_sha256") != digest:
+            raise DurableGoalError("durable goal evidence changed after preparation")
         data = {
-            "condition_matched": evidence.values.get(goal.wake.field) == goal.wake.expected_value,
+            "condition_matched": evidence.matches(goal.wake),
             "evidence": evidence.to_payload(),
             "evidence_sha256": digest,
             "goal_sha256": goal.sha256,
         }
         existing = [
             event
-            for event in events
+            for event in journal.events
             if event.event_type == "GOAL_EVIDENCE_READ"
             and self._data(event).get("evidence_sha256") == digest
         ]
@@ -268,163 +276,138 @@ class PostgresDurableGoalStore:
             if len(existing) != 1 or self._data(existing[0]) != data:
                 raise DurableGoalError("durable wake evidence differs")
             return "already_recorded"
+        if prepared is not None:
+            raise DurableGoalError("durable goal prepared evidence is missing")
         self._append(
-            goal, events,
-            event_type="GOAL_EVIDENCE_READ",
-            phase="goal_evidence_read",
-            status="active",
-            occurred_at=evidence.observed_at,
-            suffix=f"evidence-{digest[:16]}",
-            data=data,
+            journal, "GOAL_EVIDENCE_READ", evidence.observed_at, data, suffix=f"evidence-{digest[:16]}",
         )
         return "recorded"
 
     def record_pivot(self, goal: DurableGoalSpec, instruction: str) -> str:
         if instruction != goal.pivot_instruction:
             raise DurableGoalError("durable goal pivot is outside plan")
-        events = self._events(goal)
-        data = {
+        journal = self._journal(goal)
+        data: dict[str, object] = {
             "goal_sha256": goal.sha256,
             "selected_instruction": instruction,
         }
-        if self._recorded(events, "GOAL_PLAN_PIVOTED", data, "durable goal pivot differs"):
+        if self._recorded(journal, "GOAL_PLAN_PIVOTED", data, "durable goal pivot differs"):
             return "already_pivoted"
-        self._require_waiting(events)
-        evidence = self._required_evidence(events)
-        self._append(
-            goal, events,
-            event_type="GOAL_PLAN_PIVOTED",
-            phase="goal_pivoted",
-            status="active",
-            occurred_at=evidence.observed_at,
-            suffix="pivoted",
-            data=data,
-        )
+        journal.require_waiting()
+        if "GOAL_EFFECT_PREPARED" in journal.latest:
+            raise DurableGoalError("durable goal cannot pivot after preparation")
+        evidence = journal.state.bound_evidence()
+        self._append(journal, "GOAL_PLAN_PIVOTED", evidence.observed_at, data, phase="goal_pivoted")
         return "pivoted"
 
-    def prepare_effect(self, goal: DurableGoalSpec, instruction: str) -> str:
-        events = self._events(goal)
-        if self._last(events, "GOAL_EFFECT_COMPLETED") is not None:
+    def prepare_effect(
+        self, goal: DurableGoalSpec, instruction: str, *, evidence_sha256: str | None = None
+    ) -> str:
+        journal = self._journal(goal)
+        if journal.state.first_artifact is not None:
             return "already_completed"
-        evidence = self._required_matching_evidence(goal, events)
-        selected = self._selected_instruction(goal, events)
-        if instruction != selected:
+        evidence = journal.state.bound_evidence(evidence_sha256)
+        if not evidence.matches(goal.wake):
+            raise DurableGoalError("durable goal wake condition is not satisfied")
+        if instruction != journal.state.selected_instruction:
             raise DurableGoalError("durable goal selected instruction differs")
-        data = {
+        data: dict[str, object] = {
             "evidence_sha256": evidence.sha256,
             "goal_sha256": goal.sha256,
             "idempotency_key": DurableGoalWorker.effect_idempotency_key(goal),
-            "selected_instruction": selected,
+            "selected_instruction": instruction,
         }
-        if self._recorded(events, "GOAL_EFFECT_PREPARED", data, "durable goal effect preparation differs"):
+        if self._recorded(journal, "GOAL_EFFECT_PREPARED", data, "durable goal effect preparation differs"):
             return "already_prepared"
-        self._require_waiting(events)
-        self._append(
-            goal, events,
-            event_type="GOAL_EFFECT_PREPARED",
-            phase="goal_effect_prepared",
-            status="active",
-            occurred_at=evidence.observed_at,
-            suffix="effect-prepared",
-            data=data,
-        )
+        self._append(journal, "GOAL_EFFECT_PREPARED", evidence.observed_at, data)
         return "prepared"
 
     def record_effect(self, goal: DurableGoalSpec, artifact: GoalArtifact) -> str:
         return self._record_artifact(goal, artifact, followup=False)
 
     def _record_artifact(self, goal: DurableGoalSpec, artifact: GoalArtifact, *, followup: bool) -> str:
-        events = self._events(goal)
+        journal = self._journal(goal)
         step = "followup" if followup else "effect"
         completed = f"GOAL_{step.upper()}_COMPLETED"
         data = {"artifact": artifact.to_payload(), "artifact_sha256": artifact.content_sha256,
                 "goal_sha256": goal.sha256}
         mismatch = "durable goal followup artifact differs" if followup else "durable goal artifact differs"
-        if self._recorded(events, completed, data, mismatch):
+        if self._recorded(journal, completed, data, mismatch):
             return "already_recorded"
         # Preserve the order of the two contracts' terminal and preparation checks.
         if followup:
-            self._require_waiting(events)
-        if self._last(events, f"GOAL_{step.upper()}_PREPARED") is None:
+            journal.require_waiting()
+        if journal.latest.get(f"GOAL_{step.upper()}_PREPARED") is None:
             raise DurableGoalError(f"durable goal {step} was not prepared")
-        if not followup:
-            self._require_waiting(events)
-        self._append(
-            goal, events, event_type=completed, phase=f"goal_{step}_completed",
-            status="active", occurred_at=artifact.created_at, suffix=f"{step}-completed", data=data,
-        )
+        self._append(journal, completed, artifact.created_at, data)
         return "recorded"
 
-    def prepare_followup(self, goal: DurableGoalSpec) -> str:
-        events = self._events(goal)
-        self._require_waiting(events)
+    def prepare_followup(
+        self, goal: DurableGoalSpec, *, evidence_sha256: str | None = None
+    ) -> str:
+        journal = self._journal(goal)
+        journal.require_waiting()
         if goal.followup_instruction is None:
             raise DurableGoalError("durable goal has no followup")
-        previous = self._required_artifact(events)
-        data = {
+        previous = journal.artifact(first=True)
+        evidence = journal.state.bound_evidence(evidence_sha256)
+        prepared = journal.latest.get("GOAL_EFFECT_PREPARED")
+        if prepared is None or self._data(prepared).get("evidence_sha256") != evidence.sha256:
+            raise DurableGoalError("durable goal evidence changed after preparation")
+        data: dict[str, object] = {
             "goal_sha256": goal.sha256,
             "previous_artifact_sha256": canonical_sha256(previous.to_payload()),
             "selected_instruction": goal.followup_instruction,
             "idempotency_key": DurableGoalWorker.followup_idempotency_key(goal, previous),
         }
-        if self._recorded(events, "GOAL_FOLLOWUP_PREPARED", data, "durable goal followup preparation differs"):
+        if self._recorded(journal, "GOAL_FOLLOWUP_PREPARED", data, "durable goal followup preparation differs"):
             return "already_prepared"
-        self._append(
-            goal, events, event_type="GOAL_FOLLOWUP_PREPARED", phase="goal_followup_prepared",
-            status="active", occurred_at=previous.created_at,
-            suffix="followup-prepared", data=data,
-        )
+        self._append(journal, "GOAL_FOLLOWUP_PREPARED", previous.created_at, data)
         return "prepared"
 
     def reserve_effect_dispatch(self, goal: DurableGoalSpec, *, followup: bool) -> str:
-        events = self._events(goal)
-        self._require_waiting(events)
+        journal = self._journal(goal)
+        journal.require_waiting()
         if goal.followup_instruction is None:
             raise DurableGoalError("dispatch accounting requires a two-step goal")
         prepared_type = "GOAL_FOLLOWUP_PREPARED" if followup else "GOAL_EFFECT_PREPARED"
-        completed_type = "GOAL_FOLLOWUP_COMPLETED" if followup else "GOAL_EFFECT_COMPLETED"
-        prepared = self._last(events, prepared_type)
-        if prepared is None or self._last(events, completed_type) is not None:
+        completed = journal.state.artifact if followup else journal.state.first_artifact
+        prepared = journal.latest.get(prepared_type)
+        if prepared is None or completed is not None:
             raise DurableGoalError("durable goal dispatch is outside prepared step")
-        number = 1 + sum(e.event_type == "GOAL_EFFECT_DISPATCH_RESERVED" for e in events)
+        number = 1 + journal.state.effect_dispatch_reservations
         self._append(
-            goal, events, event_type="GOAL_EFFECT_DISPATCH_RESERVED", phase="goal_effect_dispatch",
-            status="active", occurred_at=datetime.now(tz=goal.created_at.tzinfo).replace(microsecond=0),
-            suffix=f"dispatch-{number}", data={
-                "goal_sha256": goal.sha256, "step": 2 if followup else 1,
-                "idempotency_key": self._data(prepared)["idempotency_key"],
-            },
+            journal, "GOAL_EFFECT_DISPATCH_RESERVED",
+            datetime.now(tz=goal.created_at.tzinfo).replace(microsecond=0),
+            {"goal_sha256": goal.sha256, "step": 2 if followup else 1,
+             "idempotency_key": self._data(prepared)["idempotency_key"]},
+            phase="goal_effect_dispatch", suffix=f"dispatch-{number}",
         )
         return "reserved"
 
     def record_followup(self, goal: DurableGoalSpec, artifact: GoalArtifact) -> str:
         return self._record_artifact(goal, artifact, followup=True)
 
-    def prepare_delivery(self, goal: DurableGoalSpec, artifact: GoalArtifact) -> str:
-        events = self._events(goal)
-        if self._last(events, "GOAL_COMPLETED") is not None:
-            return "already_completed"
-        durable = self._required_artifact(events, followup=goal.followup_instruction is not None)
-        if durable != artifact:
-            raise DurableGoalError("durable goal delivery artifact differs")
-        data = {
+    @staticmethod
+    def _delivery_preparation(goal: DurableGoalSpec, artifact: GoalArtifact) -> dict[str, object]:
+        return {
             "artifact_sha256": artifact.content_sha256,
             "goal_sha256": goal.sha256,
             "idempotency_key": DurableGoalWorker.delivery_idempotency_key(goal, artifact),
             "recipient": goal.delivery_recipient,
         }
-        if self._recorded(events, "GOAL_DELIVERY_PREPARED", data, "durable goal delivery preparation differs"):
+
+    def prepare_delivery(self, goal: DurableGoalSpec, artifact: GoalArtifact) -> str:
+        journal = self._journal(goal)
+        if journal.state.status == "completed":
+            return "already_completed"
+        durable = journal.artifact()
+        if durable != artifact:
+            raise DurableGoalError("durable goal delivery artifact differs")
+        data = self._delivery_preparation(goal, artifact)
+        if self._recorded(journal, "GOAL_DELIVERY_PREPARED", data, "durable goal delivery preparation differs"):
             return "already_prepared"
-        self._require_waiting(events)
-        self._append(
-            goal, events,
-            event_type="GOAL_DELIVERY_PREPARED",
-            phase="goal_delivery_prepared",
-            status="active",
-            occurred_at=artifact.created_at,
-            suffix="delivery-prepared",
-            data=data,
-        )
+        self._append(journal, "GOAL_DELIVERY_PREPARED", artifact.created_at, data)
         return "prepared"
 
     def record_delivery(
@@ -440,11 +423,13 @@ class PostgresDurableGoalStore:
             status == "rejected" and (not reason or len(reason) > 240)
         ):
             raise DurableGoalError("durable goal delivery reason is invalid")
-        events = self._events(goal)
-        durable = self._required_artifact(events, followup=goal.followup_instruction is not None)
-        if durable != artifact or self._last(events, "GOAL_DELIVERY_PREPARED") is None:
+        journal = self._journal(goal)
+        durable = journal.artifact()
+        if durable != artifact or not self._recorded(
+            journal, "GOAL_DELIVERY_PREPARED", self._delivery_preparation(goal, artifact),
+            "durable goal delivery preparation differs",
+        ):
             raise DurableGoalError("durable goal delivery was not prepared")
-        terminal = self._terminal(events)
         data = {
             "artifact_sha256": artifact.content_sha256,
             "goal_sha256": goal.sha256,
@@ -452,21 +437,12 @@ class PostgresDurableGoalStore:
             "recipient": goal.delivery_recipient,
             "status": status,
         }
-        expected_type = "GOAL_COMPLETED" if status == "accepted" else (
-            "GOAL_DELIVERY_FAILED"
-        )
-        if terminal is not None:
-            if terminal.event_type != expected_type or self._data(terminal) != data:
-                raise DurableGoalError("durable goal terminal state differs")
+        expected_type = "GOAL_COMPLETED" if status == "accepted" else "GOAL_DELIVERY_FAILED"
+        if self._recorded(journal, expected_type, data, "durable goal terminal state differs", terminal=True):
             return "already_recorded"
         self._append(
-            goal, events,
-            event_type=expected_type,
-            phase="goal_completed" if status == "accepted" else "goal_delivery_failed",
-            status="completed" if status == "accepted" else "failed",
-            occurred_at=datetime.now(tz=artifact.created_at.tzinfo).replace(microsecond=0),
-            suffix="completed" if status == "accepted" else "delivery-failed",
-            data=data,
+            journal, expected_type, datetime.now(tz=artifact.created_at.tzinfo).replace(microsecond=0),
+            data, status="completed" if status == "accepted" else "failed",
         )
         return "recorded"
 
@@ -475,31 +451,15 @@ class PostgresDurableGoalStore:
     ) -> str:
         if not reason.strip() or len(reason) > 240:
             raise ValueError("durable goal cancellation reason is invalid")
-        events = self._timeline.events(self._thread_id(goal_id, owner_id))
-        state = task_engine().goal_state(events)
-        if state is None:
-            raise DurableGoalError("durable goal does not exist")
-        if state.spec.goal_id != goal_id or state.spec.owner_id != owner_id:
-            raise DurableGoalError("durable goal does not match admission")
-        terminal = self._terminal(events)
-        data = {"goal_sha256": state.spec.sha256, "reason": reason}
-        if terminal is not None:
-            if terminal.event_type == "GOAL_CANCELLED" and self._data(terminal) == data:
-                return "already_cancelled"
-            raise DurableGoalError("terminal durable goal cannot be cancelled")
-        if state.spec.followup_instruction is None and (
-            self._last(events, "GOAL_EFFECT_COMPLETED") is not None
-        ):
+        journal = self._read(goal_id, owner_id)
+        state = journal.state
+        data: dict[str, object] = {"goal_sha256": state.spec.sha256, "reason": reason}
+        if self._recorded(journal, "GOAL_CANCELLED", data,
+                          "terminal durable goal cannot be cancelled", terminal=True):
+            return "already_cancelled"
+        if state.spec.followup_instruction is None and state.first_artifact is not None:
             raise DurableGoalError("completed goal effect cannot be cancelled")
-        self._append(
-            state.spec, events,
-            event_type="GOAL_CANCELLED",
-            phase="goal_cancelled",
-            status="completed",
-            occurred_at=at,
-            suffix="cancelled",
-            data=data,
-        )
+        self._append(journal, "GOAL_CANCELLED", at, data, status="completed")
         return "cancelled"
 
     def mark_needs_help(
@@ -507,53 +467,58 @@ class PostgresDurableGoalStore:
     ) -> str:
         if not reason.strip() or len(reason) > 600:
             raise ValueError("durable goal blocker reason is invalid")
-        events = self._events(goal)
-        terminal = self._terminal(events)
+        journal = self._journal(goal)
         data = {
             "blocker_owner": f"{goal.wake.provider}:{goal.wake.resource}",
             "goal_sha256": goal.sha256,
             "reason": reason,
             "wake": goal.wake.to_payload(),
         }
-        if terminal is not None:
-            if terminal.event_type == "GOAL_NEEDS_HELP" and self._data(terminal) == data:
-                return "already_needs_help"
-            raise DurableGoalError("durable goal already reached a terminal state")
-        self._append(
-            goal, events,
-            event_type="GOAL_NEEDS_HELP",
-            phase="goal_needs_help",
-            status="needs_help",
-            occurred_at=at,
-            suffix="needs-help",
-            data=data,
-        )
+        if self._recorded(journal, "GOAL_NEEDS_HELP", data,
+                          "durable goal already reached a terminal state", terminal=True):
+            return "already_needs_help"
+        self._append(journal, "GOAL_NEEDS_HELP", at, data, status="needs_help")
         return "needs_help"
 
-    def _events(self, goal: DurableGoalSpec) -> tuple[TimelineEvent, ...]:
-        events = self._timeline.events(self._thread_id(goal.goal_id, goal.owner_id))
-        if not events or DurableGoalSpec.from_payload(self._data(events[0])) != goal:
+    def _read(self, goal_id: str, owner_id: str) -> _GoalJournal:
+        events = self._timeline.events(self._thread_id(goal_id, owner_id))
+        if not events:
+            raise DurableGoalError("durable goal does not exist")
+        journal = _GoalJournal(events, *task_engine().goal_journal(events))
+        if journal.state.spec.goal_id != goal_id or journal.state.spec.owner_id != owner_id:
             raise DurableGoalError("durable goal does not match admission")
-        return events
+        return journal
+
+    def _journal(self, goal: DurableGoalSpec) -> _GoalJournal:
+        journal = self._read(goal.goal_id, goal.owner_id)
+        if journal.state.spec != goal:
+            raise DurableGoalError("durable goal does not match admission")
+        return journal
+
+    def _events(self, goal: DurableGoalSpec) -> tuple[TimelineEvent, ...]:
+        """Document completion checks the original events, including duplicates."""
+        return self._journal(goal).events
 
     def _append(
         self,
-        goal: DurableGoalSpec,
-        events: tuple[TimelineEvent, ...],
-        *,
+        journal: _GoalJournal,
         event_type: str,
-        phase: str,
-        status: str,
         occurred_at: datetime,
-        suffix: str,
         data: dict[str, object],
+        *,
+        phase: str | None = None,
+        suffix: str | None = None,
+        status: str = "active",
     ) -> None:
+        journal.require_waiting()
+        goal = journal.state.spec
+        phase = phase or event_type.lower()
+        suffix = suffix or phase.removeprefix("goal_").replace("_", "-")
         thread_id = self._thread_id(goal.goal_id, goal.owner_id)
         # Compare the live cursor to the exact history used by the decision.
         # Reading a newer history here could let a stale worker adopt its revision.
         state = self._timeline.load(thread_id)
-        self._require_waiting(events)
-        if state.revision != len(events):
+        if state.revision != len(journal.events):
             raise DurableGoalError("durable goal update raced another worker")
         try:
             self._timeline.transition(
@@ -578,66 +543,16 @@ class PostgresDurableGoalStore:
             raise DurableGoalError("durable goal event data is malformed")
         return data
 
-    @staticmethod
-    def _last(
-        events: tuple[TimelineEvent, ...], event_type: str
-    ) -> TimelineEvent | None:
-        return next(
-            (event for event in reversed(events) if event.event_type == event_type),
-            None,
-        )
-
-    def _recorded(self, events, event_type, data, mismatch: str) -> bool:
-        previous = self._last(events, event_type)
+    def _recorded(
+        self, journal: _GoalJournal, event_type: str, data: dict[str, object], mismatch: str,
+        *, terminal: bool = False,
+    ) -> bool:
+        previous = journal.terminal if terminal else journal.latest.get(event_type)
         if previous is None:
             return False
-        if self._data(previous) != data:
+        if previous.event_type != event_type or self._data(previous) != data:
             raise DurableGoalError(mismatch)
         return True
-
-    @staticmethod
-    def _terminal(events: tuple[TimelineEvent, ...]) -> TimelineEvent | None:
-        return next((event for event in events if event.event_type in _TERMINAL_EVENTS), None)
-
-    def _require_waiting(self, events: tuple[TimelineEvent, ...]) -> None:
-        if self._terminal(events) is not None:
-            raise DurableGoalError("terminal durable goal cannot advance")
-
-    def _required_evidence(
-        self, events: tuple[TimelineEvent, ...]
-    ) -> GoalEvidence:
-        event = self._last(events, "GOAL_EVIDENCE_READ")
-        if event is None:
-            raise DurableGoalError("durable goal evidence is missing")
-        return GoalEvidence.from_payload(self._data(event).get("evidence"))
-
-    def _required_matching_evidence(
-        self, goal: DurableGoalSpec, events: tuple[TimelineEvent, ...]
-    ) -> GoalEvidence:
-        evidence = self._required_evidence(events)
-        if evidence.values.get(goal.wake.field) != goal.wake.expected_value:
-            raise DurableGoalError("durable goal wake condition is not satisfied")
-        return evidence
-
-    def _selected_instruction(
-        self, goal: DurableGoalSpec, events: tuple[TimelineEvent, ...]
-    ) -> str:
-        pivot = self._last(events, "GOAL_PLAN_PIVOTED")
-        if pivot is None:
-            return goal.primary_instruction
-        value = self._data(pivot).get("selected_instruction")
-        if value != goal.pivot_instruction:
-            raise DurableGoalError("durable goal pivot differs")
-        return str(value)
-
-    def _required_artifact(
-        self, events: tuple[TimelineEvent, ...], *, followup: bool = False
-    ) -> GoalArtifact:
-        event = self._last(events, "GOAL_FOLLOWUP_COMPLETED" if followup
-                           else "GOAL_EFFECT_COMPLETED")
-        if event is None:
-            raise DurableGoalError("durable goal artifact is missing")
-        return GoalArtifact.from_payload(self._data(event).get("artifact"))
 
 
 __all__ = ["PostgresDurableGoalStore"]

@@ -11,6 +11,7 @@ import json
 import re
 import time
 from typing import Any
+from eva.adapters.local_tokenizer import native_text
 from eva.application.task_runtime import engine
 
 from eva.adapters.connectors.home_assistant_rooms import ha_http_request
@@ -23,16 +24,19 @@ def read_ha_entity_state(
     timeout: float = 2.0, max_bytes: int = 16 * 1024,
 ) -> dict[str, Any] | None:
     """Read only the exact nominated Home Assistant entity."""
-    if not re.fullmatch(r"[a-z0-9_]+\.[a-z0-9_]+", entity_id):
+    native = native_text()
+    if native.ha_source_domain(entity_id) is None:
         return None
+    check_cancellation()
     try:
         status, _, value = ha_http_request(
             base_url, token, "GET", f"/api/states/{entity_id}", timeout=timeout, max_bytes=max_bytes,
         )
         state = json.loads(value) if status == 200 else None
     except (OSError, ValueError):
-        return None
-    return state if isinstance(state, dict) and state.get("entity_id") == entity_id else None
+        state = None
+    check_cancellation()
+    return native.ha_source_row(state, entity_id)
 
 
 def ha_entity_is_readable(base_url: str, token: str, entity_id: str) -> bool:

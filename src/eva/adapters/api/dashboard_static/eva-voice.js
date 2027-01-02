@@ -126,12 +126,9 @@
         this.stop();
       },
       speaker(stream,signal) { return wallSpeaker(call?.ctx,stream,signal,call?.aec?.tap,call); },
-      open(onError, wakeClient) {
+      async open(onError, wakeClient) {
         const identification=new AbortController();
-        // One clock at device rate for playback and the RTP sender. The
-        // microphone buffers and the speaker check remain 16 kHz PCM.
-        const ctx=new AudioContext({latencyHint:'interactive'});
-        const dest=ctx.createMediaStreamDestination();
+        let ctx, dest;
         const queue=[];
         let live=false, monitor, timer, samples=0, next=0, ended=false, prev=0, hp=0;
         let quietSamples=0, spoke=false, lastVoice, lag;
@@ -203,7 +200,7 @@
           timeout=setTimeout(fail,4000);
         }
         call={
-          ctx, fail:onError, get lastVoice(){return lastVoice;}, get lag(){return lag;},
+          get ctx(){return ctx;}, fail:onError, get lastVoice(){return lastVoice;}, get lag(){return lag;},
           push(pcm) {
             deadline();
             if (call.aec) call.aec.push(pcm);
@@ -228,13 +225,24 @@
           },
           close() {
             identification.abort(); call?.aec?.close(); ended=true; queue.length=0; clearTimeout(timer);
-            dest.stream.getTracks().forEach(track=>track.stop());
-            ctx.close().catch(()=>{});
+            dest?.stream.getTracks().forEach(track=>track.stop());
+            ctx?.close().catch(()=>{});
           }
         };
         armed=null; change('talk'); deadline();
-        ctx.resume().catch(()=>{if (!ended) fail();});
-        return {stream:dest.stream,ctx,
+        // Dispatch the activated tap before opening the device clock or ICE.
+        // Android already captures on a wake. Both use the same startup queue.
+        if (!wakeClient) await new Promise(resolve=>setTimeout(resolve,0));
+        if (ended) return null;
+        try {
+          ctx=new AudioContext({latencyHint:'interactive'});
+          dest=ctx.createMediaStreamDestination();
+          ctx.resume().catch(()=>{if (!ended) fail();});
+        } catch (error) {
+          this.finish();
+          throw error;
+        }
+        return {stream:dest.stream,ctx, get closed(){return ended;},
           enableAec(stats){ call.aec=nativeAec(ctx,call.enqueue,onError,stats); return call.aec.loaded; },
           observe(mon) {
             if (ended || live || monitor) return;
@@ -3308,7 +3316,9 @@
         if (closed || !(started || opening) || busy || playing || rendering) return;
         const d=localDraft();
         if (taskCapture && !window.evaWallPrivate && !question?.output && !question?.visual) previewTask(d);
-        if (!started || d.warmed) return;
+        // The admitted task packet already prepares this reader on the server.
+        // Keep the separate warmup for calls without a usable local preview.
+        if (!started || d.warmed || (d.task && !d.task.failed)) return;
         d.warmed=true;
         // No samples or words cross this boundary. The reader waits locally
         // for the handoff, even on a false start or a direct model reply.

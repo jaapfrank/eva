@@ -1,11 +1,12 @@
 """Resolve only the configured household zone against public offline place boundaries."""
-from collections.abc import Mapping
 from contextlib import closing
 from functools import lru_cache
 from pathlib import Path
 import zlib
 
 from eva.adapters.local_tokenizer import native_text
+from eva.application.cancellation import WorkInterrupted
+from eva.application.conversation import ConversationConflict
 from eva.data_paths import runtime_data_dir
 
 
@@ -28,24 +29,14 @@ def _town(path: Path, version: tuple[int, int], lat: float, lon: float) -> str:
 
 
 def home_point(row) -> tuple[float, float] | None:
-    if not isinstance(row, Mapping) or row.get("entity_id") != "zone.home":
-        return None
-    state, attrs = row.get("state"), row.get("attributes")
-    if (not isinstance(state, str) or state.strip().casefold() in {"", "unknown", "unavailable"}
-            or not isinstance(attrs, Mapping)):
-        return None
-    lat, lon = attrs.get("latitude"), attrs.get("longitude")
-    if (not isinstance(lat, (float, int)) or isinstance(lat, bool) or not -90 <= lat <= 90
-            or not isinstance(lon, (float, int)) or isinstance(lon, bool) or not -180 <= lon <= 180):
-        return None
-    return lat, lon
+    return native_text().ha_home_point(row)
 
 
 def zone_town(row) -> str:
-    point = home_point(row)
-    if point is None:
-        return ""
     try:
+        point = home_point(row)
+        if point is None:
+            return ""
         path = runtime_data_dir() / "geo" / "towns.sqlite"
         info = path.stat()
         return _town(path, (info.st_ino, info.st_mtime_ns), *point)
@@ -61,6 +52,8 @@ def configured_home_town(root: Path) -> str:
         url, token = resolve_runtime_ha_credentials(root)
         if url and token:
             return zone_town(read_ha_entity_state(url, token, "zone.home", max_bytes=65536))
+    except (ConversationConflict, WorkInterrupted):
+        raise
     except (OSError, ValueError, RuntimeError):
         pass
     return ""

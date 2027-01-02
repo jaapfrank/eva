@@ -208,6 +208,11 @@ class GoalEvidence:
             raise ValueError("goal evidence revision is invalid")
         _utc_whole(self.observed_at, "goal evidence time")
 
+    def matches(self, condition: GoalWakeCondition) -> bool:
+        if self.provider != condition.provider or self.resource != condition.resource:
+            raise DurableGoalError("goal evidence crossed its wake scope")
+        return self.values.get(condition.field) == condition.expected_value
+
     @property
     def sha256(self) -> str:
         return canonical_sha256(self.to_payload())
@@ -318,6 +323,13 @@ class DurableGoalState:
     first_artifact: GoalArtifact | None = None
     effect_dispatch_reservations: int = 0
 
+    def bound_evidence(self, expected_sha256: str | None = None) -> GoalEvidence:
+        if self.evidence is None:
+            raise DurableGoalError("durable goal evidence is missing")
+        if expected_sha256 is not None and self.evidence.sha256 != expected_sha256:
+            raise DurableGoalError("durable goal evidence changed")
+        return self.evidence
+
     @property
     def completed_steps(self) -> int:
         if self.spec.followup_instruction is None:
@@ -366,9 +378,11 @@ class DurableGoalStorePort(Protocol):
     def schedule_wake(self, goal: DurableGoalSpec) -> str: ...
     def record_wake(self, goal: DurableGoalSpec, evidence: GoalEvidence) -> str: ...
     def record_pivot(self, goal: DurableGoalSpec, instruction: str) -> str: ...
-    def prepare_effect(self, goal: DurableGoalSpec, instruction: str) -> str: ...
+    def prepare_effect(
+        self, goal: DurableGoalSpec, instruction: str, *, evidence_sha256: str
+    ) -> str: ...
     def record_effect(self, goal: DurableGoalSpec, artifact: GoalArtifact) -> str: ...
-    def prepare_followup(self, goal: DurableGoalSpec) -> str: ...
+    def prepare_followup(self, goal: DurableGoalSpec, *, evidence_sha256: str) -> str: ...
     def record_followup(self, goal: DurableGoalSpec, artifact: GoalArtifact) -> str: ...
     def reserve_effect_dispatch(self, goal: DurableGoalSpec, *, followup: bool) -> str: ...
     def prepare_delivery(self, goal: DurableGoalSpec, artifact: GoalArtifact) -> str: ...
@@ -405,29 +419,23 @@ class DurableGoalWorker:
             return state
         self._store.schedule_wake(goal)
         evidence = state.evidence
-        if evidence is None or (
-            evidence.values.get(goal.wake.field) != goal.wake.expected_value
-        ):
+        if evidence is None or not evidence.matches(goal.wake):
             evidence = await self._evidence.read(goal.wake)
-            if (
-                evidence.provider != goal.wake.provider
-                or evidence.resource != goal.wake.resource
-            ):
-                raise DurableGoalError("goal evidence crossed its wake scope")
+            matched = evidence.matches(goal.wake)
             if state.evidence is None or (
                 state.evidence.provider_revision != evidence.provider_revision
                 or state.evidence.values != evidence.values
             ):
                 self._store.record_wake(goal, evidence)
-        if evidence.values.get(goal.wake.field) != goal.wake.expected_value:
-            if evidence.observed_at >= goal.wake.deadline:
-                self._store.mark_needs_help(
-                    goal,
-                    f"{goal.wake.provider}:{goal.wake.resource} did not reach "
-                    f"{goal.wake.field}={goal.wake.expected_value}",
-                    evidence.observed_at,
-                )
-            return self._required_state(goal)
+            if not matched:
+                if evidence.observed_at >= goal.wake.deadline:
+                    self._store.mark_needs_help(
+                        goal,
+                        f"{goal.wake.provider}:{goal.wake.resource} did not reach "
+                        f"{goal.wake.field}={goal.wake.expected_value}",
+                        evidence.observed_at,
+                    )
+                return self._required_state(goal)
         instruction = goal.primary_instruction
         if (
             goal.pivot_instruction is not None
@@ -437,28 +445,16 @@ class DurableGoalWorker:
             instruction = goal.pivot_instruction
             self._store.record_pivot(goal, instruction)
         state = self._required_state(goal)
+        if state.status == "waiting" and state.artifact is None and state.first_artifact is None:
+            state = await self._step(goal, evidence, instruction)
+        if (state.status == "waiting" and state.artifact is None
+                and goal.followup_instruction is not None and state.first_artifact is not None):
+            state = await self._step(goal, evidence, goal.followup_instruction, state.first_artifact)
         if state.status != "waiting":
             return state
-        followup = goal.followup_instruction
-        artifact = state.first_artifact if followup is not None else state.artifact
+        artifact = state.artifact
         if artifact is None:
-            result = await self._step(goal, evidence, instruction)
-            if isinstance(result, DurableGoalState):
-                return result
-            artifact = result
-        if followup is not None:
-            state = self._required_state(goal)
-            if state.status != "waiting":
-                return state
-            if state.artifact is None:
-                result = await self._step(goal, evidence, followup, artifact)
-                if isinstance(result, DurableGoalState):
-                    return result
-                artifact = result
-            else:
-                artifact = state.artifact
-        if (state := self._required_state(goal)).status != "waiting":
-            return state
+            raise DurableGoalError("durable goal artifact is missing")
         self._store.prepare_delivery(goal, artifact)
         key = self.delivery_idempotency_key(goal, artifact)
         delivered = await self._delivery.readback(
@@ -481,16 +477,24 @@ class DurableGoalWorker:
     async def _step(
         self, goal: DurableGoalSpec, evidence: GoalEvidence, instruction: str,
         previous: GoalArtifact | None = None,
-    ) -> GoalArtifact | DurableGoalState:
+    ) -> DurableGoalState:
         """Read back before dispatch and recheck cancellation after every await."""
+        digest = evidence.sha256
         if previous is None:
-            self._store.prepare_effect(goal, instruction)
+            self._store.prepare_effect(goal, instruction, evidence_sha256=digest)
             key = self.effect_idempotency_key(goal)
         else:
-            self._store.prepare_followup(goal)
+            self._store.prepare_followup(goal, evidence_sha256=digest)
             key = self.followup_idempotency_key(goal, previous)
         artifact = await self._work.readback(goal=goal, idempotency_key=key)
         if (state := self._required_state(goal)).status != "waiting":
+            return state
+        evidence = state.bound_evidence(digest)
+        # A concurrent worker may have persisted the result during readback.
+        # Only a missing readback can reuse it without comparing both receipts.
+        if artifact is None and (state.artifact is not None or (
+            previous is None and state.first_artifact is not None
+        )):
             return state
         if artifact is None:
             if goal.followup_instruction is not None:
@@ -508,7 +512,7 @@ class DurableGoalWorker:
             self._store.record_effect(goal, artifact)
         else:
             self._store.record_followup(goal, artifact)
-        return artifact
+        return self._required_state(goal)
 
     def _required_state(self, goal: DurableGoalSpec) -> DurableGoalState:
         state = self._store.state(goal.goal_id, goal.owner_id)

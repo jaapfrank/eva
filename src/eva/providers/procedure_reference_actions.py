@@ -2,7 +2,7 @@
 from dataclasses import asdict, replace
 from datetime import datetime, UTC
 from eva.application.conversation import ConversationActionCall, ConversationActionReceipt, ConversationConflict, ConversationToolDescriptor
-from eva.application.procedure_references import ProcedureReferences, ResolvedProcedure, ProcedureScope, ProcedureReferenceRejected, _instant, procedure_action_thread_id
+from eva.application.procedure_references import ProcedureReferences, ResolvedProcedure, ProcedureScope, ProcedureReferenceRejected, _instant
 from eva.adapters.postgres.memory_outbox import PostgresMemoryOutbox
 from eva.adapters.postgres.procedure_reference_host import PostgresProcedureReferenceHost
 from eva.application.task_runtime import engine as native_engine
@@ -274,8 +274,8 @@ class ProcedureReferenceActions:
             return ()  # no source content on a denied or invalid context
 
     def _slot(self, turn, step_index):
-        identity = native_engine().procedure_identity(turn, step_index, background_execution_namespace(turn))
-        return procedure_action_thread_id(identity)
+        _, slot = native_engine().procedure_identity(turn, step_index, background_execution_namespace(turn))
+        return slot
 
     def pending(self, turn, *, step_index=0):
         # Every conversation probes every provider for recovery. A turn outside
@@ -313,8 +313,7 @@ class ProcedureReferenceActions:
         self._host(turn)
         timeline = PostgresOperationalTimeline(self.engine, self.authority.scope)
         native = native_engine()
-        identity = native.procedure_identity(turn, step_index, background_execution_namespace(turn))
-        slot = procedure_action_thread_id(identity)
+        identity, slot = native.procedure_identity(turn, step_index, background_execution_namespace(turn))
         events = timeline.events(slot)
         data = native.procedure_admission(identity, call, events)
         # Existing receipts keep their exact admitted bytes during replay.

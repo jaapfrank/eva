@@ -17,6 +17,8 @@ macro_rules! row {
     }};
 }
 
+mod references;
+
 fn get<'p>(d: &Obj<'p>, k: &str) -> PyResult<Obj<'p>> {
     d.call_method1("get", (k,))
 }
@@ -508,14 +510,15 @@ fn procedure_target<'p>(refs: &Obj<'p>, scope: &Obj<'p>, path: &Obj<'p>) -> PyRe
 // Old journal entries lack a namespace. Bind it for new calls but never
 // rewrite an admitted action when reconstructing its expected identity.
 #[pyfunction]
-fn procedure_identity<'p>(turn: &Obj<'p>, index: &Obj<'p>, namespace: &Obj<'p>) -> PyResult<Map<'p>> {
+fn procedure_identity<'p>(turn: &Obj<'p>, index: &Obj<'p>, namespace: &Obj<'p>) -> PyResult<(Map<'p>, String)> {
     conflict(turn.py(), index.is_exact_instance_of::<PyInt>() && index.ge(0)?, "invalid procedure step")?;
     let data = attrs(turn, &["principal_id", "conversation_id", "message_id"])?;
     data.set_item("step_index", index)?;
     if !namespace.is_none() {
         data.set_item("execution_namespace", namespace)?;
     }
-    Ok(data)
+    let slot = references::procedure_thread_id(&data)?;
+    Ok((data, slot))
 }
 
 #[pyfunction]
@@ -565,6 +568,7 @@ fn procedure_replay<'p>(data: &Obj<'p>, events: &Obj<'p>, phase: &Obj<'p>) -> Py
 }
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    references::register(m)?;
     macro_rules! expose {
         ($($f:ident),* $(,)?)=>{$(m.add_function(wrap_pyfunction!($f,m)?)?;)*}
     }

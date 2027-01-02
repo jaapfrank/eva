@@ -1,5 +1,4 @@
 //! Snapshot-bound Home Assistant discovery. Only explicitly public fields leave the registry.
-mod ambient;
 use super::relevance::folded;
 use pyo3::{exceptions::{PyRuntimeError, PyValueError}, prelude::*};
 use pyo3::types::{PyDict, PyFloat, PyInt, PyList, PyString};
@@ -17,6 +16,9 @@ macro_rules! row {
         d
     }};
 }
+
+mod ambient;
+mod source;
 
 fn field<'p>(d: &Map<'p>, k: &str) -> PyResult<Obj<'p>> {
     Ok(d.get_item(k)?.unwrap_or_else(|| d.py().None().into_bound(d.py())))
@@ -57,11 +59,17 @@ fn valid_member(id: &Obj<'_>) -> bool {
     })
 }
 
-fn comfort<'p>(attrs: &Map<'p>, group: bool) -> PyResult<Map<'p>> {
+fn comfort<'p>(attrs: &Map<'p>, domain: &str) -> PyResult<Map<'p>> {
     let result = PyDict::new(attrs.py());
     for (key, v) in attrs.iter() {
-        if matches!(key.extract::<&str>(), Ok("current_temperature" | "temperature" | "target_temp_high"
-            | "target_temp_low" | "current_humidity" | "hvac_action" | "unit_of_measurement"))
+        let name = key.extract::<&str>().unwrap_or_default();
+        if domain == "climate" && matches!(name, "temperature_unit" | "unit_of_measurement") {
+            // Only an absent declaration can default to Celsius. A malformed
+            // declaration stays present as null without exposing arbitrary data.
+            let unit = v.extract::<&str>().ok().filter(|s| s.chars().count() <= 80);
+            result.set_item(key, unit)?;
+        } else if matches!(name, "current_temperature" | "temperature" | "target_temp_high"
+            | "target_temp_low" | "current_humidity" | "hvac_action" | "unit_of_measurement")
             && ((v.is_instance_of::<PyString>() && v.len()? <= 80)
                 || ((v.is_exact_instance_of::<PyInt>() || v.is_exact_instance_of::<PyFloat>())
                     && v.extract::<f64>()?.is_finite())) {
@@ -69,7 +77,7 @@ fn comfort<'p>(attrs: &Map<'p>, group: bool) -> PyResult<Map<'p>> {
         }
     }
     // Never truncate or filter a group into false membership.
-    if group {
+    if matches!(domain, "light" | "switch") {
         if let Ok(ids) = field(attrs, "entity_id")?.cast_into::<PyList>() {
             if ids.len() <= 50 && ids.iter().all(|id| valid_member(&id)) {
                 result.set_item("entity_id", ids.get_slice(0, ids.len()))?;
@@ -129,7 +137,7 @@ fn ha_inventory<'p>(areas: &Obj<'p>, devices: &Obj<'p>, entities: &Obj<'p>, stat
         if domain == "sensor" { class.hash()?; }
         if group || domain == "climate" || (domain == "sensor" && matches!(class.extract::<&str>(), Ok("temperature" | "humidity"))) {
             entry.set_item(pyo3::intern!(py, "state"), field(state, "state")?)?;
-            entry.set_item(pyo3::intern!(py, "attributes"), comfort(&attrs, group)?)?;
+            entry.set_item(pyo3::intern!(py, "attributes"), comfort(&attrs, domain)?)?;
         }
         if domain == "automation" {
             let automation = entry.copy()?;
@@ -516,6 +524,7 @@ fn runtime_settings<'p>(py: Python<'p>, raw: &str, mode: &str) -> PyResult<Map<'
 pub(super) fn register(m: &Bound<'_,PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(runtime_settings, m)?)?;
     ambient::register(m)?;
+    source::register(m)?;
     m.add_function(wrap_pyfunction!(ha_inventory,m)?)?;
     m.add_function(wrap_pyfunction!(ha_inventory_query,m)?)?;
     m.add_function(wrap_pyfunction!(ha_inventory_validate,m)?)?;

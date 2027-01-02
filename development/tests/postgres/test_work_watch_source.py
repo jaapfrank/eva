@@ -156,3 +156,26 @@ def test_no_effect_or_ambiguous_read_can_be_watched(database, tmp_path, effect):
         with pytest.raises(ValueError):
             source.pin(turn, "echo_proof", "")
         assert len(handler.calls) == before
+
+
+@pytest.mark.parametrize("flag", ["ok", "complete", "success"])
+def test_watch_requires_a_real_boolean_and_the_full_observation_hash(flag):
+    data = {"rev": 42, "additional": ["original"], flag: True}
+    assert _digest(_evidence(data), "/rev") == canonical_sha256(42)
+    with pytest.raises(ValueError, match="Incomplete"):
+        _digest(_evidence({**data, flag: 1}), "/rev")
+    proof = _evidence(data)
+    proof["observation"]["additional"] = ["changed after verification"]
+    with pytest.raises(ValueError, match="invalid gateway read evidence"):
+        _digest(proof, "/rev")
+
+
+def test_read_authority_revoked_during_observation_discards_the_result(database, tmp_path):
+    with cast(AbstractContextManager, _gateway()) as (url, handler):
+        source, turn, route = _fixture(database, tmp_path, "watch-revoked", url, _read_spec())
+        _call(route, turn)
+        pin = source.pin(turn, "echo_proof", "/text")
+        source.authorize_turn = lambda _: len(handler.calls) == 1
+        with pytest.raises(ValueError, match="No current read authority"):
+            source.observe(turn, pin)
+        assert len(handler.calls) == 2

@@ -118,6 +118,7 @@ fn eva_dialogue_rs(module: &Bound<'_, PyModule>) -> PyResult<()> {
     assessment_rules::register(module)?;
     connector_rules::register(module)?;
     module.add_function(wrap_pyfunction!(durable_goals::goal_state, module)?)?;
+    module.add_function(wrap_pyfunction!(durable_goals::goal_journal, module)?)?;
     home_state::register(module)?;
     install_rules::register(module)?;
     presence_rules::register(module)?;

@@ -14,7 +14,7 @@ enum Geometry {
     MultiPolygon(Vec<Polygon>),
 }
 
-fn valid([x, y]: Point) -> bool {
+pub(crate) fn valid([x, y]: Point) -> bool {
     (-180.0..=180.0).contains(&x) && (-90.0..=90.0).contains(&y)
 }
 

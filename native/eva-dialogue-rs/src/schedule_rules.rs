@@ -1,5 +1,6 @@
 //! Scheduling and resource decisions. Host transactions own locks and I/O.
 use super::Obj;
+use crate::valid_sha256 as digest;
 use pyo3::exceptions::{PyException, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyInt, PyList, PyString};
@@ -31,6 +32,7 @@ mod recovery;
 mod retention;
 mod review;
 mod runner;
+mod watch;
 mod will;
 pub(crate) mod work;
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -45,6 +47,7 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     projection::register(m)?;
     evidence::register(m)?;
     policy::register(m)?;
+    watch::register(m)?;
     will::register(m)?;
     review::register(m)?;
     work::register(m)?;
@@ -74,9 +77,6 @@ fn hash(py: Python<'_>, value: &[u8]) -> PyResult<String> {
         .call_method1("sha256", (pyo3::types::PyBytes::new(py, value),))?
         .call_method0("hexdigest")?
         .extract()
-}
-fn digest(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|c| c.is_ascii_digit() || matches!(c, b'a'..=b'f'))
 }
 fn fail(message: &'static str) -> PyErr {
     PyValueError::new_err(message)
