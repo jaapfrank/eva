@@ -381,7 +381,10 @@ def test_local_task_checks_exact_quiet_suffix_across_pcm_chunks():
             read(base64.b64encode(raw).decode(), offset)
 
 
-@pytest.mark.parametrize("event", ["active", "opening", "silent", "bad_pcm", "bad_offset", "cached", "paid", "busy", "lost"])
+@pytest.mark.parametrize("event", [
+    "active", "opening", "loading", "capacity", "unavailable", "silent", "bad_pcm", "bad_offset",
+    "cached", "paid", "busy", "lost",
+])
 def test_first_accepted_voiced_packet_opens_only_a_muted_reader(call, monkeypatch, tmp_path, event):
     import base64
 
@@ -413,7 +416,13 @@ def test_first_accepted_voiced_packet_opens_only_a_muted_reader(call, monkeypatc
     monkeypatch.setattr(wall_task_audio, "_last_use", 0.0)
     monkeypatch.setattr(wall_task_audio, "import_module", lambda _: SimpleNamespace(KaldiRecognizer=lambda *_: decoder))
     monkeypatch.setattr(wall_task_audio, "threading", SimpleNamespace(Timer=Mock()))
-    monkeypatch.setattr(wall_task_audio, "_clips", {})
+    monkeypatch.setattr(wall_task_audio, "_clips", {1: object(), 2: object()} if event == "capacity" else {})
+    if event in ("loading", "unavailable"):
+        monkeypatch.setattr(wall_task_audio, "_model", None)
+        monkeypatch.setattr(wall_task_audio, "_loading", tmp_path if event == "loading" else None)
+        monkeypatch.setattr(wall_task_audio, "_failed", tmp_path if event == "unavailable" else None)
+    prepare = Mock(wraps=display_stream.prepare_task_reader)
+    monkeypatch.setattr(display_stream, "prepare_task_reader", prepare)
     data = b"\0\0" if event == "silent" else b"\x00\x08"
     packet = dict(request, task_audio=True, turn_id="local_1", final=event == "opening",
                   pcm=base64.b64encode(data * 5120).decode(), offset=0)
@@ -427,8 +436,13 @@ def test_first_accepted_voiced_packet_opens_only_a_muted_reader(call, monkeypatc
             prepare_voice_audio(service, packet)
     else:
         assert not prepare_voice_audio(service, packet)["matched"]
-    assert output.connect.is_set() == (event in ("active", "opening"))
+    no_decoder = event in ("loading", "capacity", "unavailable")
+    assert output.connect.is_set() == (no_decoder or event in ("active", "opening"))
     assert turns.reader is output and not output.submitted.is_set() and turns.current is None
+    if no_decoder:
+        assert not prepare_voice_audio(service, dict(packet, offset=5120, final=True))["matched"]
+        decoder.AcceptWaveform.assert_not_called()
+        assert turns.task_match is None
     if event == "active":
         clock.monotonic = lambda: 12.0
         assert not prepare_voice_audio(service, dict(packet, offset=5120))["matched"]
@@ -438,6 +452,8 @@ def test_first_accepted_voiced_packet_opens_only_a_muted_reader(call, monkeypatc
         with pytest.raises(InactiveTurn):
             output.check(service, live, turns)
         assert output.stop.is_set()
+    if no_decoder or event in ("active", "opening"):
+        prepare.assert_called_once_with(service, live, turns, "local_1", None)
     decoder.FinalResult.assert_not_called()
     handler.assert_not_called()
 

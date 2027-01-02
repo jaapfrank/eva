@@ -183,25 +183,26 @@ def process(service, turns, turn_id, pcm, offset, final, on_active=None) -> str 
         return None
     try:
         data, quiet = native_text().pcm_task_chunk(pcm, offset)
-        if offset == 0 and not warm(service):
-            return None
+        samples = len(data) // 2
+        can_start = offset == 0 and warm(service)
         with _LOCK:
             clip = _clips.get(id(turns))
-            if clip is None and offset == 0:
+            if clip is None and can_start:
                 clip = _start(service, turns, turn_id)
-            if clip is None:
-                return None
-            if clip.busy or clip.turn_id != turn_id or clip.samples != offset:
-                _clips.pop(id(turns))
-                clip.expiry.cancel()
-                return None
-            clip.busy = True
-            clip.samples += len(data) // 2
-            clip.quiet = clip.quiet + quiet if quiet * 2 == len(data) else quiet
-        # Only a reserved, voiced first packet can open a muted reader. Release
-        # the decoder lock first and overlap the offer with the first decode.
-        if on_active and offset == 0 and clip.samples >= 5120 and quiet < clip.samples:
+            if clip is not None:
+                if clip.busy or clip.turn_id != turn_id or clip.samples != offset:
+                    _clips.pop(id(turns))
+                    clip.expiry.cancel()
+                    return None
+                clip.busy = True
+                clip.samples += samples
+                clip.quiet = clip.quiet + quiet if quiet == samples else quiet
+        # The ordinary handoff still needs a muted reader when the decoder
+        # is cold or occupied. Only a validated, voiced opening can request it.
+        if on_active and offset == 0 and samples >= 5120 and quiet < samples:
             on_active()
+        if clip is None:
+            return None
         words = _decode(clip, data, final)
     except Exception:
         discard(turns)
