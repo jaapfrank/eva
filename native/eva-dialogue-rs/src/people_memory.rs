@@ -154,7 +154,7 @@ fn people_memory_timestamp<'p>(value: &Obj<'p>) -> PyResult<Obj<'p>> {
 }
 
 #[pyfunction]
-fn people_memory_erased<'p>(data: &Obj<'p>, status: bool) -> PyResult<Obj<'p>> {
+pub(crate) fn people_memory_erased<'p>(data: &Obj<'p>, status: bool) -> PyResult<Obj<'p>> {
     let py = data.py();
     let native = py.import("eva_dialogue_rs")?;
     let verified = checked(py, native.call_method1("memory_source_erasure", (data,)), status)?;

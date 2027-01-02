@@ -2,7 +2,7 @@
 //! Plan admission, replay and readback use the same proof fields and selectors.
 use super::{chain, chain_checks::digest, Obj};
 use pyo3::{
-    exceptions::{PyException, PyValueError},
+    exceptions::{PyException, PyTypeError, PyValueError},
     prelude::*,
     types::{PyBool, PyDict, PyList, PyString, PyTuple},
 };
@@ -24,6 +24,8 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         effect_authority,
         effect_project,
         effect_matches,
+        chain_effect_proof,
+        chain_stored_proof,
         effect_pointer,
         effect_resolve,
     );
@@ -238,10 +240,122 @@ fn effect_project<'p>(
     Ok(selected)
 }
 
+type Comparison<'p> = (Bound<'p, PyDict>, Bound<'p, PyDict>, Obj<'p>, Obj<'p>);
+
+fn compare<'p>(
+    fields: &Obj<'p>,
+    resource: &Obj<'p>,
+    args: &Obj<'p>,
+    state: &Obj<'p>,
+) -> PyResult<Comparison<'p>> {
+    let expected = effect_project(fields, args, true, resource)?;
+    let observed = effect_project(fields, state, false, resource)?;
+    let left = digest(&expected)?;
+    let right = digest(&observed)?;
+    Ok((expected, observed, left, right))
+}
+
 #[pyfunction]
 fn effect_matches<'p>(fields: &Obj<'p>, resource: &Obj<'p>, args: &Obj<'p>, state: &Obj<'p>) -> PyResult<bool> {
-    let expected = digest(effect_project(fields, args, true, resource)?.as_any())?;
-    expected.eq(digest(effect_project(fields, state, false, resource)?.as_any())?)
+    let (_, _, left, right) = compare(fields, resource, args, state)?;
+    left.eq(right)
+}
+
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn chain_effect_proof<'p>(
+    projection: &Obj<'p>,
+    resource: &Obj<'p>,
+    args: &Obj<'p>,
+    state: &Obj<'p>,
+    readback: &Obj<'p>,
+    accepted: &Obj<'p>,
+    verified: &Obj<'p>,
+    deadline: &Obj<'p>,
+) -> PyResult<Obj<'p>> {
+    let py = state.py();
+    let time = py.import("eva.contracts.timestamps")?;
+    for (value, label) in
+        [(accepted, "provider_accepted_at"), (verified, "verified_at"), (deadline, "deadline")]
+    {
+        time.call_method1("require_utc_second", (value, label))?;
+    }
+    let at = time.call_method1("parse_utc_timestamp", (readback.getattr("observed_at")?,))?;
+    let api = py.import("eva.application.action_chain_effect_advances")?;
+    let error = |msg: &str| -> PyResult<PyErr> {
+        Ok(PyErr::from_value(api.call_method1("ActionChainEffectProofError", (msg,))?))
+    };
+    if readback.getattr("match_status")?.ne("matches")?
+        || accepted.gt(&at)?
+        || at.gt(verified)?
+        || verified.ge(deadline)?
+        || digest(state)?.ne(readback.getattr("state_sha256")?)?
+    {
+        return Err(error("readback is not fresh matching proof of its stored state")?);
+    }
+    let (expected, observed, left, right) = match compare(&projection.getattr("fields")?, resource, args, state)
+    {
+        Err(cause) if cause.is_instance(py, &py.import(EFFECT)?.getattr("EffectVerificationError")?) => {
+            let failure = error("readback cannot satisfy the sealed verification projection")?;
+            failure.set_cause(py, Some(cause));
+            return Err(failure);
+        }
+        result => result?,
+    };
+    if left.ne(&right)? {
+        return Err(error("observed state differs from the independently expected state")?);
+    }
+    api.call_method1("VerifiedActionChainEffectProof", (expected, observed, left, right))
+}
+
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn chain_stored_proof<'p>(
+    intent_id: &Obj<'p>,
+    projection: &Obj<'p>,
+    resource: &Obj<'p>,
+    args: &Obj<'p>,
+    readback: &Obj<'p>,
+    observation: &Obj<'p>,
+    accepted: &Obj<'p>,
+    verified: &Obj<'p>,
+    deadline: &Obj<'p>,
+    error: &Obj<'p>,
+) -> PyResult<Obj<'p>> {
+    let py = readback.py();
+    let normalized = observation.getattr("normalized_value")?;
+    let keys = ["idempotencyKey", "matchStatus", "payload", "requestSha256"];
+    let result = if normalized.is_instance_of::<PyDict>()
+        && normalized.len()? == keys.len()
+        && crate::conversation_rules::has(&normalized, &keys)?
+    {
+        chain_effect_proof(
+            projection,
+            resource,
+            args,
+            &normalized.get_item("payload")?,
+            readback,
+            accepted,
+            verified,
+            deadline,
+        )
+    } else {
+        Err(PyValueError::new_err("normalized effect state envelope differs"))
+    };
+    let proof = match result {
+        Err(cause) if cause.is_instance_of::<PyTypeError>(py) || cause.is_instance_of::<PyValueError>(py) => {
+            let failure = PyErr::from_value(error.call1(("effect completion proof is invalid",))?);
+            failure.set_cause(py, Some(cause));
+            return Err(failure);
+        }
+        result => result?,
+    };
+    if readback.getattr("effect_intent_id")?.ne(intent_id.str()?)?
+        || !crate::chain_checks::same(readback, observation, &["read_attempt_id", "evidence_ref"])?
+    {
+        return Err(PyErr::from_value(error.call1(("effect completion proof binding differs",))?));
+    }
+    Ok(proof)
 }
 
 #[pyfunction]

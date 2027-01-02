@@ -1280,6 +1280,7 @@ class RealtimeVoiceHub:
         noise_reduction: str | None = None,
         client_id: str | None = None,
         media: str = "",
+        task_audio: bool = False,
     ) -> dict[str, Any]:
         """Exchange browser WebRTC SDP offer for remote SDP answer using OpenAI Realtime API or ChatGPT/Codex OAuth."""
         if not offer_sdp or not offer_sdp.lstrip().startswith("v=0") or len(offer_sdp) > 131_072:
@@ -1343,7 +1344,7 @@ class RealtimeVoiceHub:
                     requested_model=target_model, voice=v3_voice, instructions=v3_instructions,
                     initial_items=v3_initial_items, media=media, session_update_payload=None,
                     codex_lease_path=codex_lease_path, codex_fallback_auth_path=codex_fallback_auth_path,
-                    client_id=client_id,
+                    client_id=client_id, task_audio=task_audio and stage_snapshot.get("direct_dialogue") is True,
                 )
             except Exception:
                 dial.log()
@@ -1404,6 +1405,7 @@ class RealtimeVoiceHub:
         codex_fallback_auth_path: Path | None = None,
         client_id: str | None = None,
         media: str = "",
+        task_audio: bool = False,
     ) -> dict[str, Any]:
         access_token, account_id = self._read_codex_tokens(codex_lease_path, codex_fallback_auth_path)
         if not access_token or not account_id:
@@ -1452,8 +1454,21 @@ class RealtimeVoiceHub:
         use_loopback_delegation = worker.bridge_lease is not None
         session_id = ("rt_read_" if media == "render" else "rt_cdx_") + secrets.token_hex(16)
 
+        # Only a wall microphone that consumed standby can overlap its
+        # replacement with the offer. Cold starts keep the CPU for admission.
+        early = warm_hit and task_audio and media == "input" and bool(client_id)
+
+        def replenish():
+            self.warm_standby_async(codex_lease_path, codex_fallback_auth_path,
+                                    target_count=self._ACTIVE_STANDBY_TARGET, generation=generation)
+
         try:
             dial.ready()
+            if early:
+                replenish()
+                with self._lock:
+                    if generation != self._standby_generation:
+                        raise RuntimeError("De spraaksessie is gesloten.")
             model_candidates = engine().speaker_models(requested_model, True)
             answer_sdp = ""
             resolved_model = requested_model
@@ -1479,12 +1494,8 @@ class RealtimeVoiceHub:
             self._check_voice_identity(tok_sha, codex_lease_path, codex_fallback_auth_path)
             media_fields = self._register_media(session_id, worker, client_id, media, generation=generation)
 
-            # Replenish at most 1 warm standby worker AFTER SDP answer is ready (avoids CPU contention during handshake)
-            self.warm_standby_async(
-                codex_lease_path,
-                codex_fallback_auth_path,
-                target_count=self._ACTIVE_STANDBY_TARGET, generation=generation,
-            )
+            if not early:
+                replenish()
 
             remaining(dial.deadline)
             elapsed_ms = int((time.monotonic() - t_start) * 1000)

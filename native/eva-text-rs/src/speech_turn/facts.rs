@@ -31,7 +31,7 @@ fn status_words(text: &str) -> String {
 }
 
 #[pyfunction]
-fn named_task_topic(text: &str) -> Option<String> {
+pub(crate) fn named_task_topic(text: &str) -> Option<String> {
     static NAMED: LazyLock<Regex> = LazyLock::new(|| full(&format!("(?i){}", task_status_pattern())));
     if text.contains(['\n', '\r']) || text.chars().count() > 400 {
         return None;

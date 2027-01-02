@@ -103,9 +103,7 @@ def test_out_of_order_zero_selection_is_not_a_bad_hash():
 
 def test_erasure_remains_bound_to_source_and_author():
     from eva.adapters.postgres.memory_outbox import _validate_erased_queued_data
-    from eva.adapters.postgres.people_memory_overview import (
-        PeopleMemoryOverviewError, _erased_memory_status_source,
-    )
+    from eva.adapters.postgres.people_memory_overview import PeopleMemoryOverviewError
     from eva.application.memory_audience import TelegramGroupConsentReference, memory_audience_to_wire
 
     wire = PostgresMemoryOutbox._document_data(DOC)
@@ -119,33 +117,33 @@ def test_erasure_remains_bound_to_source_and_author():
     }
     proof = _validate_erased_queued_data(wire)
     assert proof[6:8] == (None, None)
-    status = _erased_memory_status_source(wire)
+    status = engine().people_memory_erased(wire, True)
     assert (status.document_id, status.principal_id, status.audience) == (proof[2], proof[3], proof[4])
     assert not hasattr(status, "content")
     with pytest.raises(PeopleMemoryOverviewError, match="proof differs"):
-        _erased_memory_status_source(dict(wire, principal_id="other"))
+        engine().people_memory_erased(dict(wire, principal_id="other"), True)
     other = memory_audience_to_wire(MemoryAudience.private_person(principal_id="other"))
     with pytest.raises(PeopleMemoryOverviewError, match="scope is invalid"):
-        _erased_memory_status_source(dict(wire, audience=other))
+        engine().people_memory_erased(dict(wire, audience=other), True)
     with pytest.raises(PeopleMemoryOverviewError, match="not canonical"):
-        _erased_memory_status_source(dict(wire, retention_until="2026-03-08T11:00:3Z"))
+        engine().people_memory_erased(dict(wire, retention_until="2026-03-08T11:00:3Z"), True)
     legacy = dict(wire)
     del legacy["audience"]
-    assert _erased_memory_status_source(legacy).audience == status.audience
+    assert engine().people_memory_erased(legacy, True).audience == status.audience
     with pytest.raises(PeopleMemoryOverviewError, match="lacks its original audience"):
-        _erased_memory_status_source(dict(legacy, conversation_id="telegram:-123"))
+        engine().people_memory_erased(dict(legacy, conversation_id="telegram:-123"), True)
     chat = "-123"
     group = MemoryAudience.telegram_group(
         principal_id=DOC.principal_id, group_chat_id=chat,
         consent_ref=TelegramGroupConsentReference(DOC.principal_id, chat, "telegram-group-consent:example"),
     )
     group_source = dict(wire, conversation_id=f"telegram:{chat}", audience=memory_audience_to_wire(group))
-    assert _erased_memory_status_source(group_source).audience == group
+    assert engine().people_memory_erased(group_source, True).audience == group
     assert _validate_erased_queued_data(group_source)[4] == group
     for invalid in (dict(wire, conversation_id=f"telegram:{chat}"),
                     dict(group_source, conversation_id="telegram:-456")):
         with pytest.raises(PeopleMemoryOverviewError, match="differs from chat"):
-            _erased_memory_status_source(invalid)
+            engine().people_memory_erased(invalid, True)
         with pytest.raises(RuntimeError, match="differs from chat"):
             _validate_erased_queued_data(invalid)
     with pytest.raises(RuntimeError, match="proof differs"):

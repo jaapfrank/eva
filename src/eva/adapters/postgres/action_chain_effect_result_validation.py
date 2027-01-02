@@ -21,10 +21,6 @@ from eva.adapters.postgres.action_chain_validation_common import (
 from eva.adapters.postgres.action_chain_effect_readback_validation import (
     validate_action_chain_effect_readback_preparation,
 )
-from eva.adapters.postgres.action_chain_effect_advance_validation import (
-    effect_completion_context,
-    project_stored_action_chain_effect_proof,
-)
 from eva.adapters.postgres.operational_timeline import (
     TimelineScope,
     operational_events,
@@ -120,11 +116,9 @@ def validate_action_chain_effect_history(
     """Validate authorization, call claim and any terminal provider result."""
 
     latest, checkpoint = chain_head(connection, scope, operation_id)
-    verification_latest = None
     terminal_latest = latest
     terminal_checkpoint = checkpoint
     if state.verified:
-        verification_latest = latest
         terminal_latest = _previous_event(connection, scope, operation_id, latest.sequence)
         terminal_payload = (
             None if terminal_latest is None else terminal_latest.payload.get("checkpoint")
@@ -158,14 +152,12 @@ def validate_action_chain_effect_history(
             latest=terminal_latest,
             checkpoint=terminal_checkpoint,
             verified=state.verified,
-            verified_at=(
-                None if verification_latest is None else verification_latest.occurred_at
-            ),
+            verified_at=latest.occurred_at if state.verified else None,
             retention_policy_id=retention_policy_id,
             retention_until=retention_until,
             corrupt=corrupt,
         )
-        validate_action_chain_effect_readback_preparation(
+        physical = validate_action_chain_effect_readback_preparation(
             connection,
             scope,
             effect_row=intent_row,
@@ -178,33 +170,11 @@ def validate_action_chain_effect_history(
             corrupt=corrupt,
         )
         if state.verified:
-            proof, readback, observation = project_stored_action_chain_effect_proof(
-                connection,
-                scope,
-                effect_intent_id=intent_row.effect_intent_id,
-                projection=effect_verification,
-                resource=action_resource,
-                arguments=action_arguments,
-                provider_accepted_at=attempt_row.updated_at,
-                verified_at=intent_row.updated_at,
-                deadline=_parse_timestamp(plan.deadline),
-                corrupt=corrupt,
+            _native().journal_effect_completion(
+                physical, effect_verification, action_resource, action_arguments,
+                intent_row, attempt_row, _parse_timestamp(plan.deadline), plan_step_id,
+                latest, checkpoint, corrupt,
             )
-            data = verification_latest.payload.get("data")
-            raw_released = data.get("released_step_ids") if isinstance(data, dict) else None
-            try:
-                released = tuple(UUID(str(item)) for item in raw_released)
-            except (TypeError, ValueError) as error:
-                raise corrupt("verified effect released steps are invalid") from error
-            expected = effect_completion_context(
-                effect_step_id=plan_step_id,
-                projection=effect_verification,
-                proof=proof,
-                readback=readback,
-                observation=observation,
-                released_step_ids=released,
-            )
-            _native().journal_effect_verified(verification_latest, checkpoint, intent_row, expected, corrupt)
         return
     previous = None
     if state.cancelled_before_call or latest.event_type == "ACTION_CHAIN_EFFECT_PROVIDER_CALL_STARTED":

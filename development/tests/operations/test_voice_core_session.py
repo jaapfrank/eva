@@ -212,12 +212,13 @@ def wall_open(local_reader, monkeypatch, tmp_path):
         if event != "pocket":
             service.private_pocket_handoff = None
         monkeypatch.setattr(display_speech, "configured", lambda: True)
-        monkeypatch.setattr(wall_task_audio, "warm", lambda _: True)
+        monkeypatch.setattr(wall_task_audio, "warm", lambda _: event != "no_model")
         hub = service._realtime_hub
 
         def dial(**kw):
             assert kw["media"] == "input"
-            if event in ("empty", "no_pcm"):
+            assert kw["task_audio"] is (event not in ("empty", "no_pcm", "no_model"))
+            if not kw["task_audio"]:
                 local_reader.spawn.assert_not_called()
             else:
                 # The offer is ready while the input SDP is still outstanding.
@@ -238,7 +239,7 @@ def wall_open(local_reader, monkeypatch, tmp_path):
         monkeypatch.setattr(hub, "negotiate_openai_or_codex_webrtc", dial)
         offer = dict(offer_sdp="v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=sendrecv\r\n",
                      for_live_call=True, direct_dialogue=True, core_voice=1, bind_speaker_turn=True,
-                     display_audio=True, display_pcm=event != "no_pcm",
+                     display_audio=True, display_pcm=event != "no_pcm", task_audio=True,
                      client_id="" if event == "empty" else "display_screen")
         return ApplianceSetupService.start_realtime_webrtc_session(
             service, offer, private_pocket_cookie="pocket" if event == "pocket" else None)
@@ -246,7 +247,9 @@ def wall_open(local_reader, monkeypatch, tmp_path):
     return start
 
 
-@pytest.mark.parametrize("event", ["dial_error", "bind_error", "token", "revoked", "pocket", "empty", "no_pcm"])
+@pytest.mark.parametrize("event", [
+    "dial_error", "bind_error", "token", "revoked", "pocket", "empty", "no_pcm", "no_model",
+])
 def test_opening_releases_unbound_reader(call, wall_open, local_reader, monkeypatch, event):
     from eva.operations import voice_speaker_routing
     from eva.operations.appliance_setup import ApplianceSetupError
@@ -267,7 +270,7 @@ def test_opening_releases_unbound_reader(call, wall_open, local_reader, monkeypa
         assert turns.reader is None
         if event == "pocket":
             assert response["private_pocket"]
-    if event in ("empty", "no_pcm"):
+    if event in ("empty", "no_pcm", "no_model"):
         local_reader.spawn.assert_not_called()
     else:
         local_reader.spawn.assert_called_once()
@@ -532,7 +535,7 @@ def test_first_accepted_voiced_packet_opens_only_a_muted_reader(call, monkeypatc
     decoder.AcceptWaveform.side_effect = decode
     monkeypatch.setattr(wall_task_audio, "_model", (tmp_path, object()))
     monkeypatch.setattr(wall_task_audio, "_model_path", lambda _: tmp_path)
-    monkeypatch.setattr(wall_task_audio, "_last_use", 0.0)
+    monkeypatch.setattr(wall_task_audio, "_last_use", wall_task_audio.time.monotonic())
     monkeypatch.setattr(wall_task_audio, "import_module", lambda _: SimpleNamespace(KaldiRecognizer=lambda *_: decoder))
     monkeypatch.setattr(wall_task_audio, "threading", SimpleNamespace(Timer=Mock()))
     monkeypatch.setattr(wall_task_audio, "_clips", {1: object(), 2: object()} if event == "capacity" else {})

@@ -60,10 +60,10 @@ def validate_action_chain_effect_readback_preparation(
     retention_policy_id: str,
     retention_until: datetime,
     corrupt: type[RuntimeError],
-) -> None:
+) -> tuple[EffectReadback, ReadObservation] | None:
     rows = verification_rows(connection, scope, effect_row.effect_intent_id)
     if not rows:
-        return
+        return None
     if len(rows) != 1:
         raise corrupt("effect verification intent cardinality differs")
     row = rows[0]
@@ -84,7 +84,7 @@ def validate_action_chain_effect_readback_preparation(
     request_payload = _native().journal_read_intent(
         effect, effect_row, row, receipt, manifest, activation, intent, plan_step_id, corrupt,
     )
-    _validate_thread(
+    return _validate_thread(
         connection,
         scope,
         intent=intent,
@@ -167,7 +167,7 @@ def _validate_thread(
     retention_until: datetime,
     created_at: datetime,
     corrupt: type[RuntimeError],
-) -> None:
+) -> tuple[EffectReadback, ReadObservation] | None:
     thread_id = effect_readback_thread_id(UUID(intent.read_intent_id))
     checkpoint = connection.execute(
         select_scoped(operational_checkpoints, scope).where(
@@ -194,7 +194,7 @@ def _validate_thread(
         events, checkpoint, attempts, thread_id, intent, created_at, corrupt,
     )
     if current_data is None:
-        return
+        return None
     validate_authorized_action_chain_read(
         connection,
         scope,
@@ -213,7 +213,7 @@ def _validate_thread(
         allow_terminal=len(events) == 4,
         corrupt=corrupt,
     )
-    _validate_physical_readback(
+    return _validate_physical_readback(
         connection,
         scope,
         effect=effect,
@@ -239,14 +239,14 @@ def _validate_physical_readback(
     retention_policy_id: str,
     retention_until: datetime,
     corrupt: type[RuntimeError],
-) -> None:
+) -> tuple[EffectReadback, ReadObservation] | None:
     rows = connection.execute(
         select_scoped(effect_readbacks, scope).where(
             effect_readbacks.c.effect_intent_id == UUID(effect.effect_intent_id),
         )
     ).all()
     if not rows:
-        return
+        return None
     if len(rows) != 1 or len(attempt_rows) != 1:
         raise corrupt("physical effect readback cardinality differs")
     try:
@@ -286,6 +286,7 @@ def _validate_physical_readback(
     _native().journal_physical(
         rows[0], stored, projected.readback, retention_policy_id, retention_until, corrupt,
     )
+    return stored, observation
 
 
 def verification_rows(

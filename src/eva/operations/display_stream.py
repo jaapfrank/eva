@@ -66,6 +66,7 @@ class _Output:
         self.identity: tuple[str, ...] | None = None
         self.idle_since: float | None = None
         self.failed = False
+        self.phase = "local_offer"
         self.started = time.monotonic()
         self.offer_until = 0.0
         self.bind_until = self.started + 12
@@ -115,6 +116,7 @@ class _Output:
                         self.check(service, call, turns)
 
                     offer = json.loads(_line(proc, 65536, 5, check))
+                    self.phase = "activation"
                     # The local offer alone is harmless. Only an admitted audio
                     # packet or a normal handoff may connect the muted reader.
                     while not self.connect.wait(.2):
@@ -132,6 +134,7 @@ class _Output:
                             raise TimeoutError()
                         self.local_only = False
                         _LOCAL_CAPACITY.release()
+                    self.phase = "negotiation"
                     with turns.reader_setup:
                         check()
                         _, reader = negotiate_voice(service, dict(
@@ -141,12 +144,14 @@ class _Output:
                     check()
                     if reader.get("media") != "render" or reader.get("protocol") != "codex_v3":
                         raise InactiveTurn()
+                    self.phase = "ready"
                     self.reusable = turns.server_pcm and turns.bind_speaker_turn
                     _send(proc.stdin, {"sdp": reader["answer_sdp"], "stream": True,
                                        "pcm": turns.server_pcm, "reuse": self.reusable})
                     if _line(proc, 32, 8, check) != "ready":
                         raise InactiveTurn()
                     while True:
+                        self.phase = "submission"
                         while not self.submitted.wait(.2):
                             check()
                             with turns.lock:
@@ -155,6 +160,7 @@ class _Output:
                                     return
                         check()
                         self.submitted.clear()
+                        self.phase = "playback"
                         _send(proc.stdin, self.text)
                         self.text = ""
                         self._read(proc, check)
@@ -430,10 +436,10 @@ def response(service, call, turns, tid, text, check, permitted):
                     fresh = retry_reader(output)
                     if fresh is None:
                         break
+                    print(f"Eva wall retrying silent reader phase={output.phase}", flush=True)
                     output = fresh
                     retried = True
                     deadline = 0.0
-                    print("Eva wall retrying silent reader", flush=True)
                     continue
                 try:
                     packet = await asyncio.to_thread(output.packets.get, True, .15)

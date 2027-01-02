@@ -1,18 +1,13 @@
 """Pure host verification before an action-chain effect may succeed."""
 
 from __future__ import annotations
-from eva.contracts.timestamps import parse_utc_timestamp as _parse_timestamp
-from eva.contracts.timestamps import require_utc_second as _require_utc_second
 
 from dataclasses import dataclass
 from datetime import datetime
 
-from eva.application.effect_verification import (
-    EffectVerificationError,
-    EffectVerificationProjection,
-)
+from eva.application.effect_verification import EffectVerificationProjection
+from eva.application.task_runtime import engine
 from eva.contracts.base import JsonValue
-from eva.contracts.canonical_json import canonical_sha256
 from eva.contracts.execution import EffectReadback
 
 
@@ -43,39 +38,9 @@ def verify_action_chain_effect_proof(
 ) -> VerifiedActionChainEffectProof:
     """Require fresh provider proof and Eva's own canonical field comparison."""
 
-    for value, field in (
-        (provider_accepted_at, "provider_accepted_at"),
-        (verified_at, "verified_at"),
-        (deadline, "deadline"),
-    ):
-        _require_utc_second(value, field)
-    observed_at = _parse_timestamp(readback.observed_at)
-    if not (
-        readback.match_status == "matches"
-        and provider_accepted_at <= observed_at <= verified_at < deadline
-        and canonical_sha256(actual_state) == readback.state_sha256
-    ):
-        raise ActionChainEffectProofError(
-            "readback is not fresh matching proof of its stored state"
-        )
-    try:
-        expected = projection.project_expected(resource, arguments)
-        observed = projection.project_observed(actual_state)
-    except EffectVerificationError as error:
-        raise ActionChainEffectProofError(
-            "readback cannot satisfy the sealed verification projection"
-        ) from error
-    expected_sha256 = canonical_sha256(expected)
-    observed_sha256 = canonical_sha256(observed)
-    if expected_sha256 != observed_sha256:
-        raise ActionChainEffectProofError(
-            "observed state differs from the independently expected state"
-        )
-    return VerifiedActionChainEffectProof(
-        expected=expected,
-        observed=observed,
-        expected_sha256=expected_sha256,
-        observed_sha256=observed_sha256,
+    return engine().chain_effect_proof(
+        projection, resource, arguments, actual_state, readback,
+        provider_accepted_at, verified_at, deadline,
     )
 
 

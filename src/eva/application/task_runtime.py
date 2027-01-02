@@ -92,6 +92,7 @@ def engine():
             "attention_reference",
             "chain_intent_matches", "chain_capability_matches", "chain_attempt_matches", "chain_provider_valid",
             "chain_effect_matches", "chain_result", "chain_readback",
+            "chain_effect_proof", "chain_stored_proof", "journal_effect_completion",
             "requires_read_grant", "state_read_target", "failed_state_target", "failed_inventory_target",
             "alternative_read", "verification_read", "learning_encode", "learning_parse", "learning_document_id",
             "public_fact_claim", "public_fact_witnesses", "public_fact_hint", "public_lookup_proof",

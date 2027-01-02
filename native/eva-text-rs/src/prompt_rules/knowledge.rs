@@ -164,7 +164,14 @@ fn completed_pair(user: &Obj<'_>, reply: &Obj<'_>) -> PyResult<bool> {
 }
 
 fn previous_question(item: &Obj<'_>, reply: &Obj<'_>, raw: &str) -> PyResult<bool> {
-    let closed_spoken = |question: &str| -> PyResult<Option<bool>> {
+    let closed_spoken = |question: &str, labeled: bool| -> PyResult<Option<bool>> {
+        if reply.getattr_opt("private_task_status")?.as_ref().is_some_and(yes) {
+            // The journal confirms only a status exchange. Match the complete
+            // original request with the very same grammar used for that read.
+            return Ok(Some(labeled && !continuing_instruction(question)
+                && !reply.getattr("text")?.contains("?")?
+                && crate::speech_turn::named_task_topic(question).is_some()));
+        }
         if let Some(valid) = crate::speech_turn::closed_calendar(item.py(), question)? {
             return Ok(Some(valid));
         }
@@ -190,7 +197,8 @@ fn previous_question(item: &Obj<'_>, reply: &Obj<'_>, raw: &str) -> PyResult<boo
                 return Ok(false);
             }
             let question = question.to_lowercase();
-            return Ok(closed_spoken(&question)?.unwrap_or_else(|| closed_request(&question)));
+            let labeled = frame.get_item(1)?.is_truthy()?;
+            return Ok(closed_spoken(&question, labeled)?.unwrap_or_else(|| closed_request(&question)));
         }
     }
     let parts = direct.call_method1("split_device", (raw,))?;
@@ -217,7 +225,7 @@ fn previous_question(item: &Obj<'_>, reply: &Obj<'_>, raw: &str) -> PyResult<boo
         return Ok(false);
     }
     if spoken {
-        if let Some(valid) = closed_spoken(&request)? {
+        if let Some(valid) = closed_spoken(&request, true)? {
             return Ok(valid);
         }
         if closed_request(&request) {

@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-import hashlib
 import hmac
 import re
+from types import MappingProxyType
 
-from eva.contracts.canonical_json import canonical_json_bytes, require_canonical_bytes
+from eva.contracts.base import JsonValue
+from eva.contracts.canonical_json import canonical_json_bytes, canonical_sha256, require_canonical_bytes
 
 
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _UNKNOWN_COST_POLICY = "block_autonomous_spend"
+_INSTALLER_CONTRACT = "EvaInstallerBudget/v2"
+_RUNTIME_CONTRACT = "EvaRuntimeResourceBudget/v2"
 
 
 class RuntimeResourceBudgetError(ValueError):
@@ -29,16 +32,51 @@ def _scope(value: object, *, label: str) -> str:
     return value
 
 
-def _integer(value: object, *, label: str, minimum: int, maximum: int) -> int:
-    if (
-        not isinstance(value, int)
-        or isinstance(value, bool)
-        or not minimum <= value <= maximum
-    ):
-        raise RuntimeResourceBudgetError(
-            f"runtime budget {label} is outside the safe range"
-        )
-    return value
+@dataclass(frozen=True, slots=True)
+class _Limit:
+    label: str
+    minimum: int
+    maximum: int
+
+    def contains(self, value: int) -> bool:
+        return self.minimum <= value <= self.maximum
+
+    def require_integer(self, value: object) -> None:
+        if not isinstance(value, int) or isinstance(value, bool) or not self.contains(value):
+            raise RuntimeResourceBudgetError(f"runtime budget {self.label} is outside the safe range")
+
+    def __str__(self) -> str:
+        return f"{self.minimum}..{self.maximum}"
+
+
+RECALL_TOKEN_RANGE = _Limit("recall context", 2_000, 4_000)
+RECALL_NODE_RANGE = _Limit("retrieval nodes", 20, 100)
+
+# This order determines the first diagnostic when more than one limit is invalid.
+_LIMITS = MappingProxyType({
+    "recall_context_tokens": RECALL_TOKEN_RANGE,
+    "retrieval_nodes": RECALL_NODE_RANGE,
+    "max_input_tokens": _Limit("input tokens", 4_000, 65_536),
+    "max_output_tokens": _Limit("output tokens", 100, 1_200),
+    "profile_context_tokens": _Limit("profile context", 100, 1_000),
+    "memory_records_per_person": _Limit("memory records", 100, 10_000),
+    "memory_bytes_per_person": _Limit("memory bytes", 1_048_576, 104_857_600),
+    "memory_records_per_group": _Limit("group memory records", 0, 100_000),
+    "memory_bytes_per_group": _Limit("group memory bytes", 0, 1_073_741_824),
+    "memory_records_per_project": _Limit("project memory records", 0, 100_000),
+    "memory_bytes_per_project": _Limit("project memory bytes", 0, 1_073_741_824),
+    "memory_records_per_installation": _Limit("installation memory records", 100, 1_000_000),
+    "memory_bytes_per_installation": _Limit("installation memory bytes", 1_048_576, 10_737_418_240),
+    "retention_days": _Limit("retention days", 7, 3_650),
+    "background_reflections_per_person_day": _Limit("person reflection count", 0, 100),
+    "background_reflections_per_installation_day": _Limit("installation reflection count", 0, 1_000),
+    "external_monthly_spend_cap_eur_cents": _Limit("external spend cap", 0, 1_000_000),
+})
+_BUDGET_KEYS = frozenset((*_LIMITS, "contract", "unknown_cost_policy"))
+
+
+def _installer_payload(limits: dict[str, int], policy: str) -> dict[str, JsonValue]:
+    return {"contract": _INSTALLER_CONTRACT, **limits, "unknown_cost_policy": policy}
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,144 +112,50 @@ class RuntimeResourceBudget:
             raise RuntimeResourceBudgetError("runtime budget source hash is invalid")
         if self.unknown_cost_policy != _UNKNOWN_COST_POLICY:
             raise RuntimeResourceBudgetError("runtime budget cost policy differs")
-        bounds = (
-            (self.recall_context_tokens, "recall context", 2_000, 4_000),
-            (self.retrieval_nodes, "retrieval nodes", 20, 100),
-            (self.max_input_tokens, "input tokens", 4_000, 65_536),
-            (self.max_output_tokens, "output tokens", 100, 1_200),
-            (self.profile_context_tokens, "profile context", 100, 1_000),
-            (self.memory_records_per_person, "memory records", 100, 10_000),
-            (
-                self.memory_bytes_per_person,
-                "memory bytes",
-                1_048_576,
-                104_857_600,
-            ),
-            (self.memory_records_per_group, "group memory records", 0, 100_000),
-            (
-                self.memory_bytes_per_group,
-                "group memory bytes",
-                0,
-                1_073_741_824,
-            ),
-            (
-                self.memory_records_per_project,
-                "project memory records",
-                0,
-                100_000,
-            ),
-            (
-                self.memory_bytes_per_project,
-                "project memory bytes",
-                0,
-                1_073_741_824,
-            ),
-            (
-                self.memory_records_per_installation,
-                "installation memory records",
-                100,
-                1_000_000,
-            ),
-            (
-                self.memory_bytes_per_installation,
-                "installation memory bytes",
-                1_048_576,
-                10_737_418_240,
-            ),
-            (self.retention_days, "retention days", 7, 3_650),
-            (
-                self.background_reflections_per_person_day,
-                "person reflection count",
-                0,
-                100,
-            ),
-            (
-                self.background_reflections_per_installation_day,
-                "installation reflection count",
-                0,
-                1_000,
-            ),
-            (
-                self.external_monthly_spend_cap_eur_cents,
-                "external spend cap",
-                0,
-                1_000_000,
-            ),
-        )
-        for value, label, minimum, maximum in bounds:
-            _integer(value, label=label, minimum=minimum, maximum=maximum)
-        for records, bytes_, label in (
-            (
-                self.memory_records_per_group,
-                self.memory_bytes_per_group,
-                "group",
-            ),
-            (
-                self.memory_records_per_project,
-                self.memory_bytes_per_project,
-                "project",
-            ),
-        ):
-            if (records == 0) != (bytes_ == 0):
+        for name, limit in _LIMITS.items():
+            limit.require_integer(getattr(self, name))
+        for scope in ("group", "project"):
+            records = getattr(self, f"memory_records_per_{scope}")
+            size = getattr(self, f"memory_bytes_per_{scope}")
+            if (records == 0) != (size == 0):
                 raise RuntimeResourceBudgetError(
-                    f"runtime {label} memory records and bytes must both be zero or non-zero"
+                    f"runtime {scope} memory records and bytes must both be zero or non-zero"
                 )
-        if self.memory_records_per_installation < max(
-            self.memory_records_per_person,
-            self.memory_records_per_group,
-            self.memory_records_per_project,
-        ):
-            raise RuntimeResourceBudgetError(
-                "runtime installation memory record budget is smaller than a scope budget"
-            )
-        if self.memory_bytes_per_installation < max(
-            self.memory_bytes_per_person,
-            self.memory_bytes_per_group,
-            self.memory_bytes_per_project,
-        ):
-            raise RuntimeResourceBudgetError(
-                "runtime installation memory byte budget is smaller than a scope budget"
-            )
-        if (
-            self.background_reflections_per_installation_day
-            < self.background_reflections_per_person_day
-        ):
+        for field, unit in (("memory_records_per", "record"), ("memory_bytes_per", "byte")):
+            total = getattr(self, f"{field}_installation")
+            if any(total < getattr(self, f"{field}_{scope}") for scope in ("person", "group", "project")):
+                raise RuntimeResourceBudgetError(
+                    f"runtime installation memory {unit} budget is smaller than a scope budget"
+                )
+        if self.background_reflections_per_installation_day < self.background_reflections_per_person_day:
             raise RuntimeResourceBudgetError(
                 "runtime installation reflection budget is smaller than person budget"
             )
-        if not hmac.compare_digest(
-            self.source_budget_sha256,
-            hashlib.sha256(canonical_json_bytes(self.budget_payload())).hexdigest(),
-        ):
+        if not hmac.compare_digest(self.source_budget_sha256, canonical_sha256(self.budget_payload())):
             raise RuntimeResourceBudgetError("runtime budget source hash differs")
 
-    def budget_payload(self) -> dict[str, object]:
-        return {
-            "background_reflections_per_installation_day": self.background_reflections_per_installation_day,
-            "background_reflections_per_person_day": self.background_reflections_per_person_day,
-            "contract": "EvaInstallerBudget/v2",
-            "external_monthly_spend_cap_eur_cents": self.external_monthly_spend_cap_eur_cents,
-            "max_input_tokens": self.max_input_tokens,
-            "max_output_tokens": self.max_output_tokens,
-            "memory_bytes_per_person": self.memory_bytes_per_person,
-            "memory_bytes_per_group": self.memory_bytes_per_group,
-            "memory_bytes_per_installation": self.memory_bytes_per_installation,
-            "memory_bytes_per_project": self.memory_bytes_per_project,
-            "memory_records_per_person": self.memory_records_per_person,
-            "memory_records_per_group": self.memory_records_per_group,
-            "memory_records_per_installation": self.memory_records_per_installation,
-            "memory_records_per_project": self.memory_records_per_project,
-            "profile_context_tokens": self.profile_context_tokens,
-            "recall_context_tokens": self.recall_context_tokens,
-            "retention_days": self.retention_days,
-            "retrieval_nodes": self.retrieval_nodes,
-            "unknown_cost_policy": self.unknown_cost_policy,
-        }
+    @classmethod
+    def from_limits(
+        cls, *, tenant_id: str, installation_id: str, **limits: int
+    ) -> "RuntimeResourceBudget":
+        """Seal the installer's complete set of limits. Stored budgets must supply their own hash."""
+        if limits.keys() != _LIMITS.keys():
+            raise RuntimeResourceBudgetError("runtime budget values are invalid")
+        return cls(
+            tenant_id=tenant_id,
+            installation_id=installation_id,
+            source_budget_sha256=canonical_sha256(_installer_payload(limits, _UNKNOWN_COST_POLICY)),
+            unknown_cost_policy=_UNKNOWN_COST_POLICY,
+            **limits,
+        )
 
-    def to_payload(self) -> dict[str, object]:
+    def budget_payload(self) -> dict[str, JsonValue]:
+        return _installer_payload({name: getattr(self, name) for name in _LIMITS}, self.unknown_cost_policy)
+
+    def to_payload(self) -> dict[str, JsonValue]:
         return {
             "budget": self.budget_payload(),
-            "contract": "EvaRuntimeResourceBudget/v2",
+            "contract": _RUNTIME_CONTRACT,
             "installation_id": self.installation_id,
             "source_budget_sha256": self.source_budget_sha256,
             "tenant_id": self.tenant_id,
@@ -238,30 +182,11 @@ class RuntimeResourceBudget:
             "installation_id",
             "source_budget_sha256",
             "tenant_id",
-        } or payload.get("contract") != "EvaRuntimeResourceBudget/v2":
+        } or payload.get("contract") != _RUNTIME_CONTRACT:
             raise RuntimeResourceBudgetError("runtime budget artifact is invalid")
         budget = payload.get("budget")
-        if not isinstance(budget, dict) or set(budget) != {
-            "background_reflections_per_installation_day",
-            "background_reflections_per_person_day",
-            "contract",
-            "external_monthly_spend_cap_eur_cents",
-            "max_input_tokens",
-            "max_output_tokens",
-            "memory_bytes_per_person",
-            "memory_bytes_per_group",
-            "memory_bytes_per_installation",
-            "memory_bytes_per_project",
-            "memory_records_per_person",
-            "memory_records_per_group",
-            "memory_records_per_installation",
-            "memory_records_per_project",
-            "profile_context_tokens",
-            "recall_context_tokens",
-            "retention_days",
-            "retrieval_nodes",
-            "unknown_cost_policy",
-        } or budget.get("contract") != "EvaInstallerBudget/v2":
+        if (not isinstance(budget, dict) or budget.keys() != _BUDGET_KEYS
+                or budget.get("contract") != _INSTALLER_CONTRACT):
             raise RuntimeResourceBudgetError("runtime budget values are invalid")
         tenant_id = _scope(payload.get("tenant_id"), label="tenant")
         installation_id = _scope(
@@ -276,31 +201,9 @@ class RuntimeResourceBudget:
             tenant_id=tenant_id,
             installation_id=installation_id,
             source_budget_sha256=source_hash,
-            recall_context_tokens=budget["recall_context_tokens"],  # type: ignore[arg-type]
-            retrieval_nodes=budget["retrieval_nodes"],  # type: ignore[arg-type]
-            max_input_tokens=budget["max_input_tokens"],  # type: ignore[arg-type]
-            max_output_tokens=budget["max_output_tokens"],  # type: ignore[arg-type]
-            profile_context_tokens=budget["profile_context_tokens"],  # type: ignore[arg-type]
-            memory_records_per_person=budget["memory_records_per_person"],  # type: ignore[arg-type]
-            memory_bytes_per_person=budget["memory_bytes_per_person"],  # type: ignore[arg-type]
-            memory_records_per_group=budget["memory_records_per_group"],  # type: ignore[arg-type]
-            memory_bytes_per_group=budget["memory_bytes_per_group"],  # type: ignore[arg-type]
-            memory_records_per_project=budget["memory_records_per_project"],  # type: ignore[arg-type]
-            memory_bytes_per_project=budget["memory_bytes_per_project"],  # type: ignore[arg-type]
-            memory_records_per_installation=budget["memory_records_per_installation"],  # type: ignore[arg-type]
-            memory_bytes_per_installation=budget["memory_bytes_per_installation"],  # type: ignore[arg-type]
-            retention_days=budget["retention_days"],  # type: ignore[arg-type]
-            background_reflections_per_person_day=budget[
-                "background_reflections_per_person_day"
-            ],  # type: ignore[arg-type]
-            background_reflections_per_installation_day=budget[
-                "background_reflections_per_installation_day"
-            ],  # type: ignore[arg-type]
-            external_monthly_spend_cap_eur_cents=budget[
-                "external_monthly_spend_cap_eur_cents"
-            ],  # type: ignore[arg-type]
-            unknown_cost_policy=budget["unknown_cost_policy"],  # type: ignore[arg-type]
+            unknown_cost_policy=budget["unknown_cost_policy"],
+            **{name: budget[name] for name in _LIMITS},
         )
 
 
-__all__ = ["RuntimeResourceBudget", "RuntimeResourceBudgetError"]
+__all__ = ["RECALL_NODE_RANGE", "RECALL_TOKEN_RANGE", "RuntimeResourceBudget", "RuntimeResourceBudgetError"]

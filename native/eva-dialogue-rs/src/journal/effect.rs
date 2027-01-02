@@ -93,6 +93,53 @@ pub(super) fn journal_effect_history<'p>(
     };
     check(good, error, "authorized effect timeline binding differs")
 }
+// Replay uses only the pair that passed the physical and authorization checks
+// in this transaction. A prepared or interrupted read cannot prove completion.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn journal_effect_completion<'p>(
+    physical: &Obj<'p>,
+    projection: &Obj<'p>,
+    resource: &Obj<'p>,
+    args: &Obj<'p>,
+    intent: &Obj<'p>,
+    attempt: &Obj<'p>,
+    deadline: &Obj<'p>,
+    step: &Obj<'p>,
+    latest: &Obj<'p>,
+    cp: &Obj<'p>,
+    error: &Obj<'p>,
+) -> PyResult<()> {
+    check(!physical.is_none(), error, "effect completion readback cardinality differs")?;
+    let readback = physical.get_item(0)?;
+    let observation = physical.get_item(1)?;
+    let proof = crate::action_validation::chain_stored_proof(
+        &intent.getattr("effect_intent_id")?,
+        projection,
+        resource,
+        args,
+        &readback,
+        &observation,
+        &attempt.getattr("updated_at")?,
+        &intent.getattr("updated_at")?,
+        deadline,
+        error,
+    )?;
+    let py = latest.py();
+    let msg = "verified effect released steps are invalid";
+    let event = data(latest)?;
+    check(event.is_instance_of::<PyDict>(), error, msg)?;
+    let raw = get(&event, "released_step_ids")?;
+    check(raw.is_instance_of::<PyList>(), error, msg)?;
+    let uuid = py.import(RESULT)?.getattr("UUID")?;
+    let released = PyList::empty(py);
+    for item in raw.try_iter()? {
+        released.append(super::advance::identity(&uuid, &item?, error, msg)?)?;
+    }
+    let expected = journal_effect_context(step, projection, &proof, &readback, &observation, &released)?;
+    journal_effect_verified(latest, cp, intent, &expected, error)
+}
+
 #[pyfunction]
 pub(super) fn journal_effect_verified(
     latest: &Obj<'_>,

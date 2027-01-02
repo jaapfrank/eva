@@ -5,7 +5,7 @@ use super::ledger::{check, reject, valid_payload};
 use super::*;
 use pyo3::types::PySet;
 
-fn identity<'p>(uuid: &Obj<'p>, raw: &Obj<'p>, error: &Obj<'p>, msg: &str) -> PyResult<Obj<'p>> {
+pub(super) fn identity<'p>(uuid: &Obj<'p>, raw: &Obj<'p>, error: &Obj<'p>, msg: &str) -> PyResult<Obj<'p>> {
     match uuid.call1((raw.str()?,)) {
         Err(e) if e.is_instance_of::<PyTypeError>(raw.py()) || e.is_instance_of::<PyValueError>(raw.py()) => {
             let err = PyErr::from_value(error.call1((msg,))?);

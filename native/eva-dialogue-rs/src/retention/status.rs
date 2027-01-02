@@ -240,7 +240,7 @@ fn retention_isolated<'p>(
     let queued = data(&events.get_item(0)?)?;
     let api = py.import(PEOPLE)?;
     let document = if !get(&queued, "content_erasure")?.is_none() {
-        api.call_method1("_erased_memory_status_source", (&queued,))?
+        crate::people_memory::people_memory_erased(&queued, true)?
     } else {
         api.call_method1("conversation_memory_document_from_outbox_data", (&queued,))?
     };

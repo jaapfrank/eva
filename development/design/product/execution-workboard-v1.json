@@ -10856,7 +10856,7 @@
           "sourceDocument": "development/docs/AFRONDINGSPLAN.md",
           "evidence": "development/evidence/product/subscription-voice-20261013/voice-fluency-20261019.json",
           "independentReview": "development/reviews/ha-query-latency-20261020.json",
-          "updatedAt": "2027-01-02T01:51:33+00:00",
+          "updatedAt": "2027-01-02T02:53:52+00:00",
           "physicalAcceptance": "not_observed_after_repair",
           "executionPlan": {
             "path": "development/evidence/product/subscription-voice-20261013/ha-query-latency-20261020.json",
@@ -10947,9 +10947,9 @@
             }
           },
           "currentCheck": {
-            "baseline": "0025f30455ecb45aa04c2d9c53ec9a409385e37b",
+            "baseline": "697b43554787e18b1fd1452d89a939934fd5fd79",
             "stage": "in_progress",
-            "observed": "De wand vond de taakstatus in 469 tot 853 ms. Het eerste audiosignaal begon pas na 1753 tot 2644 ms. De woningroute gaf bij vier vragen direct een meting. In het antwoord ontbrak afzonderlijk bewijs van de gebruikte bron.",
+            "observed": "Op #649 vond de wand de taak bij een open verbinding in 447 tot 508 ms. Na een stille herstart begon het eerste geluid na 5226 ms. De herhalingen kostten 628 en 607 ms. Na 69,5 seconden pauze verslechterde de mediaan over drie proeven van 3853 naar 5542 ms. De browser gebruikte een gesimuleerde microfoon. De fysieke luidspreker blijft onbevestigd. Vier woningvragen leverden elk een broncontrole zonder modeltokens op. De eerste liep nog via de tragere opdrachtroute.",
             "acceptance": "Een bewoner kan na rust een taak hervatten, een actuele meting navragen en van onderwerp wisselen. Eva bewaart de juiste bron, spreker, project en correcties. Een geweigerde actie, wachtrij of oud gegeven geldt nooit als voltooid resultaat. Controleer herhaling zonder dubbele uitvoering en meet het eerste audiosignaal apart van de taakopzoeking."
           }
         },
@@ -18302,7 +18302,7 @@
         "sourceDocument": "development/docs/AFRONDINGSPLAN.md",
         "evidence": "development/evidence/product/subscription-voice-20261013/voice-fluency-20261019.json",
         "independentReview": "development/reviews/ha-query-latency-20261020.json",
-        "updatedAt": "2027-01-02T01:51:33+00:00",
+        "updatedAt": "2027-01-02T02:53:52+00:00",
         "physicalAcceptance": "not_observed_after_repair",
         "executionPlan": {
           "path": "development/evidence/product/subscription-voice-20261013/ha-query-latency-20261020.json",
@@ -18393,9 +18393,9 @@
           }
         },
         "currentCheck": {
-          "baseline": "0025f30455ecb45aa04c2d9c53ec9a409385e37b",
+          "baseline": "697b43554787e18b1fd1452d89a939934fd5fd79",
           "stage": "in_progress",
-          "observed": "De wand vond de taakstatus in 469 tot 853 ms. Het eerste audiosignaal begon pas na 1753 tot 2644 ms. De woningroute gaf bij vier vragen direct een meting. In het antwoord ontbrak afzonderlijk bewijs van de gebruikte bron.",
+          "observed": "Op #649 vond de wand de taak bij een open verbinding in 447 tot 508 ms. Na een stille herstart begon het eerste geluid na 5226 ms. De herhalingen kostten 628 en 607 ms. Na 69,5 seconden pauze verslechterde de mediaan over drie proeven van 3853 naar 5542 ms. De browser gebruikte een gesimuleerde microfoon. De fysieke luidspreker blijft onbevestigd. Vier woningvragen leverden elk een broncontrole zonder modeltokens op. De eerste liep nog via de tragere opdrachtroute.",
           "acceptance": "Een bewoner kan na rust een taak hervatten, een actuele meting navragen en van onderwerp wisselen. Eva bewaart de juiste bron, spreker, project en correcties. Een geweigerde actie, wachtrij of oud gegeven geldt nooit als voltooid resultaat. Controleer herhaling zonder dubbele uitvoering en meet het eerste audiosignaal apart van de taakopzoeking."
         }
       },
