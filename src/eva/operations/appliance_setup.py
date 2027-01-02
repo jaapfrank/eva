@@ -74,7 +74,7 @@ from eva.operations.appliance_database_layout import database_layout
 from eva.operations.appliance_memory import hindsight_allocator_env, postgres_cache_mb
 from eva.operations.appliance_fastpath import ApplianceFastPathEngine, LocalDutchWakeWordDaemon, SpeechClip
 from eva.operations.voice_speaker_routing import (
-    begin_speaker_probe, clear_live_speaker_match, finish_speaker_probe, prepare_shared_voice_core_turn,
+    clear_live_speaker_match, observe_speaker, prepare_shared_voice_core_turn,
     record_live_speaker_match, recent_live_speaker_match, live_codex_reply, start_async_speaker_probe,
 )
 from eva.adapters.connectors.home_assistant_family_calendar import FAMILY_CALENDAR_ENV, configured_family_calendar_entity
@@ -3287,14 +3287,11 @@ class ApplianceSetupService:
         """Test live speaker recognition against enrolled household voiceprints without mutating profiles."""
         if not (audio_pcm_b64 := str(payload.get("audio_pcm_b64") or "").strip()):
             raise ApplianceSetupError("geen spraakopname ontvangen")
-        event, started_at = begin_speaker_probe(self)
-        try:
-            match = self._observe_speaker_pcm_if_valid(audio_pcm_b64)
-            if match is None:
-                raise ApplianceSetupError("stemopname was te kort voor herkenning (spreek ~0,5–2 sec)")
-            accepted = record_live_speaker_match(self, match, started_at=started_at, client_id=payload.get("client_id"), speaker_turn=payload.get("speaker_turn"))
-        finally:
-            finish_speaker_probe(self, event)
+        match, accepted = observe_speaker(
+            self, audio_pcm_b64, payload.get("client_id"), speaker_turn=payload.get("speaker_turn"),
+        )
+        if match is None:
+            raise ApplianceSetupError("stemopname was te kort voor herkenning (spreek ~0,5–2 sec)")
         monitor = payload.get("monitor_only") is True
         if not accepted and match.get("status") in {"household_voice_candidate", "unknown_voice"}:
             match = {"status": "superseded" if monitor else "unknown_voice"}

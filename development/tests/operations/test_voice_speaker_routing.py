@@ -209,6 +209,19 @@ def test_speaker_ordering_client_binding_and_call_reset(tmp_path: Path) -> None:
     assert aud_after == "guest"
 
 
+def test_unbound_connection_never_queries_the_preceding_speaker(monkeypatch):
+    from eva.operations import voice_speaker_routing as routing
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("unbound microphone queried previous speaker")
+
+    monkeypatch.setattr(routing, "_speaker_access", unexpected)
+    state = {"profile": {"language": "nl-NL", "owner_name": "PrivateMarker"}}
+    assert routing.voice_session_snapshot(object(), state, None) == {
+        "household": {"guest_mode_active": True, "language": "nl-NL"},
+    }
+
+
 def test_start_async_speaker_probe_records_match(tmp_path: Path) -> None:
     svc = _StubService(tmp_path)
     start_async_speaker_probe(svc, "AAAA", client_id="wall_test")
@@ -394,7 +407,9 @@ def test_private_references_are_valid_only_for_the_rechecked_speaker_and_admitte
         "room", ("keuken", True), "Wat is de luchtvochtigheid in de keuken?",
     )
     assert select("Hoe warm is het in de hal?", "owner-b", room) == ("room", ("hal", False), None)
-    assert select("Hoe warm is het in huis?") == ("home", None, None)
+    for words in ("Hoe warm is het in huis?", "Hoe warm is het?", "Hoe hoog is de luchtvochtigheid binnen?"):
+        assert select(words, previous_room=room) == ("room", None, None)
+    assert select("Welke lampen staan er aan?") == ("home", None, None)
     for words, prior_room, prior_task in ((quantity, room, None), (status, None, task)):
         denied = ("unbound", None, None)
         assert select(words, "owner-b", prior_room, prior_task) == denied
@@ -444,7 +459,7 @@ def test_private_task_result_stays_with_the_initial_owner_and_current_input(monk
     assert checks.call_count == (2 if change == "before_read" else 3)
     service._try_core_conversation_turn.assert_not_called()
     if change == "none":
-        assert answer == "Gecontroleerd resultaat." and turns.reader_identity == ("owner", "")
+        assert answer == "Gecontroleerd resultaat." and turns.reader_identity == ("owner", "", "owner-a")
         assert turns.task_ref is None
     else:
         assert "Gecontroleerd resultaat." not in answer and turns.reader_identity is None

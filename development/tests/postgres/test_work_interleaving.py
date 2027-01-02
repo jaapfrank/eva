@@ -265,8 +265,8 @@ def test_named_result_uses_the_assigned_subject_and_same_execution_only(monkeypa
         "generation": 2, "parent_task_id": spec.work_id, "work_id": "work:two"}),
         state="succeeded", created_at=NOW, updated_at=NOW, result=SimpleNamespace(output="De begroting is niet bekeken."))
     rows = [resumed]
-    service = SimpleNamespace(validate_authority=lambda turn: None, now=lambda: NOW, _owner={},
-                              store=SimpleNamespace(list_owned=lambda **kwargs: tuple(rows)))
+    service = SimpleNamespace(validate_authority=lambda turn: None,
+                              named_work_candidates=lambda turn, topic: tuple(rows))
 
     def find(topic, principal="owner"):
         question = ConversationTurn.private(turn.tenant_id, turn.installation_id, principal,
@@ -297,6 +297,48 @@ def test_named_result_uses_the_assigned_subject_and_same_execution_only(monkeypa
     resumed.spec = resumed.spec.model_copy(update={"parent_task_id": spec.work_id,
                                                   "source_ingress_sha256": "b" * 64})
     assert find("plattegrond") is None
+
+
+def test_named_work_checks_owner_and_fences_source_without_extra_transactions(delegated_engine):
+    import sqlalchemy as sa
+    import sqlalchemy.event as events
+
+    from eva.adapters.postgres.delegated_work import DelegatedWorkConflict, principal_bindings
+    from eva.adapters.postgres.work_reply import named_owner_work
+
+    _, service, _, _, message, start_digital = _private_work_fixture(delegated_engine, "named-locks")
+    identifier = start_digital(message(1, "Controleer de afspraak"))
+    question = message(2, "Hoe staat het met de afspraak?")
+    transactions, locks = [], []
+
+    def observe(connection, cursor, statement, parameters, context, executemany):
+        tx = connection.get_transaction()
+        if tx not in transactions:
+            transactions.append(tx)
+        if "pg_advisory_xact_lock(" in statement or "lock_conversation_source(" in statement:
+            locks.append(tx)
+
+    events.listen(delegated_engine, "before_cursor_execute", observe)
+    try:
+        found = named_owner_work(service, question, "afspraak", (question.conversation_id,))
+    finally:
+        events.remove(delegated_engine, "before_cursor_execute", observe)
+    assert found and found.spec.work_id == identifier
+    # Candidate listing, retention fence, journal, source authority and final recheck.
+    assert len(transactions) <= 5
+    assert len(locks) == 2 and locks[0] is locks[1]
+
+    other = ConversationTurn.private(question.tenant_id, question.installation_id, "guest",
+        question.conversation_id, "guest:2", question.text, question.occurred_at)
+    with pytest.raises(DelegatedWorkConflict):
+        service.named_work_candidates(other, "afspraak")
+    with delegated_engine.begin() as connection:
+        connection.execute(sa.update(principal_bindings).where(
+            principal_bindings.c.tenant_id == service.store.scope.tenant_id,
+            principal_bindings.c.principal_binding_id == service.principal_binding_id,
+        ).values(status="revoked"))
+    with pytest.raises(DelegatedWorkConflict):
+        service.named_work_candidates(question, "afspraak")
 
 
 def test_dashboard_room_followup_cannot_jump_hidden_or_tied_events(delegated_engine):

@@ -165,9 +165,7 @@ def named_owner_work(service, turn, topic: str, channels: tuple[str, ...], *, be
     from eva.adapters.postgres.work_source_retention import retained_source_guard
     from eva.application.direct_contact import routing_text
 
-    service.validate_authority(turn)
-    now = service.now()
-    rows = service.store.list_owned(**service._owner, query=topic, limit=9, retained_at=now)
+    rows = service.named_work_candidates(turn, topic)
     pattern = re.compile(r"(?<!\w)" + re.escape(topic) + r"(?!\w)", re.IGNORECASE)
     selected = None
     for work in task_engine().delegation_current_attempts(rows, turn):

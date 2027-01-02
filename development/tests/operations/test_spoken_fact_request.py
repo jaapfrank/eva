@@ -61,6 +61,8 @@ def test_followup_changes_only_the_requested_detail():
     assert parse_fact("En overmorgen?", TODAY, previous=rain) == FactRequest("weather", LATER, "rain")
     assert parse_fact("En de wind?", TODAY, previous=rain) == FactRequest("weather", TOMORROW, "wind")
     assert parse_fact("Hoe warm is het?", TODAY, previous=rain) == FactRequest("weather", TOMORROW, "temperature")
+    for location in ("thuis", "in huis", "binnen"):
+        assert parse_fact(f"Hoe warm is het {location}?", TODAY, previous=rain) is None
     assert parse_fact("En nu de wind?", TODAY, previous=rain) == FactRequest("weather", None, "wind")
     weekday = FactRequest("date", TODAY, "weekday")
     assert parse_fact("En morgen?", TODAY, previous=weekday) == FactRequest("date", TOMORROW, "weekday")
@@ -109,3 +111,38 @@ def test_read_plan_preserves_exact_followup_and_rejects_compound_actions():
         assert read(text, weekday) == (None, None, None)
     assert read("Welke lampen staan er aan?", weekday) == (None, None, "lees_status")
     assert read("Hoe warm is het in huis?", weekday) == (None, ("huis", None), "lees_klimaat")
+
+
+@pytest.mark.parametrize("question,location,humidity", [
+    ("Hé Eva, kun je me vertellen hoe warm het is in huis?", "huis", False),
+    ("Wat is de luchtvochtigheid thuis?", "thuis", True),
+    ("Hoeveel graden is het binnen?", "binnen", False),
+    ("Wat is de temperatuur?", "", False),
+    ("Hoe hoog is de luchtvochtigheid nu?", "", True),
+])
+def test_home_scope_is_never_an_implicit_room(question, location, humidity):
+    from eva.adapters.local_tokenizer import native_text
+
+    route = native_text()
+    request = (location, "luchtvochtigheid" if humidity else None)
+    assert route.voice_read(question, TODAY.weekday()) == (None, request, "lees_klimaat")
+    assert route.voice_room(question) == request
+    assert route.room_read_subject(question, ("keuken", True)) is None
+    assert not route.room_read_request(question)
+    assert route.room_read_explicit(question, ("zolder", False)) is None
+
+
+def test_weather_context_takes_priority_only_when_the_question_permits_it():
+    from eva.adapters.local_tokenizer import native_text
+    from eva.operations.spoken_fact_request import wall_followup
+
+    read = native_text().voice_read
+    for words in ("Hoe warm is het?", "Wat is de temperatuur?"):
+        expanded, kind = wall_followup(words, FORECAST, TODAY)
+        assert kind == FactRequest("weather", TOMORROW, "temperature")
+        assert read(expanded, TODAY.weekday()) == (("weather", 1, "temperature"), None, None)
+    for words in ("Hoe warm is het in huis?", "Hoe warm is het binnen?", "Wat is de temperatuur op zolder?"):
+        assert wall_followup(words, FORECAST, TODAY) == (words, None)
+    for words in ("Hoe warm is het in huis en in de keuken?", "Hoe warm is het? Zet het hoger.",
+                  "Hoe warm was het gisteren in huis?", "Wat is de luchtvochtigheid thuis? Bel me."):
+        assert read(words, TODAY.weekday()) == (None, None, None)

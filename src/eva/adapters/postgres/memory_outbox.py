@@ -377,14 +377,14 @@ class PostgresMemoryOutbox(PostgresScopedRole):
 
     @contextmanager
     def retention_guard(self):
-        """Serialize native retention and erasure across this installation's workers."""
+        """Serialize retention and erasure and expose the scoped lock transaction."""
         with self._engine.begin() as connection:
             self._scope(connection)
             connection.execute(
                 sa.text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
                 {"key": f"memory-native-stage:{self._scope_value.tenant_id}:{self._scope_value.installation_id}"},
             )
-            yield
+            yield connection
 
     @staticmethod
     def _dream_members(data, thread_id):

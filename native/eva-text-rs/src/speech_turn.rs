@@ -254,6 +254,9 @@ fn voice_private_route(
         }
         return Ok(if attached(task, speaker, now)? { ("task", None, None) } else { UNBOUND });
     }
+    if measurement.as_ref().is_some_and(RoomRequest::standalone) {
+        return Ok(("room", None, None));
+    }
     let previous = if attached(room, speaker, now)?
         && (1..=6).contains(&room.getattr("depth")?.extract::<usize>()?) {
         Some(room.getattr("subject")?.extract::<facts::RoomSubject>()?)

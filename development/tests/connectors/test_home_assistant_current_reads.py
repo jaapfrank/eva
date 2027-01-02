@@ -573,3 +573,84 @@ def test_registry_move_during_room_read_prevents_rest_by_old_label(home, capsys,
     assert room_answer(runtime, turn(), turn().text) is None
     rest.assert_not_called()
     assert _observations(capsys) == [("ha_subscribe_entities", "unavailable")]
+
+
+@pytest.mark.parametrize("channel,who", [
+    ("dashboard:fixture", "owner"), ("voice:room:owner", "owner"),
+    ("household:guest:1", "guest-room-visitor"),
+])
+def test_whole_home_needs_its_own_current_source_and_never_uses_another_room(home, capsys, channel, who):
+    runtime, _, context, socket = home
+    journal = runtime._journal.return_value
+    journal.execution.return_value = nullcontext()
+    journal.committed_reply.return_value = None
+    journal.recent.return_value = ()
+    journal.model_usage.return_value = ConversationModelUsage.unmeasured()
+    journal.commit_reply.side_effect = lambda t, reply: reply
+
+    def ask(question):
+        request = replace(turn(question, channel=channel, who=who), message_id=f"q{journal.admit.call_count}")
+        reply = PostgresHindsightMemoryRuntime._respond_admitted(runtime, request)
+        assert reply.model_usage.model_attempts == reply.model_usage.input_tokens == reply.model_usage.output_tokens == 0
+        runtime._conversation.respond.assert_not_called()
+        return reply
+
+    assert ask("Hoeveel graden is het nu?").text.endswith("?")
+    assert ask("Wat is de luchtvochtigheid?").text.endswith("?")
+    assert not _observations(capsys)
+    socket.delta({"a": {"climate.zone": {"s": "heat", "lc": 101, "a": {
+        "current_temperature": 26, "temperature": 27, "friendly_name": "Atelier"}}}})
+    reply = ask("Hoe warm is het in huis?")
+    if who == "owner":
+        assert reply.text == "De thermostaat meet nu 26 graden."
+    else:
+        assert reply.provider == "core:room-unavailable" and "Welke kamer" in reply.text and "26" not in reply.text
+    socket.delta({"a": {"climate.second": {"s": "heat", "lc": 101, "a": {
+        "current_temperature": 19.5, "temperature": 28}}}})
+    reply = ask("Hoe warm is het binnen?")
+    if who == "owner":
+        assert reply.text == "De thermostaten meten tussen 19,5 en 26 graden."
+    else:
+        assert "19" not in reply.text and "26" not in reply.text
+    assert _observations(capsys) == [("ha_subscribe_entities", "measured" if who == "owner" else "unavailable")] * 2
+    with context._lock:
+        context._registries["areas"].append({"area_id": "b", "name": "Huis"})
+        context._registries["entities"].append({"entity_id": "sensor.home", "area_id": "b"})
+    socket.delta({"a": {"sensor.home": {"s": "48", "lc": 101, "a": {
+        "device_class": "humidity", "unit_of_measurement": "%", "friendly_name": "Luchtvochtigheid"}}}})
+    humidity = ask("Hoe hoog is de luchtvochtigheid in huis?")
+    if who == "owner":
+        assert humidity.text == "De luchtvochtigheid in huis is nu 48 procent."
+    else:
+        assert humidity.provider == "core:room-unavailable" and "48" not in humidity.text
+    with context._lock:
+        context._registries["entities"].append({"entity_id": "climate.home", "area_id": "b"})
+    socket.delta({"a": {"climate.home": {"s": "heat", "lc": 101, "a": {
+        "current_temperature": 18, "temperature": 25, "friendly_name": "Privé"}}}})
+    assert ask("Hoe warm is het in huis?").text == "In huis is het nu 18 graden."
+    socket.delta({"c": {"climate.home": {"+": {"a": {"current_temperature": 19.5}}}}})
+    assert ask("Hé Eva, wat is nu de temperatuur in huis?").text == "In huis is het nu 19,5 graden."
+    assert _observations(capsys) == [
+        ("ha_subscribe_entities", "measured" if who == "owner" else "unavailable"),
+        ("ha_subscribe_entities", "measured"), ("ha_subscribe_entities", "measured"),
+    ]
+    with context._lock:
+        context._registries["areas"].append({"area_id": "b", "name": "Kantoor"})
+    assert ask("Hoe warm is het in huis?").provider == "core:room-unavailable"
+
+
+@pytest.mark.parametrize("reason", ["missing_device", "restored", "unavailable", "setpoint_only"])
+def test_thermostat_range_never_uses_a_partial_snapshot(home, reason):
+    _, _, context, socket = home
+    with context._lock:
+        context._registries["entities"].append({
+            "entity_id": "climate.second", "device_id": "missing" if reason == "missing_device" else "d",
+        })
+    attrs = {"temperature": 19} if reason == "setpoint_only" else {"current_temperature": 15}
+    if reason == "restored":
+        attrs["restored"] = True
+    socket.delta({"a": {
+        "climate.zone": {"s": "heat", "lc": 101, "a": {"current_temperature": 21}},
+        "climate.second": {"s": "unavailable" if reason == "unavailable" else "heat", "lc": 101, "a": attrs},
+    }})
+    assert context.home_temperature("huis") == (None, None)

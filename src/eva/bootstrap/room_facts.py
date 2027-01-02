@@ -11,6 +11,7 @@ from eva.application.cron_schedule import configured_timezone
 
 from eva.application.cancellation import WorkInterrupted, check_cancellation
 from eva.application.conversation import ConversationConflict, ConversationTurn
+from eva.application.guest_conversation import guest_turn
 from eva.application.initiative_execution import require_initiative_context
 from eva.operations.public_computation import classify_public
 from eva.operations.spoken_fact_request import ReadPlan, read_plan
@@ -69,11 +70,11 @@ class RoomMeasurement(str):
 
 
 class RoomUnavailable(RoomMeasurement):
-    """The live registry confirmed the area but supplied no unique measurement."""
+    """No unique measurement is available for the requested scope."""
 
 
 def _ambient(provider: Any, turn: ConversationTurn, question: dict[str, str | None], *,
-             entered: float, followup: bool, admitted: bool) -> str | None:
+             entered: float, followup: bool, admitted: bool, whole_home: bool) -> str | None:
     """One current measurement only. Never return names, setpoints, modes or other state."""
     from eva.operations.spoken_facts import _degrees, _fmt
 
@@ -83,22 +84,30 @@ def _ambient(provider: Any, turn: ConversationTurn, question: dict[str, str | No
 
     context = provider._device_context
     measure = getattr(context, "room_measurement", None)
-    resident = turn.audience.kind == "private_person" and not turn.conversation_id.startswith("household:guest:")
+    if turn.audience.kind != "private_person" or turn.audience.principal_id != turn.principal_id:
+        return None
+    resident = not guest_turn(turn)
     allow_sensor = resident and provider._principal_in_allowlist(turn) and provider.available_for(turn)
     if (followup or (admitted and resident)) and not allow_sensor:
         return None
     if callable(measure):
         known = False
+        bounds: tuple[int, float, float] | None = None
 
         def reading():
-            nonlocal known
+            nonlocal known, bounds
             if admitted and allow_sensor and isinstance(context, HomeAssistantDeviceContext):
+                if whole_home and not humidity:
+                    exact, bounds = context.home_temperature(room)
+                    return bounds[1] if bounds else exact
                 known, result = context.room_reading(room, humidity, allow_sensor=True)
                 return result
             return measure(room, humidity, allow_sensor=allow_sensor)
 
         received, value = _room_read("ha_subscribe_entities", entered, reading)
-        if received and known and value is None:
+        if received and bounds and value is not None:
+            return _thermostat_summary(bounds)
+        if received and known and value is None and not whole_home:
             quantity = "luchtvochtigheid" if humidity else "temperatuur"
             return RoomUnavailable(f"Ik kan de {quantity} in die kamer nu niet betrouwbaar vaststellen.")
         if not received:
@@ -108,9 +117,24 @@ def _ambient(provider: Any, turn: ConversationTurn, question: dict[str, str | No
         value = _thermostat(provider, room, humidity, inventory, entered=entered)
     if value is None:
         return None
+    if whole_home:
+        if humidity:
+            return RoomMeasurement(f"De luchtvochtigheid in huis is nu {_fmt(value)} procent.")
+        return RoomMeasurement(f"In huis is het nu {_degrees(value)}.")
     if humidity:
         return RoomMeasurement(f"De luchtvochtigheid is daar nu {_fmt(value)} procent.")
     return RoomMeasurement(f"Daar is het nu {_degrees(value)}.")
+
+
+def _thermostat_summary(bounds: tuple[int, float, float]) -> RoomMeasurement:
+    from eva.operations.spoken_facts import _degrees, _fmt
+
+    count, low, high = bounds
+    if count == 1:
+        return RoomMeasurement(f"De thermostaat meet nu {_degrees(low)}.")
+    if _fmt(low) == _fmt(high):
+        return RoomMeasurement(f"De thermostaten meten allemaal {_degrees(low)}.")
+    return RoomMeasurement(f"De thermostaten meten tussen {_fmt(low)} en {_degrees(high)}.")
 
 
 def room_answer(runtime: Any, turn: ConversationTurn, words: str, recent=None,
@@ -127,13 +151,23 @@ def room_answer(runtime: Any, turn: ConversationTurn, words: str, recent=None,
             return answer
     if len(words) > 240:
         return None
+    clarification = None
     try:
         now = datetime.now(configured_timezone(fallback="UTC"))
         if plan is None or plan.text != words or plan.now.date() != now.date():
             plan = read_plan(words, now)
         req, indoor = plan.fact, plan.indoor
-        if indoor and recent and native_text().prompt_needs_context(recent):
+        whole_home = bool(indoor and plan.action == "lees_klimaat")
+        if indoor and recent and native_text().prompt_needs_context(recent, indoor=bool(indoor["room"])):
             return None
+        if whole_home and indoor:
+            # A missing location is not a request for the previous room.
+            # An explicit house label must match the source, never a
+            # thermostat selected merely because it was first or unique.
+            if not indoor["room"]:
+                return RoomUnavailable("In welke ruimte wil je de luchtvochtigheid weten?" if indoor["humidity"] else
+                                       "Bedoel je de buitentemperatuur of die in een bepaalde kamer?")
+            clarification = RoomUnavailable("Ik heb geen eenduidige meting voor het hele huis. Welke kamer bedoel je?")
         reference = not indoor and recent and native_text().room_reference(turn, recent, words)
         if reference:
             room, humidity = reference
@@ -146,16 +180,17 @@ def room_answer(runtime: Any, turn: ConversationTurn, words: str, recent=None,
         from eva.providers.local_fact_route import _Station
         station = _station(runtime, turn)
         if station is None:
-            return None
+            return clarification
         check_cancellation()
-        result = (_ambient(station, turn, indoor, entered=entered, followup=bool(reference), admitted=admitted) if indoor
+        result = (_ambient(station, turn, indoor, entered=entered, followup=bool(reference),
+                           admitted=admitted, whole_home=whole_home) if indoor
                   else _weather(_Station(station), req, now))
         check_cancellation()
-        return result
+        return result or clarification
     except (WorkInterrupted, ConversationConflict):
         raise
     except (AttributeError, LookupError, ValueError, TypeError, OSError, RuntimeError, OverflowError):
-        return None
+        return clarification
 
 
 def _station(runtime: Any, turn: ConversationTurn) -> Any:
