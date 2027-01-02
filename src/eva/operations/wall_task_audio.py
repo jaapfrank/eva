@@ -184,7 +184,7 @@ def _decode(clip: _Clip, data: bytes, final: bool) -> str | None:
     return words.strip() if isinstance(words, str) and 0 < len(words) <= 240 else None
 
 
-def process(service, turns, turn_id, pcm, offset, final, on_active=None) -> str | None:
+def process(service, turns, turn_id, pcm, offset, final, on_active=None, recheck=None) -> str | None:
     """Consume consecutive 20 ms frames at sample offsets. Only a final clip may yield text."""
     if (not isinstance(turn_id, str) or not turn_id or len(turn_id) > 128
             or not isinstance(pcm, str)
@@ -196,6 +196,14 @@ def process(service, turns, turn_id, pcm, offset, final, on_active=None) -> str 
         samples = len(data) // 2
         can_start = offset == 0 and warm(service)
         opening = offset == 0 and samples >= 5120 and quiet < samples
+        # A muted connection needs no transcript. Overlap it with cold loading,
+        # including the ordinary handoff when no decoder will be available.
+        if opening and on_active:
+            with _LOCK:
+                first = id(turns) not in _clips
+            if first:
+                on_active()
+        waited = False
         with _LOCK:
             clip = _clips.get(id(turns))
             if clip is None and can_start:
@@ -203,6 +211,7 @@ def process(service, turns, turn_id, pcm, offset, final, on_active=None) -> str 
                 # loses the whole local turn. Use at most the quiet frames
                 # still needed for a final, never wait on a completed clip.
                 if opening and not final and quiet < _QUIET and _loading is not None and len(_clips) < 2:
+                    waited = True
                     _LOCK.wait_for(lambda: _loading is None, timeout=(_QUIET - quiet) / _RATE)
                     if id(turns) in _clips:
                         return None
@@ -215,12 +224,10 @@ def process(service, turns, turn_id, pcm, offset, final, on_active=None) -> str 
                 clip.busy = True
                 clip.samples += samples
                 clip.quiet = clip.quiet + quiet if quiet == samples else quiet
-        # The ordinary handoff still needs a muted reader when the decoder
-        # is cold or occupied. Only a validated, voiced opening can request it.
-        if on_active and opening:
-            on_active()
         if clip is None:
             return None
+        if waited and recheck:
+            recheck()
         words = _decode(clip, data, final)
     except Exception:
         discard(turns)

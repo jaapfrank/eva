@@ -65,6 +65,13 @@ def local_work_read(core_base_url: str, token_path: Path, method: str, path: str
             return result if isinstance(result, dict) else None
         finally:
             conn.close()
+    except TimeoutError:
+        if path == "/internal/v1/dashboard/work/spoken":
+            try:
+                print("eva_spoken_work status=timeout", flush=True)
+            except (OSError, ValueError):
+                pass
+        return None
     except (HTTPException, OSError, ValueError):
         return None
 

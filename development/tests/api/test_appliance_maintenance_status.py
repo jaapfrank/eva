@@ -21,6 +21,23 @@ PATH = "/internal/v1/maintenance/work-active"
 TOKEN = "fixture-local-maintenance-" + "x" * 50
 
 
+def test_spoken_timeout_logs_only_the_failure_and_never_retries(tmp_path, monkeypatch, capsys):
+    from unittest.mock import Mock
+    from eva.operations import appliance_maintenance_status as status
+
+    token = tmp_path / "token"
+    token.write_text(TOKEN)
+    conn = Mock()
+    conn.getresponse.side_effect = TimeoutError("sensitive content")
+    monkeypatch.setattr(status, "HTTPConnection", Mock(return_value=conn))
+    result = status.local_work_read("http://127.0.0.1", token, "POST", "/internal/v1/dashboard/work/spoken",
+                                    payload={"text": "private question"}, limit=32768)
+    assert result is None
+    conn.request.assert_called_once()
+    conn.close.assert_called_once()
+    assert capsys.readouterr().out.strip() == "eva_spoken_work status=timeout"
+
+
 def _headers(path=PATH):
     proof = hmac.new(
         TOKEN.encode(), f"eva-local-work-route-v1\nGET\n{path}".encode(), hashlib.sha256,

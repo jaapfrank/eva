@@ -21,6 +21,10 @@ from eva.application.conversation import ConversationConflict
 from eva.application.task_runtime import engine
 
 
+class _RegistryChanged(RuntimeError):
+    """An in-flight read no longer has the same device-to-room binding."""
+
+
 class HomeAssistantDeviceContext:
     def __init__(self, *, scope_sha256: str, clock=time.monotonic):
         self._scope_sha256 = scope_sha256
@@ -137,15 +141,20 @@ class HomeAssistantDeviceContext:
         waiter = threading.Event()
         with self._lock:
             if not self._ready():
+                if self._initial and (self._pending or self._refresh_again):
+                    raise _RegistryChanged("HA registry is refreshing")
                 raise RuntimeError("HA live context is not current")
             generation = self._generation
             number = self._send("ping")
             self._waiters[number] = waiter
         try:
-            if not waiter.wait(timeout):
-                raise TimeoutError("HA context read barrier expired")
+            received = waiter.wait(timeout)
             with self._lock:
-                if generation != self._generation or number in self._waiters or not self._stream_current():
+                if generation != self._generation:
+                    raise _RegistryChanged("HA registry changed during read")
+                if not received:
+                    raise TimeoutError("HA context read barrier expired")
+                if number in self._waiters or not self._stream_current():
                     raise RuntimeError("HA live context changed during read")
                 return project()
         finally:
@@ -208,7 +217,11 @@ class HomeAssistantDeviceContext:
                 # A malformed live registry must never retry by REST label alone.
                 raise ValueError("Invalid HA room projection") from exc
 
-        return self._read(project, timeout=0.65)
+        try:
+            return self._read(project, timeout=0.65)
+        except _RegistryChanged:
+            # A moved thermostat can still carry its former room in its ID.
+            return None
 
     def read_entity(self, entity_id: str) -> dict | None:
         """Read one exact entity only, never for effect verification."""

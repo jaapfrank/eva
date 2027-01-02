@@ -488,6 +488,9 @@ def test_cold_decoder_preserves_the_opening_until_the_last_quiet_frame(call, mon
     monkeypatch.setattr(display_stream, "prepare", Mock())
 
     def publish(predicate, timeout):
+        # Connect while the turn is still live. The reader is muted and no
+        # audio may be decoded if the turn changes during the wait.
+        reader.assert_called_once()
         wall._model, wall._first_decoder, wall._loading = (tmp_path, object()), decoder, None
         if event == "revoked":
             service._voice_call_client_bindings.clear()
@@ -522,7 +525,7 @@ def test_cold_decoder_preserves_the_opening_until_the_last_quiet_frame(call, mon
     else:
         decoder.AcceptWaveform.assert_not_called()
         assert turns.task_match is None
-    assert reader.call_count == int(event in ("ready", "final"))
+    assert reader.call_count == int(event != "silent")
     assert not wall._clips
     handler.assert_not_called()
 

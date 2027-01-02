@@ -405,3 +405,27 @@ def test_invalid_live_area_identity_cannot_fall_back_to_a_label(home, capsys, mo
     assert room_answer(runtime, turn(), turn().text) is None
     rest.assert_not_called()
     assert _observations(capsys) == [("ha_subscribe_entities", "failed")]
+
+
+@pytest.mark.parametrize("pong", [True, False])
+def test_registry_move_during_room_read_prevents_rest_by_old_label(home, capsys, monkeypatch, pong):
+    runtime, provider, context, socket = home
+    old = {"entity_id": "climate.atelier", "state": "heat", "attributes": {"current_temperature": 20}}
+    rest = Mock(return_value=[old])
+    monkeypatch.setattr(provider, "_fetch_states", rest)
+    with context._lock:
+        context._registries["entities"].append({"entity_id": old["entity_id"], "area_id": "a"})
+    socket.results["config/area_registry/list"] = [{"area_id": "a", "name": "Atelier"},
+                                                   {"area_id": "b", "name": "Andere"}]
+    socket.results["config/entity_registry/list"] = [{"entity_id": old["entity_id"], "area_id": "b"}]
+    socket.pongs = pong
+
+    def send(raw):
+        if json.loads(raw)["type"] == "ping":
+            socket.push({"id": 5, "type": "event", "event": {}})
+        socket.send(raw)
+
+    monkeypatch.setattr(context, "_sender", send)
+    assert room_answer(runtime, turn(), turn().text) is None
+    rest.assert_not_called()
+    assert _observations(capsys) == [("ha_subscribe_entities", "unavailable")]
