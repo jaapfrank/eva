@@ -111,7 +111,7 @@ function fixture(answer='Gelukt.',hold=false,opts={}) {
   window.evaStopRealtimeSession=()=>{};
   const pc={ontrack:e=>streams.push(e.streams[0]),addEventListener(){}};
   const dc={readyState:'open',send:raw=>acks.push(JSON.parse(raw)),addEventListener(){},onmessage:m=>ui.push(JSON.parse(m.data))};
-  window.evaBindCoreVoice(pc,dc,{protocol:'codex_v3',media:'input',session_id:'mic',turn_token:'opaque',task_audio:!!opts.firstTask,task_status_pattern:opts.statusPattern,room_read_pattern:opts.roomPattern,direct_dialogue:!!opts.direct,display_audio:!!opts.offload,display_pcm:!!opts.pcm,stream_preview:!!opts.early,prepare_voice:!!preview,prepare_audio:!!hint},null,()=>task ? task.sample : ({pcm:'synthetic-pcm',quiet:opts.quiet!==false}));
+  window.evaBindCoreVoice(pc,dc,{protocol:'codex_v3',media:'input',session_id:'mic',turn_token:'opaque',task_audio:!!opts.firstTask,task_playback_proof:opts.taskProof,task_status_pattern:opts.statusPattern,room_read_pattern:opts.roomPattern,direct_dialogue:!!opts.direct,display_audio:!!opts.offload,display_pcm:!!opts.pcm,stream_preview:!!opts.early,prepare_voice:!!preview,prepare_audio:!!hint},null,()=>task ? task.sample : ({pcm:'synthetic-pcm',quiet:opts.quiet!==false}));
   const send=m=>dc.onmessage({data:JSON.stringify(m)});
   const raw={}, track={kind:'audio',enabled:true};
   pc.ontrack({streams:[raw],track});
@@ -1078,6 +1078,35 @@ test('a final room question wins even without a matching fragment, other speech 
   assert.equal(f.jobs.length,1);
 });
 
+test('a muted Core read overlaps the single voice probe with a late final, never executes fragments',async t=>{
+  const f=fixture('Gemeten.',false,{direct:true,native:true,offload:true,early:true,
+    roomPattern:'en in de keuken',preview:()=>null});
+  t.after(()=>f.pc.evaCloseCore());
+  const turn={id:'u',role:'user',transcript:'En in de keuken?'};
+  const probes=[];
+  let release;
+  f.pc.evaHoldSpeaker=id=>{
+    probes.push(id);
+    f.pc.evaProbe={id,check:new Promise(resolve=>{release=resolve;}),reason:'submitted'};
+  };
+  const answer={type:'turn.created',turn:{role:'assistant',id:'muted'}};
+  f.send({type:'turn.created',turn});
+  f.send(answer); f.send(answer);
+  await tick();
+  assert.deepEqual(probes,['u']);
+  assert.equal(f.track.enabled,false);
+  assert.deepEqual(f.jobs,[]);
+  release();
+  await tick();
+  assert.deepEqual(f.jobs,[]);
+  const transcript='Nee, in de woonkamer.';
+  f.send({type:'turn.done',turn:{...turn,transcript}});
+  await tick();
+  assert.deepEqual(f.jobs.map(j=>j.transcript),[transcript]);
+  assert.equal(f.jobs[0].speaker_check,'submitted');
+  assert.deepEqual(f.scripts,['Gemeten.']);
+});
+
 test('direct speech announced before final user text does not submit a second request',async()=>{
   const f=fixture('Onnodig',false,{direct:true,native:true,offload:true});
   const turn={id:'u',role:'user',transcript:'Hoi Eva'};
@@ -1366,6 +1395,34 @@ for (const mode of ['first','repeat','different','correction','miss']) test('loc
     assert.equal(f.jobs[prior].transcript,corrected);
     assert.equal(f.jobs[prior].task_audio,undefined);
   }
+});
+
+for (const mode of ['local','final','interrupted','legacy','other']) test('task playback proof on the next verified status, '+mode,async t=>{
+  const task={matched:true,sample:{pcm:Buffer.alloc(32000).toString('base64'),samples:16000,quiet:true,captureId:1}};
+  const f=fixture('De kaart is geplaatst.',false,{direct:true,native:true,offload:true,early:true,pcm:true,
+    task,firstTask:true,statusPattern:'is de (kaart) klaar|hoe ver ben je',taskProof:mode==='legacy'?undefined:true,
+    played:mode!=='interrupted',preview:()=>null});
+  t.after(()=>f.pc.evaCloseCore());
+  if (mode!=='final') {
+    f.pc.evaTaskSpeaker=id=>({id,check:Promise.resolve(),reason:'submitted'});
+    f.pc.evaPreviewReady();
+    await tick();
+  }
+  async function say(id,transcript) {
+    const turn={id,role:'user',transcript};
+    f.send({type:'turn.created',turn});
+    f.send({type:'turn.done',turn});
+    await tick();
+  }
+  await say('provider','Is de kaart klaar?');
+  assert.equal(f.jobs.length,1);
+  assert.equal(f.jobs[0].played_turn_id,undefined);
+  if (mode==='other') await say('other','Hallo.');
+  await say('next','Hoe ver ben je?');
+  assert.equal(f.jobs.length,2);
+  assert.equal(f.jobs[1].played_turn_id,['local','final'].includes(mode)?f.jobs[0].turn_id:undefined);
+  await say('last','Hoe ver ben je?');
+  assert.equal(f.jobs[2].played_turn_id,undefined);
 });
 
 // Like the session pattern, exactly one capture holds the named subject.

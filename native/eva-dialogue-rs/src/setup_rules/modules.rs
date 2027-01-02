@@ -79,6 +79,33 @@ fn setup_module<'p>(
     Ok((path.into(), token, uid))
 }
 
+fn selected_voice(spec: &Obj<'_>, voice: &str) -> PyResult<String> {
+    if spec.get_item("voices")?.contains(voice)? {
+        Ok(voice.to_owned())
+    } else {
+        spec.get_item("default_voice")?.extract()
+    }
+}
+
+// Setup and all microphone surfaces use the same catalog and default.
+// Only reading saved preferences tolerates legacy or retired model IDs.
+#[pyfunction]
+fn live_voice_choice<'p>(config: &Map<'p>, models: &Map<'p>) -> PyResult<Map<'p>> {
+    let py = config.py();
+    let name = raw(config, "model", "")?;
+    let id = if name == "gemini-3.8-live" { "gemini-live-1" } else { &name };
+    let catalog = models.values();
+    let spec = match models.get_item(id)? {
+        Some(entry) => entry,
+        None => catalog.get_item(0)?,
+    };
+    let requested = get(config, "voice")?.extract::<String>().unwrap_or_default();
+    let voice = selected_voice(&spec, &requested)?;
+    let voices = spec.get_item("voices")?.extract::<Vec<String>>()?;
+    Ok(row!(py, "model"=>spec.get_item("model_id")?, "voice"=>voice, "voices"=>voices,
+        "transport"=>spec.get_item("transport")?, "models"=>catalog))
+}
+
 #[pyfunction]
 fn setup_realtime<'p>(d: &Map<'p>, previous: &Obj<'p>, models: &Obj<'p>) -> PyResult<(Map<'p>, Map<'p>)> {
     let py = d.py();
@@ -88,10 +115,7 @@ fn setup_realtime<'p>(d: &Map<'p>, previous: &Obj<'p>, models: &Obj<'p>) -> PyRe
         return Err(bad(py, "onbekend realtime spraakmodel"));
     }
     let spec = models.get_item(model)?;
-    let default = spec.get_item("default_voice")?.str()?.to_string();
-    let requested = text(d, "voice", &default)?;
-    let voice =
-        if spec.get_item("voices")?.contains(requested.trim())? { requested.trim() } else { &default };
+    let voice = selected_voice(&spec, text(d, "voice", "")?.trim())?;
     let key = text(d, "api_key", "")?;
     let key = key.trim();
     let allow = if d.contains("allow_paid_audio_api")? {
@@ -195,6 +219,7 @@ fn setup_display(config: &Map<'_>, d: &Map<'_>) -> PyResult<()> {
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(setup_module, m)?)?;
     m.add_function(wrap_pyfunction!(setup_realtime, m)?)?;
+    m.add_function(wrap_pyfunction!(live_voice_choice, m)?)?;
     m.add_function(wrap_pyfunction!(setup_ha_inventory, m)?)?;
     m.add_function(wrap_pyfunction!(setup_display, m)?)
 }

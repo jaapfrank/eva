@@ -1124,6 +1124,8 @@
     const id = ev.item_id || ev.turn?.id || ev.turn_id;
     if (start) {
       sess.voiceInputId = id;
+      sess.voicePendingCheck = null;
+      sess.voiceHeldCapture = undefined;
       // RTP can start playing before the final transcript. Seal only the
       // matching microphone window. Verification still requires actual words.
       if (sess.pc) sess.pc.evaHoldSpeaker = (input, recognition) => {
@@ -1131,16 +1133,15 @@
         mon.holdTurn?.();
         // Begin verification in parallel with the final transcript. No words,
         // no sample. submit() still awaits this same ID-bound check.
-        if (!sess.voiceHasWords) return;
+        sess.voiceHeldCapture ??= mon.captureId?.();
+        const check=()=>{
+          if (input === sess.voiceInputId && sess.voiceHasWords && !sess.voiceSampleSent) flushSpeaker();
+        };
         // A final local clip can still be decoding when the remote peer
         // delegates. Keep the sealed sample until one route claims it.
-        if (recognition) {
-          const capture=mon.captureId();
-          recognition.then(() => {
-            if (input === sess.voiceInputId && sess.voiceHasWords && !sess.voiceSampleSent &&
-                capture === mon.captureId()) flushSpeaker();
-          });
-        } else flushSpeaker();
+        const begin=()=>recognition ? recognition.then(check) : check();
+        if (sess.voiceHasWords) begin();
+        else sess.voicePendingCheck=begin;
       };
       // A displaced start has no isolated sample. The live window may
       // already contain the next speaker. Never submit it for this ID.
@@ -1169,11 +1170,22 @@
     }
     if (sess.voiceHasWords && !sess.voiceSampleSent && sess.voiceInputId && (words || start))
       mon.noteWords?.();
+    if (words && sess.voiceHasWords && sess.voicePendingCheck) {
+      const begin=sess.voicePendingCheck;
+      sess.voicePendingCheck=null;
+      begin();
+    }
     // A tool call, VAD marker or assistant response by itself is not speech.
     const ready = end || request || (role === 'assistant' && t === 'turn.created') ||
       t === 'conversation.item.input_audio_transcription.completed';
     function flushSpeaker() {
       sess.voiceSampleSent = true;
+      // The final text may outlive its sealed microphone window. A newer
+      // capture cannot verify these words, even on the fallback path.
+      if (sess.voiceHeldCapture!==undefined && sess.voiceHeldCapture!==mon.captureId?.()) {
+        if (sess.pc) sess.pc.evaProbe={id:sess.voiceInputId,reason:'displaced'};
+        return;
+      }
       const check=mon.flush?.();
       if (sess.pc && sess.voiceInputId) sess.pc.evaProbe={id:sess.voiceInputId,check,reason:mon.sampleStatus?.()};
     }
@@ -1651,7 +1663,7 @@
     }
     return {
       disconnect:stop,
-      append(bytes, onPlayed) {
+      append(bytes, onPlayed, lead=.085) {
         if (stopped || sealed || !bytes.length || bytes.length%2 || bytes.length>3840)
           throw Error('Invalid wall packet');
         const buf=ctx.createBuffer(1,bytes.length/2,24000);
@@ -1671,7 +1683,7 @@
         // Buffer the opening once. A late packet resumes at the next audio
         // quantum without adding another full startup delay to the sentence.
         const now=ctx.currentTime;
-        if (!next) next=now+(buffered ? 128/ctx.sampleRate : 0.085);
+        if (!next) next=now+Math.max(128/(ctx.sampleRate || 24000), buffered ? 0 : lead);
         else if (next<now) next=now+128/(ctx.sampleRate || 24000);
         node.start(next);
         next+=buf.duration;
@@ -1978,8 +1990,10 @@
     if (payload.direct_dialogue && cfg.bindSpeakerTurn) payload.bind_speaker_turn=true;
     if (payload.bind_speaker_turn && window.EvaDisplayNative) {
       payload.display_audio=true;
-      if (window.evaNativeMic && typeof ReadableStream==='function' && typeof TextDecoder==='function')
+      if (window.evaNativeMic && typeof ReadableStream==='function' && typeof TextDecoder==='function') {
         payload.display_pcm=true;
+        payload.task_playback_proof=true;
+      }
     }
     if (cfg.localPreview && payload.for_live_call && !cfg.readFor) payload.local_preview=true;
     if (cfg.readFor) {
@@ -2626,7 +2640,7 @@
     const seen = new Set();
     const speak=!direct ? null : nativeDialogue
       ? displayAudio(pc,sink,stop.signal,offload) : dialogueAudio(pc,ctx,output,stop.signal);
-    let question, reader, playing, playedRoom, generation=0, inputId='', closed=false, rendering=false;
+    let question, reader, playing, playedRead, generation=0, inputId='', closed=false, rendering=false;
     let tailTimer, displacedStart, interrupted=false;
     const pastAnswers=new Set();
     const counts=pc.evaDelivery={handoffs:0, no_final:0, submitted:0, core_replies:0, played_replies:0};
@@ -2690,6 +2704,10 @@
       // length of the conversation or the time taken to finish a sentence.
       q.timer=setTimeout(()=>incomplete(q),q.id===acknowledged ? 8000 : 25000);
     }
+    function holdSpeaker(id) {
+      const local=draft?.id===id && draft.task;
+      pc.evaHoldSpeaker?.(id, local?.final && !local.failed ? local.chain : null);
+    }
     function silence() {
       if (direct && question) {
         interrupted=true;
@@ -2705,7 +2723,7 @@
     function handoff(q) {
       if (!q || q!==question || !q.words || seen.has(q.id) || closed) return;
       silence();
-      submit(q.id,q.words,false,null,q.playedRoom);
+      submit(q.id,q.words,false,null,q.playedRead);
     }
     // One short synthesized output can be played again in this call.
     // No microphone samples, transcript, storage or cross-call lookup.
@@ -2856,7 +2874,7 @@
     function cancel() {
       // Retire the interrupted input as well as its reply before a new turn takes over.
       if (question) seen.add(question.id);
-      playedRoom=undefined;
+      playedRead=undefined;
       repeat=null;
       displacedStart=null;
       silence();
@@ -2996,6 +3014,20 @@
             buffer.onerror=cancelFile;
           }
           let rest='', size=0, count=0;
+          const frameMs=res.headers.get('X-Eva-PCM-Frame-Ms')==='40' ? 40 : 80;
+          let opening=pcm ? [] : null;
+          const onPlayed=()=>{
+            if (!finished && active() && timing) timing.play_ms=elapsed();
+          };
+          function startPcm(done) {
+            if (!opening?.length) return;
+            // Spend only the missing playout lead. A full batch in this
+            // network read already covers the next packet's arrival.
+            const readyMs=opening.reduce((n,bytes)=>n+bytes.length,0)/48;
+            const lead=done ? 0 : (frameMs+5-Math.max(0,readyMs-frameMs))/1000;
+            for (const bytes of opening) pcm.append(bytes,onPlayed,lead);
+            opening=null;
+          }
           while (current()) {
             const chunk=await stream.read();
             if (!current() || chunk.done || (size+=chunk.value.length)>(pcm ? 4100000 : 2300000)) return cancelFile();
@@ -3010,7 +3042,10 @@
                 clearTimeout(idle);
                 complete=true;
                 stage(4);
-                if (pcm) finish(await pcm.drain() && current());
+                if (pcm) {
+                  startPcm(true);
+                  finish(await pcm.drain() && current());
+                }
                 else media.endOfStream();
                 return;
               }
@@ -3019,9 +3054,8 @@
                 return cancelFile();
               const bytes=Uint8Array.from(atob(packet),ch=>ch.charCodeAt(0));
               if (pcm) {
-                pcm.append(bytes,()=>{
-                  if (!finished && active() && timing) timing.play_ms=elapsed();
-                });
+                if (opening) opening.push(bytes);
+                else pcm.append(bytes,onPlayed);
                 if (timing) {
                   if (!count) timing.queue_ms=elapsed();
                   timing.pcm_blocks=count+1;
@@ -3036,6 +3070,7 @@
               idle=setTimeout(timedOut,8000);
               count++;
             }
+            startPcm(false);
           }
         }
         load().catch(cancelFile);
@@ -3071,6 +3106,7 @@
         !sameTaskQuestion(task.phrase,words);
     }
     function interruptTask(task) {
+      playedRead=undefined;
       generation++;
       fileStop?.();
       task.resolve(false);
@@ -3081,7 +3117,7 @@
         return;
       }
       seen.add(id);
-      playedRoom=undefined;
+      playedRead=undefined;
       const gen = generation;
       const active = () => live(gen);
       // Only counters for the latest live response. Zero is receipt of
@@ -3103,12 +3139,13 @@
             if (!active()) return;
           }
           const visual=!task && offload && !window.evaWallPrivate && wantsDocument(transcript);
+          const proof=pcmAudio && playedTurn && (playedTurn.room ? roomRead : taskStatus)?.test(taskWords(transcript));
           counts.submitted++;
           const res = await fetch('/internal/v1/appliance/living/realtime/turn', {
             method:'POST', credentials:'same-origin', headers:{'Content-Type':'application/json'},
             signal:stop.signal,body:JSON.stringify({session_id:data.session_id, turn_token:data.turn_token,
               ...(offload && probe?.id===id && probe.reason ? {speaker_check:probe.reason} : {}),
-              ...(pcmAudio && playedTurn && roomRead?.test(taskWords(transcript)) ? {played_turn_id:playedTurn} : {}),
+              ...(proof ? {played_turn_id:playedTurn.id} : {}),
               turn_id:id,...(task ? {task_audio:true} : {transcript}),...(visual ? {show_on_wall:true} : {}),...(streamAudio ? {stream_audio:true} : {})})
           });
           if (!res.ok || !active()) return;
@@ -3147,7 +3184,8 @@
             interrupted=false;
             counts.played_replies++;
             // drain() has finished every PCM packet, including voiced input.
-            if (pcmAudio && roomReading && !task) playedRoom=id;
+            if (pcmAudio && ((roomReading && !task) || (taskAudio && data.task_playback_proof===true)))
+              playedRead={id,room:roomReading};
             if (!task && taskAudio && pcmAudio && earlyWall && data.protocol==='codex_v3') {
               taskCapture=true;
               pc.evaTaskCapture?.(true);
@@ -3424,8 +3462,7 @@
           // A bare VAD start without a handoff still does nothing.
           if (!question && !busy && candidate?.start.turn.id===pendingId) confirm();
           if (question?.id===pendingId) {
-            const local = draft?.id === pendingId && draft.task;
-            pc.evaHoldSpeaker?.(pendingId, local?.final && !local.failed ? local.chain : null);
+            holdSpeaker(pendingId);
             waitForFinal(question);
           }
           speak(false);
@@ -3444,6 +3481,14 @@
         const q=question;
         const rid=m.turn?.id || m.turn_id || m.item?.turn_id;
         if (q?.coreRead) {
+          // A muted provider answer marks the same speech boundary as a
+          // direct answer. Verify in parallel, never submit draft words.
+          if (m.type==='turn.created' && rid && !pastAnswers.has(rid) && !q.earlyAnswer &&
+              !candidate && !busy && !interrupted && !fileStop && q.id===inputId &&
+              q.id!==acknowledged && repeat?.providerId!==inputId) {
+            q.earlyAnswer=rid;
+            holdSpeaker(q.id);
+          }
           if (rid && m.turn?.role==='assistant') pastAnswers.add(rid);
           return;
         }
@@ -3521,7 +3566,7 @@
       }
       if (offload && m.type==='input_audio_buffer.speech_stopped' && inputId &&
           (m.item_id || m.turn_id)===inputId) {
-        pc.evaHoldSpeaker?.(inputId);
+        holdSpeaker(inputId);
         return;
       }
       if (m.type==='input_transcript.added') {
@@ -3687,8 +3732,9 @@
     function confirm() {
       if (!candidate) return;
       displacedStart=null;
-      const previous=playedRoom;
-      playedRoom=undefined;
+      // The late provider copy of a local task is still the same turn.
+      const previous=repeat && playedRead?.id===repeat.id ? undefined : playedRead;
+      if (previous) playedRead=undefined;
       if (draft?.early) {
         clearTimeout(draft.hintTimer);
         if (repeat && !repeat.providerId) repeat.providerId=candidate.start.turn.id;
@@ -3698,7 +3744,7 @@
       window.evaCloseDocument?.();
       inputId=candidate.start.turn.id;
       if (direct) {
-        question={id:inputId,visual:offload && wantsDocument(candidate.words),playedRoom:previous};
+        question={id:inputId,visual:offload && wantsDocument(candidate.words),playedRead:previous};
         if (pcmAudio) {
           nextTiming();
           speak.wake?.()?.catch(()=>{});

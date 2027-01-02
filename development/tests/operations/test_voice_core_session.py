@@ -239,7 +239,7 @@ def wall_open(local_reader, monkeypatch, tmp_path):
         monkeypatch.setattr(hub, "negotiate_openai_or_codex_webrtc", dial)
         offer = dict(offer_sdp="v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=sendrecv\r\n",
                      for_live_call=True, direct_dialogue=True, core_voice=1, bind_speaker_turn=True,
-                     display_audio=True, display_pcm=event != "no_pcm", task_audio=True,
+                     display_audio=True, display_pcm=event != "no_pcm", task_audio=True, task_playback_proof=True,
                      client_id="" if event == "empty" else "display_screen")
         return ApplianceSetupService.start_realtime_webrtc_session(
             service, offer, private_pocket_cookie="pocket" if event == "pocket" else None)
@@ -267,6 +267,7 @@ def test_opening_releases_unbound_reader(call, wall_open, local_reader, monkeypa
     else:
         response = wall_open(service, event)
         _, turns = microphone(service._realtime_hub, response)
+        assert bool(response.get("task_playback_proof")) == turns.task_playback_proof == (event != "no_pcm")
         assert turns.reader is None
         if event == "pocket":
             assert response["private_pocket"]
@@ -825,6 +826,7 @@ def test_first_spoken_task_read_only_miss_and_fresh_result(call, monkeypatch):
 
 @pytest.mark.parametrize("event", [
     "changed", "different_owner", "guest", "lost_label", "expired", "interrupted", "gone", "home",
+    "played", "wrong_playback", "missing_playback",
 ])
 def test_local_task_followup_needs_completed_audio_and_same_fresh_speaker(call, monkeypatch, event):
     import asyncio
@@ -886,15 +888,19 @@ def test_local_task_followup_needs_completed_audio_and_same_fresh_speaker(call, 
         submit_voice_turn(service, dict(request, turn_id="home", transcript="Hoe warm is het binnen?"))
 
     final = dict(request, transcript="Hoe ver ben je?", stream_audio=True)
+    if event in {"played", "wrong_playback", "missing_playback"}:
+        turns.task_playback_proof = True
+        if event != "missing_playback":
+            final["played_turn_id"] = "local_1" if event == "played" else "other"
     result = submit_voice_turn(service, final)
     with pytest.raises(InactiveTurn):
         submit_voice_turn(service, final)
     assert turns.task_ref is None and token not in repr(result)
-    if event in {"changed", "gone"}:
+    if event in {"changed", "gone", "played"}:
         assert lookup.call_count == 2
         payload = lookup.call_args.kwargs["payload"]
         assert payload["task_ref"] == token and payload["text"].endswith(final["transcript"])
-        assert result["text"] == ("De kaart is geplaatst." if event == "changed" else UNCONFIRMED_WORK)
+        assert result["text"] == (UNCONFIRMED_WORK if event == "gone" else "De kaart is geplaatst.")
         service._try_core_conversation_turn.assert_not_called()
     else:
         lookup.assert_called_once()
@@ -905,6 +911,50 @@ def test_local_task_followup_needs_completed_audio_and_same_fresh_speaker(call, 
         else:
             assert after_unbound_turn(sent.args[0])
         assert result["text"] == "Welke opdracht?"
+
+
+@pytest.mark.parametrize("event", ["played", "interrupted", "missing", "other", "switch", "newline", "history"])
+def test_core_task_playback_cannot_borrow_a_previous_speaker_or_turn(call, monkeypatch, event):
+    import asyncio
+    from eva.application.direct_contact import after_unbound_turn
+    from eva.operations import display_stream, voice_speaker_routing as routing, wall_dashboard, wall_task_audio
+    from eva.operations.appliance_core_reply import PrivateTask
+    from eva.operations.voice_core_session import microphone
+
+    service, request, handler = call
+    _, turns = microphone(service._realtime_hub, request)
+    turns.server_audio = turns.server_pcm = turns.bind_speaker_turn = turns.task_playback_proof = True
+    service._load_state = lambda: {}
+    service.private_pocket_handoff = None
+    service._foreground_work = Mock()
+    service._try_core_conversation_turn = Mock(side_effect=[
+        (PrivateTask("Nog bezig."), None), ("Volgende beurt.", None),
+    ])
+    handler.side_effect = lambda text: routing.live_codex_reply(
+        service, voice.current_codex_voice_call(), text, routing.prepare_shared_voice_core_turn, timeout=2,
+    )
+    monkeypatch.setattr(wall_dashboard, "wall_guest", lambda *_: False)
+    monkeypatch.setattr(display_stream, "prepare", lambda *a, **k: None)
+    monkeypatch.setattr(wall_task_audio, "warm", lambda _: True)
+    identity = {"display_name": "Test", "similarity_pct": 90}
+    probe = Mock(return_value=(identity, "owner-test", "owner", None))
+    monkeypatch.setattr(routing, "_speaker_route", probe)
+    first = dict(request, turn_id="first", transcript="Is de plattegrond gelukt?", stream_audio=True)
+    result = submit_voice_turn(service, first)
+    assert result["task_audio"] and turns.task_ref and turns.task_ref.token is None
+    output = turns.reader = display_stream._Output(capacity=3)
+    output.packets.put_nowait("AQI=")
+    output.packets.put_nowait(None)
+    asyncio.run(_play_reply(service, first, result["text"], event))
+    suffix = {"newline": "\n", "history": "\n[Eerder in dit lopende spraakgesprek: x]"}.get(event, "")
+    final = dict(request, turn_id="next", transcript="Hoe ver ben je?" + suffix, stream_audio=True)
+    if event not in {"missing", "newline", "history"}:
+        final["played_turn_id"] = "alien" if event == "other" else "first"
+    if event == "switch":
+        probe.return_value = (identity, "owner-other", "owner", None)
+    submit_voice_turn(service, final)
+    assert service._try_core_conversation_turn.call_count == 2
+    assert after_unbound_turn(service._try_core_conversation_turn.call_args.args[0]) == (event != "played")
 
 
 @pytest.mark.parametrize("role", ["owner", "guest"])
@@ -971,10 +1021,11 @@ def test_repeat_needs_local_match_and_a_fresh_owner_check(call, monkeypatch, rol
             stream = speak(service, dict(current, speech_for=tid, text=repeated["text"]))
             assert isinstance(stream, StreamingResponse)
             assert stream.headers["X-Eva-Buffered-Audio"] == "1"
+            assert "X-Eva-PCM-Frame-Ms" not in stream.headers
             assert len(asyncio.run(consume(stream))) == 228
             assert turns.last_clip and turns.last_clip[1] == 130.0
             assert turns.reader is output and not output.stop.is_set()
-            assert output.idle_since == pytest.approx(now + 226 * .08)
+            assert output.idle_since == pytest.approx(now + 227 / 24000)
         assert not warmups
         clock.monotonic = lambda: 130.0
         assert prepare_voice_audio(service, dict(hint, turn_id="local_3", pcm="AA==", offset=0, final=True))["matched"]

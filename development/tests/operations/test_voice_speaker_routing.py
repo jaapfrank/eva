@@ -9,6 +9,8 @@ import threading
 import time
 from typing import Any
 
+import pytest
+
 from eva.operations.voice_speaker_routing import (
     bind_live_call_client,
     clear_live_speaker_match,
@@ -369,6 +371,83 @@ def test_smart_home_calendar_instructions_authorize_verified_owner_and_restrict_
     non_owner_instr = "\n".join(actions.conversation_instructions(non_owner_turn, (SMART_HOME_LIVE.name,)))
     assert "read_calendars" not in non_owner_instr
     assert "read_family_calendar" in non_owner_instr
+
+
+def test_private_references_are_valid_only_for_the_rechecked_speaker_and_admitted_turn():
+    from eva.adapters.local_tokenizer import native_text
+    from eva.operations.voice_core_session import _RoomReference, _TaskReference
+
+    route = native_text().voice_private_route
+    label = "[Stemherkenning: geverifieerde spreker is Test (93% stemmatch)] "
+    room = _RoomReference(("keuken", False), "owner-a", "u1", 110)
+    task = _TaskReference("x" * 32, "owner-a", "local_1", 110)
+    quantity = "En de luchtvochtigheid?"
+    status = "Is het nu gelukt?"
+
+    def select(words, speaker="owner-a", previous_room=None, previous_task=None, now=100):
+        return route(words, label + words, speaker, previous_room, previous_task, now)
+
+    assert select(status, previous_task=task) == ("task", None, None)
+    assert select("Is de offerte klaar?", previous_task=task) == ("core", None, None)
+    assert select(status) == ("core", None, None)
+    assert select(quantity, previous_room=room) == (
+        "room", ("keuken", True), "Wat is de luchtvochtigheid in de keuken?",
+    )
+    assert select("Hoe warm is het in de hal?", "owner-b", room) == ("room", ("hal", False), None)
+    assert select("Hoe warm is het in huis?") == ("home", None, None)
+    for words, prior_room, prior_task in ((quantity, room, None), (status, None, task)):
+        denied = ("unbound", None, None)
+        assert select(words, "owner-b", prior_room, prior_task) == denied
+        assert select(words, "", prior_room, prior_task) == denied
+        assert select(words, "owner-a", prior_room, prior_task, now=110) == denied
+        assert route(words, words, "owner-a", prior_room, prior_task, 100) == denied
+        assert route(words, label + "Anders", "owner-a", prior_room, prior_task, 100) == denied
+    assert select(quantity, previous_room=room._replace(delivered=True))[0] == "unbound"
+    assert select(quantity, previous_room=room._replace(depth=7))[0] == "unbound"
+    assert select(status, previous_task=task._replace(delivered=True))[0] == "unbound"
+
+
+@pytest.mark.parametrize("change", ["none", "before_read", "after_read", "new_input"])
+def test_private_task_result_stays_with_the_initial_owner_and_current_input(monkeypatch, change):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from eva.operations import voice_core_session as session, voice_speaker_routing as routing
+    from eva.operations.appliance_core_reply import PrivateTask
+
+    turns = session.CoreTurns()
+    turns.server_audio = turns.server_pcm = True
+    turns.admit("u2")
+    # Simulate the reference already checked and transferred by CoreTurns.admit.
+    # A speaker change before the first recheck must block even a matching token.
+    speaker = "owner-b" if change == "before_read" else "owner-a"
+    turns.task_ref = session._TaskReference("x" * 32, speaker, "local_1", time.monotonic() + 30)
+    call = SimpleNamespace(session_id="test", speaker_turn="test:u2", check_live=lambda: None,
+                           extensions={"core_turns": turns})
+    service = SimpleNamespace(private_pocket_handoff=None, _foreground_work=Mock(), _voice_sample_gates={"test": True},
+                              _try_core_conversation_turn=Mock())
+    identity = {"display_name": "Test", "similarity_pct": 93}
+    first = (identity, "owner-a", "owner", None)
+    other = (identity, "owner-b", "owner", None)
+    checks = Mock(side_effect=[first, other if change == "before_read" else first,
+                               other if change == "after_read" else first])
+    monkeypatch.setattr(routing, "_speaker_route", checks)
+
+    def read(*args, **kwargs):
+        if change == "new_input":
+            turns.admit("u3")
+        return PrivateTask("Gecontroleerd resultaat."), None
+
+    lookup = Mock(side_effect=read)
+    monkeypatch.setattr(session, "read_spoken_task", lookup)
+    answer = routing.live_codex_reply(service, call, "Hoe ver ben je?", prepare_shared_voice_core_turn, timeout=2)
+    assert lookup.call_count == int(change != "before_read")
+    assert checks.call_count == (2 if change == "before_read" else 3)
+    service._try_core_conversation_turn.assert_not_called()
+    if change == "none":
+        assert answer == "Gecontroleerd resultaat." and turns.reader_identity == ("owner", "")
+        assert turns.task_ref is None
+    else:
+        assert "Gecontroleerd resultaat." not in answer and turns.reader_identity is None
 
 
 def test_other_display_stop_does_not_remove_current_bound_match(tmp_path: Path):

@@ -121,7 +121,7 @@ def test_pcm_preserves_samples_and_flushes_the_tail(voice_call, monkeypatch, cap
     codec.send(SimpleNamespace(planes=[samples + b"pad"], samples=len(samples)//2))
     codec.send(None)
     blocks = capsys.readouterr().out.splitlines()
-    assert [len(base64.b64decode(b)) for b in blocks] == [3840, 3840, 2]
+    assert [len(base64.b64decode(b)) for b in blocks] == [1920] * 4 + [2]
     assert b"".join(base64.b64decode(b) for b in blocks) == samples
     service, request, handler = voice_call
     _, turns = microphone(service._realtime_hub, request)
@@ -465,3 +465,106 @@ def test_only_delivered_task_keeps_reader_until_clip_or_transport_deadline(monke
     assert not output.expired()
     now += .02
     assert output.expired()
+
+
+@pytest.mark.parametrize("private_task, frames", [(False, 240), (True, 640)])
+@pytest.mark.parametrize("extra", [0, 2])
+def test_pcm_clip_limit_counts_both_partial_packets(monkeypatch, private_task, frames, extra):
+    import base64
+
+    now = 100.0
+    monkeypatch.setattr(ds, "time", SimpleNamespace(monotonic=lambda: now))
+    turns = CoreTurns()
+    turns.server_pcm = True
+    output = turns.reader = ds._Output(capacity=frames + 2)
+    output.reusable = True
+    for size in (960, *([1920] * (frames - 1)), 960 + extra):
+        output.packets.put_nowait(base64.b64encode(bytes(size)).decode())
+    output.packets.put_nowait(None)
+
+    async def read(tid, buffered):
+        turns.admit(tid)
+        turns.private_task = private_task
+        turns.reader_identity = ("owner", "one")
+        stream = ds.response(None, None, turns, tid, "Klaar.", lambda: None, None)
+        assert stream.headers.get("X-Eva-PCM-Frame-Ms") == (None if buffered else "40")
+        assert stream.headers["X-Eva-Buffered-Audio"] == ("1" if buffered else "0")
+        assert len([part async for part in stream.body_iterator]) == frames + 2
+
+    asyncio.run(read("first", False))
+    assert bool(turns.last_clip) == (extra == 0)
+    if not extra:
+        asyncio.run(read("repeat", True))
+        assert output.idle_since == pytest.approx(now + frames * .04)
+
+
+@pytest.mark.parametrize("gemini", [False, True])
+def test_other_streams_do_not_advertise_pcm_framing(monkeypatch, gemini):
+    turns = CoreTurns()
+    turns.admit("first")
+    turns.server_pcm = gemini
+    turns.gemini_language = "nl" if gemini else None
+    fake_output(monkeypatch, turns)
+    stream = ds.response(None, None, turns, "first", "Proef.", lambda: None, None)
+    assert "X-Eva-PCM-Frame-Ms" not in stream.headers
+
+
+@pytest.mark.parametrize("event", ["ready", "turn", "guest", "replacement", "failed"])
+def test_capacity_wait_releases_turn_lock_and_rechecks_access(monkeypatch, event):
+    from eva.operations import wall_dashboard
+
+    turns = CoreTurns()
+    turns.admit("first")
+    turns.reader_identity = ("owner", "one")
+    service = SimpleNamespace(guest=False, _load_state=lambda: {})
+    monkeypatch.setattr(wall_dashboard, "wall_guest", lambda *_: service.guest)
+    starts, releases = [], []
+
+    def acquire(*, blocking=True, timeout=None):
+        if not blocking:
+            return False
+        assert timeout == .75 and not turns.lock.locked()
+        if event == "turn":
+            turns.admit("second")
+        if event == "guest":
+            service.guest = True
+        if event == "replacement":
+            turns.reader = ds._Output()
+        return True
+
+    def start(*args, **kwargs):
+        starts.append(True)
+        if event == "failed":
+            return None
+        turns.reader = ds._Output()
+        return turns.reader
+
+    monkeypatch.setattr(ds, "_CAPACITY", SimpleNamespace(acquire=acquire, release=lambda: releases.append(True)))
+    monkeypatch.setattr(ds, "_start_reserved", start)
+
+    def read():
+        return ds.response(service, None, turns, "first", "Uitkomst.", lambda: None, lambda: True)
+
+    if event == "ready":
+        read()
+        assert turns.reader.claimed and turns.reader.text == "Uitkomst."
+    else:
+        with pytest.raises(InactiveTurn):
+            read()
+    assert len(starts) == int(event in ("ready", "failed"))
+    assert len(releases) == int(event != "ready")
+
+
+def test_failed_reader_wakes_waiting_consumer_after_releasing_capacity(monkeypatch):
+    import threading
+
+    slot = threading.BoundedSemaphore(1)
+    assert slot.acquire(blocking=False)
+    monkeypatch.setattr(ds, "_CAPACITY", slot)
+    monkeypatch.delenv("EVA_DISPLAY_READER_PYTHON", raising=False)
+    output = ds._Output()
+    output.claimed = True
+    output.run(None, None, CoreTurns())
+    assert output.stop.is_set() and output.failed
+    assert slot.acquire(blocking=False)
+    assert output.packets.get_nowait() is None

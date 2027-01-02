@@ -465,14 +465,20 @@ def prepare_shared_voice_core_turn(
     prior-speaker context stripped.
     """
     fresh, _ = task_runtime.engine().speaker_text(clean_text)
+    prompt, audience, member, _ = _prepare_speaker_turn(service, fresh, session_id, speaker_turn, claim)
+    return prompt, audience, member
+
+
+def _prepare_speaker_turn(service, fresh, session_id, speaker_turn, claim):
+    """Keep the original speaker ID for rechecks without exposing it in the prompt."""
     if not fresh:
-        return "", "guest", None
+        return "", "guest", None, None
 
     speaker_match, speaker_id, aud_mode, aud_member_id = _speaker_route(
         service, session_id, speaker_turn, claim=claim,
     )
     if speaker_match is None:
-        return fresh, "guest", None
+        return fresh, "guest", None, None
     prompt = native_text().voice_prompt(
         fresh, speaker_id, aud_mode or "", bool(aud_member_id),
         sanitize_speaker_display_name(speaker_match.get("display_name")), _safe_similarity_pct(speaker_match),
@@ -480,8 +486,8 @@ def prepare_shared_voice_core_turn(
     if prompt is None:
         if session_id:
             print("Eva voice-routing guest reason=unverified_audience", flush=True)
-        return fresh, "guest", None
-    return prompt, aud_mode, aud_member_id
+        return fresh, "guest", None, None
+    return prompt, aud_mode, aud_member_id, speaker_id
 
 
 def run_deduped_voice_core_turn(
@@ -588,7 +594,8 @@ def live_codex_reply(service, call, clean, prepare, *, timeout):
 
     # Never enqueue or broadcast a late result after the SSE caller disconnects.
     shared_route = prepare is prepare_shared_voice_core_turn
-    if speaker_turn := getattr(call, "speaker_turn", None):
+    speaker_turn = getattr(call, "speaker_turn", None)
+    if speaker_turn and not shared_route:
         from functools import partial
         prepare = partial(prepare, speaker_turn=speaker_turn)
     done = threading.Event()
@@ -610,7 +617,11 @@ def live_codex_reply(service, call, clean, prepare, *, timeout):
             sid = call.session_id
             # Only negotiated shared calls have a server-side sample gate.
             gated = sid in getattr(service, "_voice_sample_gates", {})
-            prompt, audience, member = prepare(service, clean, session_id=sid, **({"claim": True} if gated else {}))
+            if shared_route:
+                prompt, audience, member, bound_speaker = _prepare_speaker_turn(service, heard, sid, speaker_turn, gated)
+            else:
+                bound_speaker = None
+                prompt, audience, member = prepare(service, clean, session_id=sid, **({"claim": True} if gated else {}))
             # A closed SSE request cannot start an action after a slow speaker probe.
             if not current():
                 return
@@ -628,20 +639,16 @@ def live_codex_reply(service, call, clean, prepare, *, timeout):
                 result = too_long if prompt else "Ik verstond je vraag niet. Kun je die herhalen?"
                 return
 
-            bound_speaker = None
-
             def verify():
                 require_live_microphone(service, call)
                 if not current():
                     raise RuntimeError("Continuation was disconnected")
-                speaker_id = None
                 if _unresolved_probe(service):
                     valid = False
                 elif shared_route:
                     _, speaker_id, mode, participant = _speaker_route(service, sid, speaker_turn, recheck=True)
-                    valid = (not bound_speaker or bound_speaker == speaker_id) and (mode, participant) == (audience, member) and native_text().voice_audience_valid(
-                        speaker_id, mode or "", bool(participant),
-                    )
+                    valid = (bound_speaker == speaker_id and (mode, participant) == (audience, member)
+                             and native_text().voice_audience_valid(speaker_id, mode or "", bool(participant)))
                 else:
                     valid = prepare(service, clean, session_id=sid)[1:] == (audience, member)
                 if not valid:
@@ -650,7 +657,6 @@ def live_codex_reply(service, call, clean, prepare, *, timeout):
                 require_live_microphone(service, call)
                 if not current():
                     raise RuntimeError("Continuation was disconnected")
-                return speaker_id
 
             require_live_microphone(service, call)
             if gated and audience == "guest" and _private_replay(service, sid, heard):
@@ -704,54 +710,45 @@ def live_codex_reply(service, call, clean, prepare, *, timeout):
             reply = None
             room_subject = None
             room_parent = None
+            task_parent = None
+            named_task = False
             delivery_words = heard
             if gated and audience == "owner" and on_device and not visual:
-                bound_speaker = verify()
-                # The shared conversation owns both task and room reads. An
-                # explicit room question still needs a fresh measurement.
-                route = native_text()
-                status = route.task_status_request(heard)
-                if status or route.room_read_request(heard):
-                    from eva.application.direct_contact import _SPEAKER, split_device
-
-                    if not _SPEAKER.match(split_device(prompt)[1]):
+                verify()
+                room = task = None
+                if getattr(turns, "server_pcm", False):
+                    # Atomically consume the prior playback proof for this input.
+                    with turns.lock:
+                        if speaker_turn != f"{sid}:{turns.current}":
+                            result = Superseded()
+                            return
+                        room, task = getattr(turns, "room_ref", None), getattr(turns, "task_ref", None)
+                        turns.room_ref = turns.task_ref = None
+                route, room_subject, explicit = native_text().voice_private_route(
+                    heard, prompt, bound_speaker or "", room, task, time.monotonic(),
+                )
+                if route == "unbound" or (route == "task" and task is None):
+                    note_guest_turn(call)
+                elif route == "task" and task is not None and task.token:
+                    from eva.operations.voice_core_session import read_spoken_task
+                    reply, _ = read_spoken_task(service, prompt, task_ref=task.token)
+                    if not accept(reply):
+                        result = Superseded()
+                        return
+                elif route == "task":
+                    # Core will re-read the status from the committed pair.
+                    task_parent = task
+                elif route == "core" and getattr(turns, "task_playback_proof", False):
+                    named_task = bool(native_text().named_task_topic(heard))
+                    if not named_task:
+                        # The bound utterance is a follow-up, but no matching
+                        # playback survived. Do not recover it from the journal.
                         note_guest_turn(call)
-                    elif not status:
-                        previous = None
-                        if getattr(turns, "server_pcm", False):
-                            with turns.lock:
-                                if speaker_turn != f"{sid}:{turns.current}":
-                                    result = Superseded()
-                                    return
-                                room, turns.room_ref = turns.room_ref, None
-                            if room and room.speaker == bound_speaker and time.monotonic() < room.until:
-                                previous = room.subject
-                        room_subject = route.room_read_subject(heard, previous)
-                        explicit = route.room_read_explicit(heard, previous) if previous else None
-                        if explicit and room_subject and prompt.endswith(heard):
-                            prompt = prompt[:-len(heard)] + explicit
-                            delivery_words = explicit
-                            room_parent = room
-                        elif not room_subject:
-                            # Do not let an unconfirmed audible turn reach
-                            # back into an older private room conversation.
-                            note_guest_turn(call)
-                    elif status[0]:
-                        # A local read has no journal turn. Never choose a
-                        # newer task by name or transfer this speaker's proof.
-                        with turns.lock:
-                            if speaker_turn != f"{sid}:{turns.current}":
-                                result = Superseded()
-                                return
-                            ref = getattr(turns, "task_ref", None)
-                            turns.task_ref = None
-                        if ref and ref.speaker == bound_speaker and time.monotonic() < ref.until:
-                            from eva.operations.voice_core_session import read_spoken_task
-                            reply, _ = read_spoken_task(service, prompt, task_ref=ref.token)
-                            if not accept(reply):
-                                result = Superseded()
-                                return
-                else:
+                elif explicit:
+                    prompt = prompt[:-len(heard)] + explicit
+                    delivery_words = explicit
+                    room_parent = room
+                elif route == "home":
                     try:
                         reply = service._fastpath.verified_home_read(heard)
                     except (OSError, ValueError, RuntimeError):
@@ -787,15 +784,23 @@ def live_codex_reply(service, call, clean, prepare, *, timeout):
                         and speaker_turn and getattr(turns, "server_pcm", False)):
                     # Reuse belongs to the verified participant, never a browser hint.
                     with turns.lock:
-                        if speaker_turn == f"{sid}:{turns.current}":
-                            turns.reader_identity = (audience, str(member or ""))
-                            if room_subject and bound_speaker and isinstance(reply, RoomReading):
-                                from eva.operations.voice_core_session import _RoomReference
-                                turns.room_ref = _RoomReference(
-                                    room_subject, bound_speaker, turns.current,
-                                    room_parent.until if room_parent else time.monotonic() + 300,
-                                    room_parent.depth + 1 if room_parent else 1,
-                                )
+                        if speaker_turn != f"{sid}:{turns.current}":
+                            result = Superseded()
+                            return
+                        turns.reader_identity = (audience, str(member or ""))
+                        if bound_speaker and isinstance(reply, PrivateTask) and (named_task or task_parent):
+                            from eva.operations.voice_core_session import _TaskReference
+                            turns.task_ref = _TaskReference(
+                                None, bound_speaker, turns.current,
+                                task_parent.until if task_parent else time.monotonic() + 300,
+                            )
+                        if room_subject and bound_speaker and isinstance(reply, RoomReading):
+                            from eva.operations.voice_core_session import _RoomReference
+                            turns.room_ref = _RoomReference(
+                                room_subject, bound_speaker, turns.current,
+                                room_parent.until if room_parent else time.monotonic() + 300,
+                                room_parent.depth + 1 if room_parent else 1,
+                            )
         except Exception:
             result = "Ik kan de uitkomst niet bevestigen. Controleer eerst of het gelukt is."
         finally:

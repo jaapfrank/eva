@@ -6,10 +6,8 @@ import base64
 import contextlib
 import io
 import json
-import re
 import sys
 import time
-import unicodedata
 import wave
 from collections import deque
 from importlib import import_module
@@ -24,18 +22,6 @@ else:
     from runpy import run_path
     _pcm = run_path(str(Path(__file__).resolve().with_name("pcm.py")))
     _native, plane_s16le = _pcm["_native"], _pcm["plane_s16le"]
-
-# Quotation typography can differ between the submitted text and its echo.
-# Keep word boundaries, apostrophes, numbers and all other punctuation intact.
-_QUOTES = str.maketrans({"‘": "'", "’": "'", "“": '"', "”": '"'})
-
-
-def normalized(text):
-    value = " ".join(unicodedata.normalize("NFC", text).translate(_QUOTES).split()).lower().rstrip(".!?…")
-
-    # An echo can space the percent sign independently of the digits.
-    return re.sub(r"(?<=[0-9]) %(?=$|[ .,!?;:])", "%", value)
-
 
 class TranscriptMismatch(ValueError):
     def __init__(self, *, partial: bool):
@@ -79,10 +65,10 @@ class Encoder:
 
 
 class PcmPackets:
-    """80 ms of 24 kHz mono s16le per line. Keep the final partial packet."""
+    """40 ms of 24 kHz mono s16le per line. Keep the final partial packet."""
 
     def __init__(self) -> None:
-        self.packets = _native().PcmPacketizer(1920)
+        self.packets = _native().PcmPacketizer(960)
 
     def send(self, frame: Any) -> None:
         if frame is None:
@@ -145,8 +131,7 @@ async def stream_audio(track, submitted, matched, ended, *, pcm=False):
                 for frame in pending:
                     codec.send(frame)
                 if opening:
-                    # Send the verified onset immediately. The wall has 85 ms
-                    # of playout lead for the next regular 80 ms block.
+                    # Send the verified onset without waiting for a full block.
                     codec.send(None)
                     opening = False
                 pending.clear()
@@ -177,8 +162,6 @@ async def stream_script(channel, messages, track, *, pcm=False, reuse=False):
             if not line and seen is not None:
                 return None
             text = json.loads(line)
-            if not normalized(text):
-                raise ValueError("invalid input")
             while not messages.empty():
                 kind = json.loads(messages.get_nowait())["type"]
                 if kind != "session.usage.updated" and not (seen and kind == "session.context.appended"):
@@ -201,10 +184,8 @@ async def stream_script(channel, messages, track, *, pcm=False, reuse=False):
 
 
 async def verified(channel, messages, text, matched=None, *, seen=None):
-    expected = normalized(text)
     words = "Spreek exact uit: " + json.dumps(text, ensure_ascii=False)
-    echoed_instruction = normalized(words)
-    fragments = []
+    transcript = _native().DisplayTranscript(text, words)
     turn = None
     source = None
     requested = False
@@ -225,20 +206,18 @@ async def verified(channel, messages, text, matched=None, *, seen=None):
                     if item_id in seen or (turn and item_id != turn) or (source and item_id != source):
                         raise ValueError("stale transcript")
                     source = item_id
-            fragments.append((event.get("item") or {}).get("text") or event.get("delta") or "")
-            current = normalized("".join(fragments))
-            if matched is not None and current:
-                if not expected.startswith(current):
+            ready = transcript.push((event.get("item") or {}).get("text") or event.get("delta") or "")
+            if matched is not None:
+                if ready is None:
                     raise TranscriptMismatch(partial=True)
-                # "Spreek" alone could still be a fragment of the instruction.
-                if not echoed_instruction.startswith(current):
+                if ready:
                     matched.set()
         elif kind == "turn.created" and requested and not turn and event["turn"]["role"] == "assistant":
             turn = event["turn"]["id"]
             if seen is not None and (not turn or turn in seen or (source and source != turn)):
                 raise ValueError("stale turn")
         elif kind == "turn.done" and turn and event["turn"]["role"] == "assistant" and event["turn"]["id"] == turn:
-            if expected and normalized("".join(fragments)) == expected == normalized(event["turn"]["transcript"]):
+            if transcript.complete(event["turn"]["transcript"]):
                 if seen is not None:
                     seen.add(turn)
                 if matched is not None:

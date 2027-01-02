@@ -6,6 +6,22 @@ from eva.operations.wall_gemini import MODEL, negotiate, settings
 from eva.operations.voice_speaker_routing import clear_live_speaker_match
 
 
+def test_microphone_and_setup_use_the_same_model_catalog_and_voice_defaults():
+    from eva.application.task_runtime import engine
+    from eva.operations.appliance_realtime_voice import REALTIME_MODEL_CATALOG, VALID_REALTIME_MODELS
+
+    for spec in REALTIME_MODEL_CATALOG:
+        for voice in (*spec["voices"], "unknown"):
+            config = {"model": spec["model_id"], "voice": voice}
+            saved, _ = engine().setup_realtime(config, None, VALID_REALTIME_MODELS)
+            actual = live_choice({"realtime_voice": config})
+            assert actual["model"] == saved["model"]
+            assert actual["voice"] == saved["voice"]
+            assert actual["models"] == list(REALTIME_MODEL_CATALOG)
+            assert actual["voices"] == spec["voices"] and actual["voices"] is not spec["voices"]
+    assert live_choice({"realtime_voice": {"model": "retired"}}) == live_choice({})
+
+
 def test_webrtc_keeps_personality_voice_and_lease_but_exposes_no_key_or_tool_arguments(tmp_path, monkeypatch):
     monkeypatch.setenv("EVA_MODEL_PROVIDER_DIRECTORY", str(tmp_path))
     (tmp_path / "eva-character-style.json").write_text('{"humour_style":"droog_gevat"}', encoding="utf-8")

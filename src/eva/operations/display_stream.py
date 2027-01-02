@@ -24,6 +24,14 @@ if TYPE_CHECKING:
 
 
 _LOCAL_CAPACITY = threading.BoundedSemaphore(1)
+_PCM_FRAME_MS = 40
+_PCM_BYTES_PER_MS = 48  # 24 kHz mono s16le
+
+
+def _pcm_bytes(block: str) -> int:
+    # Already validated base64. Count the partial onset and tail without
+    # copying and decoding the entire clip again.
+    return len(block.rstrip("=")) * 3 // 4
 
 
 def _digest(text):
@@ -52,7 +60,7 @@ def _fact_audio(scope: tuple[str, ...], key: bytes, blocks: tuple[str, ...] = ()
 class _Output:
     """A bounded queue separates the private RTP reader from HTTP backpressure."""
 
-    def __init__(self, *, local_only=False, capacity=180):
+    def __init__(self, *, local_only=False, capacity=14_400 // _PCM_FRAME_MS + 1):
         self.local_only = local_only
         self.packets = queue.Queue(maxsize=capacity)
         self.connect = threading.Event()
@@ -171,7 +179,7 @@ class _Output:
                     if proc.poll() is None:
                         proc.kill()
         except Exception as exc:
-            self.failed = not isinstance(exc, InactiveTurn)
+            self.failed = not self.stop.is_set() and not isinstance(exc, InactiveTurn)
             self.stop.set()
         finally:
             self.text = ""
@@ -183,6 +191,13 @@ class _Output:
                     _LOCAL_CAPACITY.release()
                 else:
                     _CAPACITY.release()
+                # Wake a blocked consumer as soon as the slot is available.
+                # A stopped queue is never interpreted as finished playback.
+                if self.claimed and self.stop.is_set():
+                    try:
+                        self.packets.put_nowait(None)
+                    except queue.Full:
+                        pass
 
     def offer_expired(self, now):
         return bool(self.offer_until and not self.claimed and now >= self.offer_until)
@@ -256,7 +271,7 @@ def _send(pipe, value):
         data = data[count:]
 
 
-def _reserve(service, call, turns, wait=0.0, *, local_only=False):
+def _reserve(service, call, turns, *, local_only=False):
     # Caller holds the turns lock. An output never crosses microphones.
     output = turns.reader
     if output and not output.stop.is_set() and not output.claimed and not output.expired():
@@ -266,19 +281,30 @@ def _reserve(service, call, turns, wait=0.0, *, local_only=False):
         return output
     if output:
         output.stop.set()
-    return _launch(service, call, turns, wait, local_only=local_only)
+    return _launch(service, call, turns, local_only=local_only)
 
 
 def start_local_offer(service):
     """Overlap only the isolated SDP generation with microphone negotiation."""
-    return _launch(service, None, None, 0.0, local_only=True)
+    return _launch(service, None, None, local_only=True)
 
 
-def _launch(service, call, turns, wait, *, local_only):
+def _launch(service, call, turns, *, local_only):
     limit = _LOCAL_CAPACITY if local_only else _CAPACITY
-    if not limit.acquire(timeout=wait):
+    if not limit.acquire(blocking=False):
         return None
-    output = _Output(local_only=local_only)
+    output = _start_reserved(service, call, turns, local_only=local_only)
+    if not output:
+        limit.release()
+    return output
+
+
+def _start_reserved(service, call, turns, *, local_only):
+    """The reader owns the reserved slot only after a successful start."""
+    if turns is None or (turns.server_pcm and not turns.gemini_language):
+        output = _Output(local_only=local_only)
+    else:
+        output = _Output(local_only=local_only, capacity=180)
     if turns is not None:
         turns.reader = output
     if not local_only:
@@ -288,7 +314,6 @@ def _launch(service, call, turns, wait, *, local_only):
                          daemon=True, name="eva-display-render").start()
     except (RuntimeError, OSError):
         output.stop.set()
-        limit.release()
         return None
     return output
 
@@ -359,8 +384,15 @@ def response(service, call, turns, tid, text, check, permitted):
     def guest():
         return wall_guest(service, service._load_state())
 
+    def claim(output):
+        output.claimed = True
+        output.identity = identity
+        if not output.key:
+            output.send(text)
+
     audience = guest() if permitted else None
     key = _digest(text)
+    pcm_reader = turns.server_pcm and not turns.gemini_language
     with turns.lock:
         if turns.current != tid:
             raise InactiveTurn()
@@ -392,16 +424,38 @@ def response(service, call, turns, tid, text, check, permitted):
             output.packets.put_nowait(None)
             output.key = key
         else:
-            output = _reserve(service, call, turns, wait=.75)
-        if not output:
-            raise InactiveTurn()
-        output.claimed = True
-        output.identity = identity
-        if not output.key:
-            output.send(text)
+            output = _reserve(service, call, turns)
+        if output:
+            claim(output)
 
     def allowed():
         return permitted() and (public or guest() == audience)
+
+    def wait_for_reader(previous):
+        # A retiring reader may still need turns.lock to release its slot.
+        # Never block the turn lock or event loop while waiting for it.
+        if not _CAPACITY.acquire(timeout=.75):
+            return None
+        fresh = None
+        try:
+            if permitted and not allowed():
+                return None
+            check()
+            with turns.lock:
+                if turns.current != tid or turns.reader is not previous:
+                    return None
+                fresh = _start_reserved(service, call, turns, local_only=False)
+                if fresh:
+                    claim(fresh)
+                return fresh
+        finally:
+            if fresh is None:
+                _CAPACITY.release()
+
+    if output is None:
+        output = wait_for_reader(current)
+        if output is None:
+            raise InactiveTurn()
 
     def retry_reader(previous):
         # The operation is already committed. Only replace a failed renderer
@@ -411,9 +465,7 @@ def response(service, call, turns, tid, text, check, permitted):
                 return None
             fresh = _reserve(service, call, turns)
             if fresh:
-                fresh.claimed = True
-                fresh.identity = identity
-                fresh.send(text)
+                claim(fresh)
             return fresh
 
     async def packets(output: _Output):
@@ -422,7 +474,11 @@ def response(service, call, turns, tid, text, check, permitted):
         field = "pcm24" if turns.server_pcm else "mp3"
         deadline = 0.0
         saved = []
-        limit = 320 if private_task else 120
+        # Bound both audio duration and the number of blocks. An early
+        # partial onset can split one frame into two over the whole clip.
+        max_ms = 25_600 if private_task else 9_600
+        limit = max_ms // _PCM_FRAME_MS + 1 if pcm_reader else max_ms // 80
+        remaining = max_ms * _PCM_BYTES_PER_MS
         try:
             while True:
                 check()
@@ -446,6 +502,8 @@ def response(service, call, turns, tid, text, check, permitted):
                     packet = await asyncio.to_thread(output.packets.get, True, .15)
                 except queue.Empty:
                     continue
+                if output.stop.is_set():
+                    continue
                 check()
                 if permitted and time.monotonic() >= deadline:
                     if not await asyncio.to_thread(allowed):
@@ -456,9 +514,11 @@ def response(service, call, turns, tid, text, check, permitted):
                 if output.stop.is_set():
                     continue
                 completed = packet is None
-                if not completed and not replay and len(saved) <= limit:
+                if not completed and not replay and len(saved) <= limit and remaining >= 0:
                     saved.append(packet)
-                if completed and 0 < len(saved) <= limit and (len(text) <= 240 or limit == 320):
+                    if pcm_reader:
+                        remaining -= _pcm_bytes(packet)
+                if completed and 0 < len(saved) <= limit and remaining >= 0 and (len(text) <= 240 or private_task):
                     with turns.lock:
                         if turns.current == tid:
                             if scope:
@@ -492,9 +552,9 @@ def response(service, call, turns, tid, text, check, permitted):
                 if replay and keep_reader and current and turns.reader is current and turns.current == tid:
                     if completed:
                         # The display queues a replay in one burst. Count idle
-                        # time after playout (80 ms per PCM packet, last partial).
-                        # The absolute transport and clip deadlines still apply.
-                        current.idle_since = time.monotonic() + ((len(replay) - 1) * .08 if turns.server_pcm else 0)
+                        # time after playout, including any partial packets.
+                        size = sum(map(_pcm_bytes, replay)) if turns.server_pcm else 0
+                        current.idle_since = time.monotonic() + size / (_PCM_BYTES_PER_MS * 1000)
                     else:
                         current.stop.set()
                 if (completed and output.reusable and output.identity is not None
@@ -513,4 +573,5 @@ def response(service, call, turns, tid, text, check, permitted):
     return StreamingResponse(packets(output), media_type="application/x-ndjson",
                              headers={"Cache-Control": "private, no-store", "X-Accel-Buffering": "no",
                                       "X-Content-Type-Options": "nosniff",
+                                      **({"X-Eva-PCM-Frame-Ms": str(_PCM_FRAME_MS)} if pcm_reader and not replay else {}),
                                       "X-Eva-Buffered-Audio": "1" if replay else "0"})
