@@ -223,6 +223,31 @@ fn room_read_request(text: &str) -> bool {
     room_request(text).is_some_and(|request| !request.standalone())
 }
 
+// A local decoder may finish before the conversational transcript. Accept
+// only a named task or an explicit question with its own unambiguous scope.
+// The ordinary parser still decides the subject, never a partial transcript.
+#[pyfunction]
+fn local_voice_read(text: &str) -> Option<&'static str> {
+    if named_task_topic(text).is_some() {
+        return Some("task");
+    }
+    match room_request(text)? {
+        RoomRequest::Home(place, _) if !place.is_empty() => {}
+        RoomRequest::Complete(..) => {}
+        _ => return None,
+    }
+    // Do not discard conversational prefixes, extra clauses or short noun
+    // fragments as we can for a final provider transcript.
+    static DIRECT: LazyLock<Regex> = LazyLock::new(|| {
+        full(&format!(r"{ADDRESS}({MEASUREMENT}){NOW}(?:{LOCATION}{AREA}| {HOME}){END}"))
+    });
+    let normalized = status_words(text).to_lowercase();
+    let matched = DIRECT.captures(normalized.trim_end_matches(['?', '.', '!']))?;
+    let opening = &matched[1];
+    ((opening.starts_with("hoe") || opening.starts_with("wat ")) && !opening.ends_with("het is"))
+        .then_some("room")
+}
+
 fn session_subject(request: RoomRequest, previous: Option<RoomSubject>) -> Option<RoomSubject> {
     static NAME: LazyLock<Regex> = LazyLock::new(|| full(AREA));
     request.resolve(previous.filter(|(room, _)| {
@@ -692,6 +717,7 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(voice_room, m)?)?;
     m.add_function(wrap_pyfunction!(room_read_pattern, m)?)?;
     m.add_function(wrap_pyfunction!(room_read_request, m)?)?;
+    m.add_function(wrap_pyfunction!(local_voice_read, m)?)?;
     m.add_function(wrap_pyfunction!(room_read_subject, m)?)?;
     m.add_function(wrap_pyfunction!(room_read_explicit, m)?)?;
     m.add_function(wrap_pyfunction!(voice_read, m)?)?;

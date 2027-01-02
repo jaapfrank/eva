@@ -776,6 +776,78 @@ def test_partial_or_unnamed_local_audio_cannot_claim_a_task(call, monkeypatch, f
     handler.assert_not_called()
 
 
+@pytest.mark.parametrize("event", ["guest", "room", "home", "member", "changed", "miss", "no_sample", "stale"])
+def test_local_room_requires_a_current_sample_and_fresh_source(call, monkeypatch, event):
+    from time import monotonic
+    from eva.operations import appliance_maintenance_status, display_stream, voice_speaker_routing as routing
+    from eva.operations import wall_dashboard, wall_task_audio
+    from eva.operations.voice_core_session import microphone, prepare_voice_audio
+
+    service, request, handler = call
+    service.core_base_url = "http://127.0.0.1"
+    service._secrets_dir = lambda: Path(".")
+    service._load_state = lambda: {}
+    service._record_active_voice_client = Mock()
+    _, turns = microphone(service._realtime_hub, request)
+    turns.server_audio = turns.server_pcm = turns.bind_speaker_turn = turns.task_enabled = True
+    words = "hoe warm is het in huis" if event != "room" else "hoe warm is het in de woonkamer"
+    monkeypatch.setattr(wall_task_audio, "process", lambda *_: words)
+    monkeypatch.setattr(display_stream, "prepare", lambda *a, **k: None)
+    monkeypatch.setattr(wall_dashboard, "wall_guest", lambda *_: False)
+    audio = dict(request, turn_id="local_1", task_audio=True, stream_audio=True)
+    audio.pop("transcript")
+    packet = dict(audio, pcm="AA==", offset=0, final=True)
+    assert not prepare_voice_audio(service, packet)["matched"]  # older display
+    assert prepare_voice_audio(service, dict(packet, local_rooms=True))["read_kind"] == "room"
+    with pytest.raises(InactiveTurn):
+        submit_voice_turn(service, dict(audio, transcript=words))
+
+    guest = event in ("guest", "no_sample", "changed", "miss", "stale")
+    def publish(turn):
+        assert routing.record_live_speaker_match(
+            service, {"status": "unknown_voice"}, started_at=monotonic(),
+            client_id="screen", speaker_turn=f"input:{turn}",
+        )
+    if guest:
+        monkeypatch.setattr(routing, "_is_biometric_shield_active", lambda _: True)
+        if event != "no_sample":
+            publish("local_1")
+        if event == "stale":
+            service._latest_live_speaker_match = (monotonic() - 40, service._latest_live_speaker_match[1])
+    else:
+        mode = "household_member" if event == "member" else "owner"
+        monkeypatch.setattr(routing, "_speaker_route", Mock(return_value=(
+            {"display_name": "Test"}, "member-test" if event == "member" else "owner-test", mode, "test",
+        )))
+    def read(*args, payload, **kw):
+        assert args[2:] == ("POST", "/internal/v1/dashboard/work/spoken-room")
+        assert payload == {"text": words, "audience_mode": "guest" if guest else "owner"}
+        if event == "changed":
+            publish("local_2")
+        return {"text": None if event == "miss" else "Het is twintig graden."}
+    lookup = Mock(side_effect=read)
+    monkeypatch.setattr(appliance_maintenance_status, "local_work_read", lookup)
+    if event == "changed":
+        with pytest.raises(InactiveTurn):
+            submit_voice_turn(service, audio)
+        assert not turns.expected
+    else:
+        result = submit_voice_turn(service, audio)
+        if event in ("member", "miss", "no_sample", "stale"):
+            assert result.get("task_miss") and not turns.expected and not turns.current
+        else:
+            assert result["local_room"] and result["text"] == "Het is twintig graden."
+            assert bool(result.get("guest_reply")) == guest
+            assert bool(result.get("room_reading")) == (event == "room")
+            assert bool(turns.reader_identity) == (not guest)
+            assert turns.expected and not turns.private_task and not turns.public_fact
+            assert bool(turns.room_ref) == (event == "room")
+    with pytest.raises(InactiveTurn):
+        submit_voice_turn(service, audio)
+    assert lookup.call_count == (0 if event in ("member", "no_sample", "stale") else 1)
+    handler.assert_not_called()
+
+
 def test_first_spoken_task_read_only_miss_and_fresh_result(call, monkeypatch):
     from eva.operations import appliance_maintenance_status, display_stream, voice_speaker_routing, wall_dashboard, wall_task_audio
     from eva.operations.voice_core_session import microphone, prepare_voice_audio

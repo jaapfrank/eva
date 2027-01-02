@@ -132,6 +132,44 @@ def test_home_scope_is_never_an_implicit_room(question, location, humidity):
     assert route.room_read_explicit(question, ("zolder", False)) is None
 
 
+@pytest.mark.parametrize("question", [
+    "hoe warm is het in huis", "Wat is de luchtvochtigheid thuis?", "Hoeveel graden is het binnen?",
+    "Hé Eva, hoe koud is het in de woonkamer?", "Wat is nu de temperatuur op zolder?",
+    "Hoe hoog is de luchtvochtigheid in de slaapkamer 2 op dit moment?",
+])
+def test_local_room_read_requires_the_complete_question_and_its_own_scope(question):
+    from eva.adapters.local_tokenizer import native_text
+
+    route = native_text()
+    assert route.local_voice_read(question) == "room"
+    assert route.voice_room(question)[0]
+
+
+@pytest.mark.parametrize("words", [
+    "", "Hoe warm is het?", "Wat is de temperatuur?", "Hoe warm is het daar?",
+    "Wat is daar nu de temperatuur?", "En in de keuken?", "Nee, ik bedoelde de keuken.",
+    "En hoe warm is het binnen?", "Hoe warm het is in huis", "de temperatuur in huis",
+    "Hoe warm is het buiten?", "Hoe warm is het in die kamer?", "Hoe warm is het in de grote zaal?",
+    "Hoe warm is het in huis en in de keuken?", "Hoe warm is het in huis? Zet het hoger.",
+    "Hoe warm is het in de keuken zet de verwarming hoger", "Hoe warm is het in huis? Ben je er nog?",
+    "Hoe warm is het\nin huis?", "Zet de verwarming hoger", "Is het gelukt?", "Hoe ver ben je?",
+    "Is de kaart klaar? Zet de lamp uit.",
+])
+def test_local_read_leaves_context_fragments_ambiguous_names_and_actions_to_core(words):
+    from eva.adapters.local_tokenizer import native_text
+
+    assert native_text().local_voice_read(words) is None
+
+
+def test_local_read_keeps_named_task_recognition():
+    from eva.adapters.local_tokenizer import native_text
+
+    route = native_text()
+    for words in ("is het plan klaar", "Is het gelukt met mijn kaart?", "Eva, wat is de status van de offerte?"):
+        assert route.named_task_topic(words)
+        assert route.local_voice_read(words) == "task"
+
+
 def test_weather_context_takes_priority_only_when_the_question_permits_it():
     from eva.adapters.local_tokenizer import native_text
     from eva.operations.spoken_fact_request import wall_followup

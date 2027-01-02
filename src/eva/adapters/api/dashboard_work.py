@@ -116,6 +116,26 @@ def install_dashboard_work(app, *, access, runtime):
                 references[key] = (monotonic() + 300, captured[0])
         return JSONResponse(response, headers={"Cache-Control": "no-store"})
 
+    @app.post("/internal/v1/dashboard/work/spoken-room")
+    def spoken_room(request: Request, payload: dict):
+        """Only the local microphone host can submit a final, speaker-scoped reading."""
+        access.require_local_work(request)
+        text, audience = payload.get("text"), payload.get("audience_mode")
+        if (request.query_params or set(payload) != {"text", "audience_mode"}
+                or not isinstance(text, str) or not 1 <= len(text) <= 240
+                or audience not in ("owner", "guest")):
+            raise HTTPException(422, "invalid spoken room request")
+        if audience == "owner":
+            require_private_view()
+        from eva.bootstrap.room_facts import spoken_room_answer
+        try:
+            answer = spoken_room_answer(runtime, text, audience)
+        except Exception:
+            raise HTTPException(503, "room reading unavailable") from None
+        if audience == "owner":
+            require_private_view()
+        return JSONResponse({"text": answer}, headers={"Cache-Control": "no-store"})
+
     @app.post(DASHBOARD_WORK_RETURN_PREFIX + "/{operation}")
     def work_return(request: Request, operation: str, payload: dict):
         access.require_local_work_return(request, operation=operation)

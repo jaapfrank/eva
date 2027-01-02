@@ -224,7 +224,7 @@ class CoreTurns:
         self.task_enabled = False
         self.task_playback_proof = False
         self.private_task = False
-        self.task_match: tuple[str, str, float] | None = None
+        self.task_match: tuple[str, str, float, str] | None = None
         self.task_ref: _TaskReference | None = None
         self.room_ref: _RoomReference | None = None
         self.public_fact = False
@@ -383,10 +383,13 @@ def prepare_voice_audio(service, payload: Mapping[str, Any]) -> dict[str, Any]:
         with turns.lock:
             # Only a complete, explicitly named request can use the local
             # read. Context-dependent questions need the final Core turn.
-            matched = bool(payload.get("final") is True and words and turns.current == previous
-                           and native_text().named_task_topic(words))
-            if matched and words:
-                turns.task_match = (turn_id, words, time.monotonic() + 4)
+            kind = (native_text().local_voice_read(words)
+                    if payload.get("final") is True and words and turns.current == previous else None)
+            if kind == "room" and payload.get("local_rooms") is not True:
+                kind = None
+            matched = kind is not None
+            if kind and words:
+                turns.task_match = (turn_id, words, time.monotonic() + 4, kind)
             if turns.last_clip and turns.last_clip[1] <= time.monotonic():
                 turns.last_clip = None
             needs_reader = matched and turns.last_clip is None
@@ -394,7 +397,10 @@ def prepare_voice_audio(service, payload: Mapping[str, Any]) -> dict[str, Any]:
             # Connect a muted reader alongside the speaker check. No words are sent.
             from eva.operations.display_stream import prepare
             prepare(service, call, turns, turn_id, speculative=True)
-        return {"turn_id": turn_id, "matched": matched, "utterance": words if matched else None}
+        result = {"turn_id": turn_id, "matched": matched, "utterance": words if matched else None}
+        if kind == "room":
+            result["read_kind"] = kind
+        return result
     with turns.lock:
         if not turns.local or not turns.seen.audio(turn_id):
             raise InactiveTurn()
@@ -471,12 +477,15 @@ def read_spoken_task(service, prompt: str, *, task_ref: str | None = None) -> tu
     return PrivateTask(UNCONFIRMED_WORK), None
 
 
-def _spoken_task(service, payload):
-    """Use a fresh speaker claim and current owner grant for every spoken question."""
-    from eva.operations.display_speech import authorize
+def _spoken_read(service, payload):
+    """Consume one complete microphone match. No client words, actions or model fallback."""
+    from eva.operations.appliance_maintenance_status import local_work_read
+    from eva.operations.display_speech import GuestReply, authorize
     from eva.operations.spoken_continuation import note_guest_turn
     from eva.application.task_runtime import engine
-    from eva.operations.voice_speaker_routing import _prepare_speaker_turn, require_live_microphone, same_speaker
+    from eva.operations.voice_speaker_routing import (
+        _prepare_speaker_turn, guest_observation, require_live_microphone, same_speaker,
+    )
     from eva.operations.wall_dashboard import wall_guest
 
     call, turns = microphone(service._realtime_hub, payload)
@@ -495,28 +504,68 @@ def _spoken_task(service, payload):
     words, _ = engine().speaker_text(match[1])
     speaker_turn = f"{call.session_id}:{tid}"
     prompt, audience, member, speaker = _prepare_speaker_turn(service, words, call.session_id, speaker_turn, False)
-    if not speaker or audience != "owner" or wall_guest(service, service._load_state()):
+    room = match[3] == "room"
+    guest = audience == "guest"
+    miss = {"turn_id": tid, "text": None, "task_miss": True}
+    guest_sample = None
+    if room and guest:
+        # A missing or retired sample also routes as guest. Only a fresh
+        # observation for this input can take the early read.
+        guest_sample = guest_observation(service, call.session_id, speaker_turn)
+        if guest_sample is None:
+            return miss
+    elif not speaker or audience != "owner" or wall_guest(service, service._load_state()):
+        if room:
+            return miss
         raise InactiveTurn()
-    text, token = read_spoken_task(service, prompt)
+    if room:
+        result = local_work_read(
+            service.core_base_url, service._secrets_dir() / "dashboard-token",
+            "POST", "/internal/v1/dashboard/work/spoken-room",
+            payload={"text": words, "audience_mode": audience}, limit=2048,
+        )
+        text = result["text"] if result and set(result) == {"text"} else None
+        if not isinstance(text, str) or not text.strip() or len(text) > 480:
+            return miss
+        if guest:
+            text = GuestReply(text)
+        token = None
+    else:
+        text, token = read_spoken_task(service, prompt)
     if not text:
         # Leave this fresh speaker sample available for the final provider transcript.
-        return {"turn_id": tid, "text": None, "task_miss": True}
+        return miss
     require_live_microphone(service, call)
-    if (wall_guest(service, service._load_state())
-            or not same_speaker(service, call.session_id, speaker_turn, speaker, audience, member, claim=True)):
+    if guest:
+        if guest_observation(service, call.session_id, speaker_turn, claim=True) is not guest_sample:
+            raise InactiveTurn()
+    elif (wall_guest(service, service._load_state())
+          or not same_speaker(service, call.session_id, speaker_turn, speaker, audience, member, claim=True)):
         raise InactiveTurn()
-    reference = _TaskReference(token, speaker, tid, time.monotonic() + 300) if token else None
+    reference = _TaskReference(token, speaker, tid, time.monotonic() + 300) if token and speaker else None
     with turns.lock:
         if turns.current != previous or match[2] < time.monotonic() or turns.task_match is not None:
             raise InactiveTurn()
         turns._admit_locked(tid)
-        turns.reader_identity = (audience, str(member or ""), speaker)
-        turns.private_task = True
+        if speaker and not guest:
+            turns.reader_identity = (audience, str(member or ""), speaker)
+        turns.private_task = not room
         turns.task_ref = reference
+        if room:
+            turns.last_public = None
+            if speaker and not guest and (subject := native_text().room_read_subject(words, None)):
+                turns.room_ref = _RoomReference(subject, speaker, tid, time.monotonic() + 300)
         # This read is outside the conversation journal. A later pronoun
         # must not jump past it to an older recorded task.
         note_guest_turn(call)
     authorize(turns, tid, text)
+    if room:
+        out = {"turn_id": tid, "text": str(text), "local_room": True}
+        if guest:
+            out["guest_reply"] = True
+        elif turns.room_ref and turns.room_ref.source == tid:
+            out["room_reading"] = True
+        return out
     return {"turn_id": tid, "text": text, "task_audio": True}
 
 
@@ -527,7 +576,7 @@ def submit_voice_turn(service, payload: Mapping[str, Any]) -> dict[str, Any]:
     if "speech_for" in payload:
         raise InactiveTurn()  # Playback is handled separately, never submit it as an action.
     if payload.get("task_audio") is True:
-        return _spoken_task(service, payload)
+        return _spoken_read(service, payload)
     call, turns, turn_id, words = _validated_input(service, payload)
     turns.admit(turn_id, words=words, played_turn_id=payload.get("played_turn_id"))
     if turns.server_audio and payload.get("stream_audio") is True:

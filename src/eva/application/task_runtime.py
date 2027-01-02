@@ -442,7 +442,7 @@ def require_runtime() -> None:
             "voice_alert", "voice_alerts", "voice_claim", "voice_clip_token", "voice_complete", "voice_forget",
             "voice_groceries", "voice_handoff", "voice_health", "voice_home_read", "voice_light",
             "voice_light_request", "voice_audience_valid", "named_task_topic", "previous_task_status",
-            "task_status_pattern", "task_status_request", "room_reference", "pcm_task_chunk",
+            "task_status_pattern", "task_status_request", "room_reference", "pcm_task_chunk", "local_voice_read",
             "room_read_request", "room_read_pattern", "room_read_subject", "room_read_explicit", "voice_private_route",
             "voice_light_body", "voice_light_proof", "voice_light_reply", "voice_locale", "voice_metrics",
             "voice_monitor", "voice_overview", "voice_private_replay", "voice_prompt", "voice_read_plan",

@@ -457,6 +457,19 @@ def _speaker_route(service, session_id, speaker_turn, *, claim=False, recheck=Fa
     return speaker_match, speaker_id, aud_mode, aud_member_id
 
 
+def guest_observation(service, session_id, speaker_turn, *, claim=False):
+    """Only a live, unknown voice can claim a local visitor reading."""
+    record = getattr(service, "_latest_live_speaker_match", None)
+    sample = _sample_unavailable(service, session_id, speaker_turn=speaker_turn, recheck=True, claim=claim)
+    if not isinstance(sample, float):
+        return None
+    observation = task_runtime.engine().speaker_observation(record, time.monotonic(), _DEFAULT_SHARED_VOICE_TTL_S)
+    if (observation and observation.get("status") == "unknown_voice"
+            and record is getattr(service, "_latest_live_speaker_match", None)):
+        return record
+    return None
+
+
 def same_speaker(service, session_id, speaker_turn, speaker, audience, member, *, claim=False):
     """Recheck the admitted voice without waiting for another sample or rebuilding the prompt."""
     if not speaker or _unresolved_probe(service):
