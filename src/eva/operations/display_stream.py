@@ -12,10 +12,15 @@ import select
 import subprocess
 import threading
 import time
+from typing import TYPE_CHECKING
 
 from eva.operations.display_speech import _CAPACITY, _READER, _line
 from eva.operations.voice_core_session import InactiveTurn, negotiate_voice
 from eva.operations.voice_speaker_routing import require_live_microphone
+
+if TYPE_CHECKING:
+    from eva.operations.appliance_realtime_voice import CodexVoiceCall
+    from eva.operations.voice_core_session import CoreTurns
 
 
 _LOCAL_CAPACITY = threading.BoundedSemaphore(1)
@@ -63,6 +68,8 @@ class _Output:
         self.failed = False
         self.started = time.monotonic()
         self.offer_until = 0.0
+        self.bind_until = self.started + 12
+        self.parent: tuple[CodexVoiceCall, CoreTurns] | None = None
 
     def send(self, text):
         self.enqueued = time.monotonic()
@@ -95,6 +102,16 @@ class _Output:
             ) as proc:
                 try:
                     def check():
+                        nonlocal call, turns
+                        if self.local_only and proc.poll() is not None:
+                            raise EOFError()
+                        if call is None:
+                            if self.parent is None:
+                                if self.stop.is_set() or time.monotonic() >= self.bind_until:
+                                    raise InactiveTurn()
+                                return
+                            call, turns = self.parent
+                            self.parent = None
                         self.check(service, call, turns)
 
                     offer = json.loads(_line(proc, 65536, 5, check))
@@ -102,11 +119,14 @@ class _Output:
                     # packet or a normal handoff may connect the muted reader.
                     while not self.connect.wait(.2):
                         check()
-                        if time.monotonic() - self.started > 12:
+                        if turns is not None and time.monotonic() - self.started > 12:
                             with turns.lock:
                                 if not self.connect.is_set():
                                     self.stop.set()
                                     return
+                    check()
+                    if call is None:
+                        raise InactiveTurn()
                     if self.local_only:
                         if not _CAPACITY.acquire(timeout=.75):
                             raise TimeoutError()
@@ -239,16 +259,27 @@ def _reserve(service, call, turns, wait=0.0, *, local_only=False):
         return output
     if output:
         output.stop.set()
+    return _launch(service, call, turns, wait, local_only=local_only)
+
+
+def start_local_offer(service):
+    """Overlap only the isolated SDP generation with microphone negotiation."""
+    return _launch(service, None, None, 0.0, local_only=True)
+
+
+def _launch(service, call, turns, wait, *, local_only):
     limit = _LOCAL_CAPACITY if local_only else _CAPACITY
     if not limit.acquire(timeout=wait):
         return None
-    output = turns.reader = _Output(local_only=local_only)
+    output = _Output(local_only=local_only)
+    if turns is not None:
+        turns.reader = output
     if not local_only:
         output.connect.set()
     try:
         threading.Thread(target=output.run, args=(service, call, turns),
                          daemon=True, name="eva-display-render").start()
-    except RuntimeError:
+    except (RuntimeError, OSError):
         output.stop.set()
         limit.release()
         return None

@@ -217,6 +217,7 @@ class CoreTurns:
         self.reader_voice: _ReaderVoice | None = None
         self.reader_identity: tuple[str, ...] | None = None
         self.reader: Any = None
+        self.opening: tuple[str, Any] | None = None
         self.reader_setup = threading.Lock()
         self.current: str | None = None
         self.expected: tuple[bytes, float] | None = None
@@ -241,13 +242,15 @@ class CoreTurns:
         self.private_task = False
 
 
-def microphone(hub, payload: Mapping[str, Any]):
+def microphone(hub, payload: Mapping[str, Any], *, client: str = ""):
     sid = payload.get("session_id")
     token = payload.get("turn_token")
     if not isinstance(sid, str) or not isinstance(token, str) or not token.isascii():
         raise InactiveTurn()
     with hub._lock:
         session = hub._codex_sessions.get(sid)
+        if client and (not session or session.client_id != client):
+            raise InactiveTurn()
         lease = session.bridge_lease if session else None
     if not lease:
         raise InactiveTurn()
@@ -256,7 +259,7 @@ def microphone(hub, payload: Mapping[str, Any]):
     except RuntimeError:
         raise InactiveTurn() from None
     turns = call.extensions.get("core_turns")
-    if not isinstance(turns, CoreTurns) or not secrets.compare_digest(turns.token, token):
+    if call.session_id != sid or not isinstance(turns, CoreTurns) or not secrets.compare_digest(turns.token, token):
         raise InactiveTurn()
     return call, turns
 
@@ -265,19 +268,41 @@ def bind_voice_input(service, response: Mapping[str, Any], client_id: Any) -> No
     """Prepare a local offer while the admitted wall microphone connects."""
     from eva.operations.voice_speaker_routing import bind_live_call_client, require_live_microphone
 
-    bind_live_call_client(service, session_id=str(response.get("session_id") or "") or None, client_id=client_id)
-    if not response.get("task_audio") or response.get("private_pocket"):
-        return
+    expected = opening = turns = None
+    if response.get("task_audio"):
+        try:
+            call, turns = microphone(service._realtime_hub, response)
+        except RuntimeError:
+            return
+        with turns.lock:
+            if turns.opening:
+                expected, opening = turns.opening
+                turns.opening = None
     try:
-        call, turns = microphone(service._realtime_hub, response)
+        if opening and expected != client_id:
+            raise InactiveTurn()
+        bind_live_call_client(service, session_id=str(response.get("session_id") or "") or None, client_id=client_id)
+        if not turns or response.get("private_pocket") or not native_text().voice_client_id(client_id):
+            return
         if turns.server_pcm and turns.bind_speaker_turn and turns.task_enabled:
             from eva.operations.display_stream import warm_reader
 
-            require_live_microphone(service, call)
-            warm_reader(service, call, turns)
-    except RuntimeError:
-        # A concurrent disconnect can revoke the lease during optional warmup.
-        return
+            try:
+                require_live_microphone(service, call)
+                with turns.lock:
+                    if (opening and not opening.stop.is_set() and time.monotonic() < opening.bind_until
+                            and not turns.reader and not turns.current):
+                        opening.parent = (call, turns)
+                        turns.reader = opening
+                        opening = None
+                        return
+                warm_reader(service, call, turns)
+            except RuntimeError:
+                # A concurrent disconnect can revoke the lease during optional warmup.
+                return
+    finally:
+        if opening:
+            opening.stop.set()
 
 
 def _validated_input(service, payload: Mapping[str, Any]):
@@ -617,24 +642,44 @@ def negotiate_voice(service, payload: Mapping[str, Any]) -> tuple[bool, dict[str
         snap = {**snap, "direct_dialogue": True, "voice_surface": surface}
     mode = "input" if live else "script"
     lease_path = service.runtime_root / "model-lease" / "auth.json"
-    response = service._realtime_hub.negotiate_openai_or_codex_webrtc(
-        offer_sdp=offer_sdp, model=req_model, voice=req_voice, stage_snapshot=snap,
-        openai_api_key=service._find_realtime_api_key("openai"), codex_lease_path=lease_path,
-        codex_fallback_auth_path=service.codex_auth_file,
-        media=mode,
-        client_id=str(payload.get("client_id") or "").strip() or None,
-    )
-    if live and response.get("media") == "input" and payload.get("core_voice") != 1:
-        service._realtime_hub.stop_session(response["session_id"])
-        raise ApplianceSetupError("Vernieuw het scherm voor de verbinding met Eva.", status_code=409)
-    if live and response.get("media") == "input" and response.get("protocol") in {"codex_v3", "openai_realtime"}:
-        _, turns = microphone(service._realtime_hub, response)
-        fixed = turns.reader_voice = _ReaderVoice(
-            response["protocol"], req_model, response.get("model", req_model),
-            response.get("voice", req_voice), str((state.get("profile") or {}).get("language") or "nl-NL"),
+    key = service._find_realtime_api_key("openai")
+    client = native_text().voice_client_id(payload.get("client_id")) if task_audio and not direct_openai_key(key) else ""
+    opening = None
+    if client:
+        from eva.operations.display_stream import start_local_offer
+        opening = start_local_offer(service)
+    try:
+        response = service._realtime_hub.negotiate_openai_or_codex_webrtc(
+            offer_sdp=offer_sdp, model=req_model, voice=req_voice, stage_snapshot=snap,
+            openai_api_key=key, codex_lease_path=lease_path,
+            codex_fallback_auth_path=service.codex_auth_file,
+            media=mode,
+            client_id=str(payload.get("client_id") or "").strip() or None,
         )
-        if fixed.protocol != "codex_v3":
+        if live and response.get("media") == "input" and payload.get("core_voice") != 1:
+            service._realtime_hub.stop_session(response["session_id"])
+            raise ApplianceSetupError("Vernieuw het scherm voor de verbinding met Eva.", status_code=409)
+        if not (live and response.get("media") == "input"
+                and response.get("protocol") in {"codex_v3", "openai_realtime"}):
             return live, response
+        _, turns = microphone(service._realtime_hub, response, client=client)
+        with turns.lock:
+            if client and (turns.reader_voice or turns.opening or turns.reader or turns.current):
+                raise InactiveTurn()
+            fixed = turns.reader_voice = _ReaderVoice(
+                response["protocol"], req_model, response.get("model", req_model),
+                response.get("voice", req_voice), str((state.get("profile") or {}).get("language") or "nl-NL"),
+            )
+            if opening and fixed.protocol == "codex_v3":
+                # Never put the offer in the public response. Expire it even
+                # if the request is cancelled before bind_voice_input runs.
+                opening.bind_until = min(opening.bind_until, time.monotonic() + 1)
+                turns.opening = (client, opening)
+                opening = None
+    finally:
+        if opening:
+            opening.stop.set()
+    if fixed.protocol == "codex_v3":
         zone = (state.get("profile") or {}).get("time_zone")
         turns.zone = zone if isinstance(zone, str) else None
         if dialogue:

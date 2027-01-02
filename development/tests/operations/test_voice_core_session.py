@@ -3,7 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 
@@ -156,6 +156,125 @@ def test_paired_screen_requires_a_current_microphone_and_one_use_turn(tmp_path, 
     finally:
         hub.close_all()
         client.close()
+
+
+@pytest.fixture
+def local_reader(monkeypatch):
+    """Run the real local reader lifecycle against a synthetic SDP pipe."""
+    from threading import BoundedSemaphore, Event
+    from eva.operations import display_stream as ds
+
+    local, connected = BoundedSemaphore(1), BoundedSemaphore(1)
+    monkeypatch.setattr(ds, "_LOCAL_CAPACITY", local)
+    monkeypatch.setattr(ds, "_CAPACITY", connected)
+    monkeypatch.setenv("EVA_DISPLAY_READER_PYTHON", "/local/reader")
+    proc = MagicMock()
+    proc.__enter__.return_value = proc
+    proc.poll.return_value = None
+    proc.stdin.write.side_effect = len
+    spawn = Mock(return_value=proc)
+    monkeypatch.setattr(ds.subprocess, "Popen", spawn)
+    offered, ready = Event(), Event()
+
+    def line(_, limit, seconds, check):
+        check()
+        if not offered.is_set():
+            offered.set()
+            return '"local SDP"'
+        ready.set()
+        return "ready"
+
+    monkeypatch.setattr(ds, "_line", line)
+    provider = Mock(return_value=(False, {"media": "render", "protocol": "codex_v3", "answer_sdp": "answer"}))
+    monkeypatch.setattr(ds, "negotiate_voice", provider)
+
+    def released():
+        for slot in (local, connected):
+            assert slot.acquire(timeout=2)
+            slot.release()
+        proc.kill.assert_called_once()
+
+    return SimpleNamespace(spawn=spawn, proc=proc, provider=provider, offered=offered, ready=ready,
+                           local=local, released=released)
+
+
+@pytest.fixture
+def wall_open(local_reader, monkeypatch, tmp_path):
+    from eva.operations import display_speech, wall_task_audio
+    from eva.operations.appliance_setup import ApplianceSetupService
+
+    def start(service, event="wall"):
+        service.runtime_root = tmp_path
+        service.codex_auth_file = None
+        service._load_state = lambda: {"profile": {"language": "nl-NL"}}
+        service._record_active_voice_client = Mock()
+        service._find_realtime_api_key = Mock(return_value=None)
+        if event != "pocket":
+            service.private_pocket_handoff = None
+        monkeypatch.setattr(display_speech, "configured", lambda: True)
+        monkeypatch.setattr(wall_task_audio, "warm", lambda _: True)
+        hub = service._realtime_hub
+
+        def dial(**kw):
+            assert kw["media"] == "input"
+            if event in ("empty", "no_pcm"):
+                local_reader.spawn.assert_not_called()
+            else:
+                # The offer is ready while the input SDP is still outstanding.
+                assert local_reader.offered.wait(2)
+                local_reader.proc.stdin.write.assert_not_called()
+                local_reader.provider.assert_not_called()
+            if event == "dial_error":
+                raise RuntimeError("no answer")
+            sid = "rt_cdx_opening"
+            result = {"session_id": sid, "protocol": "codex_v3", "backend": "chatgpt_codex_webrtc",
+                      "answer_sdp": "input SDP", **hub._register_media(sid, None, kw["client_id"], "input")}
+            if event == "token":
+                result["turn_token"] = "wrong"
+            if event == "revoked":
+                hub.stop_session(sid)
+            return result
+
+        monkeypatch.setattr(hub, "negotiate_openai_or_codex_webrtc", dial)
+        offer = dict(offer_sdp="v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=sendrecv\r\n",
+                     for_live_call=True, direct_dialogue=True, core_voice=1, bind_speaker_turn=True,
+                     display_audio=True, display_pcm=event != "no_pcm",
+                     client_id="" if event == "empty" else "display_screen")
+        return ApplianceSetupService.start_realtime_webrtc_session(
+            service, offer, private_pocket_cookie="pocket" if event == "pocket" else None)
+
+    return start
+
+
+@pytest.mark.parametrize("event", ["dial_error", "bind_error", "token", "revoked", "pocket", "empty", "no_pcm"])
+def test_opening_releases_unbound_reader(call, wall_open, local_reader, monkeypatch, event):
+    from eva.operations import voice_speaker_routing
+    from eva.operations.appliance_setup import ApplianceSetupError
+    from eva.operations.voice_core_session import microphone
+
+    service, _, handler = call
+    if event == "bind_error":
+        monkeypatch.setattr(voice_speaker_routing, "bind_live_call_client", Mock(side_effect=RuntimeError("binding")))
+    if event == "pocket":
+        service.private_pocket_handoff = Mock()
+        service.private_pocket_handoff.bind.return_value = True
+    if event in ("dial_error", "bind_error", "token", "revoked"):
+        with pytest.raises(ApplianceSetupError):
+            wall_open(service, event)
+    else:
+        response = wall_open(service, event)
+        _, turns = microphone(service._realtime_hub, response)
+        assert turns.reader is None
+        if event == "pocket":
+            assert response["private_pocket"]
+    if event in ("empty", "no_pcm"):
+        local_reader.spawn.assert_not_called()
+    else:
+        local_reader.spawn.assert_called_once()
+        local_reader.released()
+    local_reader.provider.assert_not_called()
+    local_reader.proc.stdin.write.assert_not_called()
+    handler.assert_not_called()
 
 
 @pytest.mark.parametrize("early", [True, False])
