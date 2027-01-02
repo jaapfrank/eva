@@ -404,6 +404,7 @@ def test_closed_room_read_can_leave_history_without_lending_its_missing_subject(
     from eva.bootstrap import room_facts
 
     station = Mock()
+    station.available_for.return_value = station._principal_in_allowlist.return_value = True
     station._device_context.room_measurement.return_value = 18
     monkeypatch.setattr(room_facts, "_station", lambda *_: station)
     turn = replace(PRIVATE, message_id="dashboard:next", text="Hoe warm is het in de hal?")
