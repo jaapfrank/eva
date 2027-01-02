@@ -173,6 +173,44 @@ def test_spoken_work_requires_local_proof_and_rechecks_private_view(monkeypatch)
     assert client.post(path, headers=headers, json=data).status_code == 403
 
 
+def test_spoken_room_requires_its_own_host_proof_and_rechecks_owner_privacy(monkeypatch):
+    from unittest.mock import Mock
+    from eva.adapters.api import dashboard_work
+    from eva.bootstrap import room_facts
+
+    app = FastAPI()
+    runtime = Mock()
+    install_dashboard_work(app, access=DashboardAccess(FIXTURE_TOKEN), runtime=runtime)
+    client = TestClient(app, client=("127.0.0.1", 51000))
+    path = "/internal/v1/dashboard/work/spoken-room"
+    headers = owner_work_headers("POST", path)
+    payload = {"text": "Hoe warm is het in huis?", "audience_mode": "owner"}
+    lookup = Mock(return_value=room_facts.RoomMeasurement("In huis is het nu 21 graden."))
+    monkeypatch.setattr(room_facts, "spoken_room_answer", lookup)
+    wrong = owner_work_headers("POST", "/internal/v1/dashboard/work/spoken")
+    assert client.post(path, headers=wrong, json=payload).status_code == 403
+    remote = TestClient(app, client=("192.168.10.2", 51000))
+    assert remote.post(path, headers=headers, json=payload).status_code == 403
+    for data in ({"text": payload["text"]}, dict(payload, text=42), dict(payload, member_id="x"),
+                 dict(payload, audience_mode="household_member"), dict(payload, text="x" * 241)):
+        assert client.post(path, headers=headers, json=data).status_code == 422
+    assert client.post(path + "?scope=owner", headers=headers, json=payload).status_code == 422
+    lookup.assert_not_called()
+    privacy = Mock(side_effect=[None, HTTPException(403)])
+    monkeypatch.setattr(dashboard_work, "require_private_view", privacy)
+    refused = client.post(path, headers=headers, json=payload)
+    assert refused.status_code == 403 and "21 graden" not in refused.text
+    lookup.assert_called_once_with(runtime, payload["text"], "owner")
+    lookup.return_value = None
+    guest = client.post(path, headers=headers, json=dict(payload, audience_mode="guest"))
+    assert guest.json() == {"text": None} and guest.headers["cache-control"] == "no-store"
+    assert privacy.call_count == 2
+    lookup.assert_called_with(runtime, payload["text"], "guest")
+    lookup.return_value = room_facts.RoomUnavailable("Welke kamer bedoel je?")
+    guest = client.post(path, headers=headers, json=dict(payload, audience_mode="guest"))
+    assert guest.json() == {"text": "Welke kamer bedoel je?"}
+
+
 def test_spoken_reference_is_once_only_and_expires(monkeypatch):
     from eva.adapters.api import dashboard_work
     from eva.bootstrap import dashboard_work_context, delegated_work_commands

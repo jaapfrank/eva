@@ -73,6 +73,36 @@ class RoomUnavailable(RoomMeasurement):
     """No unique measurement is available for the requested scope."""
 
 
+def spoken_room_answer(runtime: Any, words: str, audience: str) -> RoomMeasurement | None:
+    """Read one complete local utterance without admitting a conversation or running a model."""
+    if native_text().local_voice_read(words) != "room":
+        return None
+    if audience == "guest":
+        turn = runtime.build_shared_room_turn(words, audience_mode="guest")
+        if not isinstance(turn, ConversationTurn) or not guest_turn(turn):
+            return None
+        runtime.admit_turn_audience(turn)
+        # A new visitor conversation never borrows a resident's instructions or room.
+        answer = room_answer(runtime, turn, words, (), admitted=True)
+    elif audience == "owner":
+        from eva.bootstrap.dashboard_work_context import _validate_current, owner_turn
+        from eva.bootstrap.family_life import with_family_context
+        from eva.bootstrap.private_continuity import with_private_continuity
+
+        service, turn = owner_turn(runtime, words)
+        runtime.admit_turn_audience(turn)
+        # No incoming messages to merge. Keep the same bounded dashboard history
+        # and cross-channel instruction checks as the ordinary admitted turn.
+        recent = runtime._journal(turn).recent(turn, exclude_message_id=turn.message_id)
+        recent = with_private_continuity(runtime, turn, recent)
+        recent = with_family_context(runtime, turn, recent)
+        answer = room_answer(runtime, turn, words, recent, admitted=True)
+        _validate_current(runtime, service, turn)
+    else:
+        return None
+    return answer if isinstance(answer, RoomMeasurement) else None
+
+
 def _ambient(provider: Any, turn: ConversationTurn, question: dict[str, str | None], *,
              entered: float, followup: bool, admitted: bool, whole_home: bool) -> str | None:
     """One current measurement only. Never return names, setpoints, modes or other state."""

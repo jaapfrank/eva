@@ -639,6 +639,76 @@ def test_whole_home_needs_its_own_current_source_and_never_uses_another_room(hom
     assert ask("Hoe warm is het in huis?").provider == "core:room-unavailable"
 
 
+def test_local_spoken_room_rechecks_owner_and_source_without_starting_a_turn(home, monkeypatch):
+    from uuid import UUID
+    from eva.application.conversation import RecentConversationMessage
+    from eva.bootstrap.room_facts import spoken_room_answer
+
+    runtime, provider, _, socket = home
+    service = runtime._delegated_work_owner_service
+    runtime._runtime_tenant_id, runtime._runtime_installation_id = "tenant", "fixture"
+    owner = runtime._dashboard_owner_principal_id = service.owner_principal_id = UUID(int=1)
+    runtime._dashboard_principal_binding_id = service.principal_binding_id = UUID(int=2)
+    provider._ha = replace(provider._ha, effect_principal_sha256_allowlist=(sha256(str(owner).encode()).hexdigest(),))
+    runtime.private_person_memory_sources.return_value.recent_channel_exchanges.return_value = ()
+    monkeypatch.setattr("eva.bootstrap.family_life._member", lambda *a, **k: None)
+    journal = runtime._journal.return_value
+    journal.recent.return_value = ()
+    for words in ("Wat is daar nu de temperatuur?", "Hoe warm is het in huis? Zet de lamp uit.", "Is het plan klaar?"):
+        assert spoken_room_answer(runtime, words, "owner") is None
+    runtime._journal.assert_not_called()
+    runtime._conversation_actions._step_tools.assert_not_called()
+
+    question = "Hoe warm is het in het atelier?"
+    assert spoken_room_answer(runtime, question, "owner") == "Daar is het nu 20,5 graden."
+    assert service.validate_authority.call_count == 2
+    socket.delta({"c": {"sensor.t": {"+": {"s": "19"}}}})
+    assert spoken_room_answer(runtime, question, "owner") == "Daar is het nu 19 graden."
+    journal.recent.return_value = (
+        RecentConversationMessage("Gebruiker", "Vertaal mijn volgende vraag in het Engels.", "2026-03-15T10:00:00Z"),
+        RecentConversationMessage("Eva", "Prima.", "2026-03-15T10:00:00Z"),
+    )
+    assert spoken_room_answer(runtime, question, "owner") is None
+    assert runtime._conversation_actions._step_tools.call_count == 2
+    journal.recent.return_value = ()
+    service.validate_authority.side_effect = [None, RuntimeError("binding changed")]
+    with pytest.raises(RuntimeError, match="binding changed"):
+        spoken_room_answer(runtime, question, "owner")
+    journal.admit.assert_not_called()
+    journal.commit_reply.assert_not_called()
+    runtime._conversation.respond.assert_not_called()
+    runtime._conversation_actions.execute_step.assert_not_called()
+
+
+def test_local_spoken_guest_gets_only_an_exact_current_thermostat(home):
+    from functools import partial
+    from eva.bootstrap.room_facts import RoomUnavailable, spoken_room_answer
+
+    runtime, _, context, socket = home
+    runtime._runtime_tenant_id, runtime._runtime_installation_id = "tenant", "fixture"
+    runtime.build_shared_room_turn = partial(PostgresHindsightMemoryRuntime.build_shared_room_turn, runtime)
+    words = "hoe warm is het in huis"
+    assert spoken_room_answer(runtime, "Hoe warm is het in het atelier?", "guest") is None
+    socket.delta({"a": {"climate.zone": {"s": "heat", "lc": 101, "a": {
+        "current_temperature": 26, "temperature": 27, "friendly_name": "Atelier"}}}})
+    reply = spoken_room_answer(runtime, words, "guest")
+    assert isinstance(reply, RoomUnavailable)
+    assert reply == "Ik heb geen eenduidige meting voor het hele huis. Welke kamer bedoel je?"
+    with context._lock:
+        context._registries["areas"].append({"area_id": "b", "name": "Huis"})
+        context._registries["entities"].append({"entity_id": "climate.home", "area_id": "b"})
+    socket.delta({"a": {"climate.home": {"s": "heat", "lc": 101, "a": {
+        "current_temperature": 18, "temperature": 25, "friendly_name": "Privé"}}}})
+    assert spoken_room_answer(runtime, words, "guest") == "In huis is het nu 18 graden."
+    turns = [call.args[0] for call in runtime.admit_turn_audience.call_args_list]
+    assert len({t.conversation_id for t in turns}) == 3
+    assert all(t.principal_id == "guest-room-visitor" for t in turns)
+    runtime._journal.assert_not_called()
+    runtime.private_person_memory_sources.assert_not_called()
+    runtime._delegated_work_owner_service.validate_authority.assert_not_called()
+    runtime._conversation.respond.assert_not_called()
+
+
 @pytest.mark.parametrize("reason", ["missing_device", "restored", "unavailable", "setpoint_only"])
 def test_thermostat_range_never_uses_a_partial_snapshot(home, reason):
     _, _, context, socket = home

@@ -74,7 +74,8 @@ function fixture(answer='Gelukt.',hold=false,opts={}) {
           chunks.push(msg);
           if (!msg.final && task.slow) await task.slow;
           if (msg.final && task.wait) await task.wait;
-          return {ok:true,json:async()=>({turn_id:msg.turn_id,matched:msg.final && task.matched,utterance:msg.final ? 'is de kaart klaar':null})};
+          return {ok:true,json:async()=>({turn_id:msg.turn_id,matched:msg.final && task.matched,
+            read_kind:task.room ? 'room' : undefined,utterance:msg.final ? task.room || 'is de kaart klaar':null})};
         }
         assert.equal(msg.pcm,'synthetic-pcm');
         return {ok:true,json:async()=>({turn_id:msg.turn_id,text:await hint()})};
@@ -105,6 +106,8 @@ function fixture(answer='Gelukt.',hold=false,opts={}) {
       }
       jobs.push(req);
       const text=await (Array.isArray(answer)?answer[jobs.length-1]:answer);
+      if (req.task_audio && task?.room)
+        return {ok:true,json:async()=>({turn_id:req.turn_id,text,local_room:true,...task.result})};
       return {ok:text!==null,json:async()=>({turn_id:req.turn_id,text,screen_text:card,room_reading:roomReading,task_audio:!!task && (jobs.length===1 || req.task_audio===true)})};
     }});
   window.evaNegotiateWebrtcOffer=async(_,cfg)=>opts.stall&&cfg.tail?new Promise(()=>{}):{ok:true,data:{session_id:'reader',media:'render'}};
@@ -1395,6 +1398,103 @@ for (const mode of ['first','repeat','different','correction','miss']) test('loc
     assert.equal(f.jobs[prior].transcript,corrected);
     assert.equal(f.jobs[prior].task_audio,undefined);
   }
+});
+
+function roomFixture(t,task,answers,options={}) {
+  task.room='hoe warm is het in de woonkamer';
+  task.matched=true;
+  task.sample={pcm:Buffer.alloc(32000).toString('base64'),samples:16000,quiet:true,captureId:1};
+  const f=fixture(answers,false,{direct:true,native:true,offload:true,early:true,pcm:true,
+    task,firstTask:true,taskProof:true,roomPattern:'hoe warm is het in de woonkamer|wat is daar nu de temperatuur',
+    preview:()=>null,...options});
+  t.after(()=>f.pc.evaCloseCore());
+  f.pc.evaTaskSpeaker=id=>({id,check:task.check || Promise.resolve(),reason:'submitted'});
+  f.pc.evaPreviewReady();
+  f.say=(id,transcript)=>{
+    const turn={id,role:'user',transcript};
+    f.send({type:'turn.created',turn});
+    f.send({type:'turn.done',turn});
+    f.send({type:'turn.done',turn});
+  };
+  return f;
+}
+
+for (const mode of ['owner','guest','no reference','interrupted']) test('local room read before provider final, '+mode,async t=>{
+  const result=mode==='guest'?{guest_reply:true}:mode==='no reference'?{}:{room_reading:true};
+  const answer=mode==='guest'?'Ik kan die gegevens niet delen.':'Het is 21 graden.';
+  const f=roomFixture(t,{result},answer,{played:mode!=='interrupted'});
+  await tick();
+  assert.equal(f.chunks[0].local_rooms,true);
+  const local=f.chunks[0].turn_id;
+  assert.equal(f.jobs.length,1);
+  assert.equal(f.jobs[0].turn_id,local);
+  assert.equal(f.jobs[0].task_audio,true);
+  assert.equal(f.jobs[0].transcript,undefined);
+  assert.equal(f.jobs[0].speaker_check,'submitted');
+  assert.deepEqual(f.scripts,[answer]);
+  assert.equal(f.pc.evaDelivery.played_replies,mode==='interrupted'?0:1);
+  f.say('provider','Hoe warm is het in de woonkamer?');
+  await tick();
+  assert.equal(f.jobs.length,1);
+  assert.deepEqual(f.scripts,[answer]);
+  assert.equal(f.track.enabled,false);
+  f.say('next','Wat is daar nu de temperatuur?');
+  await tick();
+  assert.equal(f.jobs.length,2);
+  assert.equal(f.jobs[1].played_turn_id,mode==='owner'?local:undefined);
+});
+
+for (const mode of ['miss','different room','different quantity','public','wrong kind']) test('local measurement fallback, '+mode,async t=>{
+  let release;
+  const correction=mode.startsWith('different');
+  const result=mode==='public'?{public_fact:true}:mode==='wrong kind'?{task_audio:true}:{room_reading:true};
+  const task={result,miss:mode==='miss',check:new Promise(resolve=>{release=resolve;})};
+  const answer='Ik controleer de vraag opnieuw.';
+  const f=roomFixture(t,task,correction?[answer]:['Oud antwoord.',answer]);
+  await tick();
+  assert.equal(f.jobs.length,0);
+  const transcript=mode==='different room'?'Hoe warm is het in de keuken?':
+    mode==='different quantity'?'Wat is de luchtvochtigheid in de woonkamer?':'Hoe warm is het in de woonkamer?';
+  if (correction) f.say('provider',transcript);
+  release();
+  await tick();
+  if (!correction) f.say('provider',transcript);
+  await tick();
+  assert.equal(f.jobs.length,correction?1:2);
+  const final=f.jobs.at(-1);
+  assert.equal(final.transcript,transcript);
+  assert.equal(final.task_audio,undefined);
+  assert.equal(final.turn_id,task.miss?f.chunks[0].turn_id:'provider');
+  assert.equal(final.speaker_check,task.miss?'submitted':'displaced');
+  assert.equal(final.played_turn_id,undefined);
+  assert.deepEqual(f.scripts,[answer]);
+});
+
+for (const fragment of [true,false]) test('a late local room answer cannot speak over a correction, fragment='+fragment,async t=>{
+  let release;
+  const pending=new Promise(resolve=>{release=resolve;});
+  const f=roomFixture(t,{result:{room_reading:true}},[pending,'Ik controleer de keuken.','Welke ruimte bedoel je?']);
+  await tick();
+  assert.equal(f.jobs.length,1);
+  const turn={id:'provider',role:'user',transcript:'Hoe warm is het in de keuken?'};
+  if (fragment) {
+    f.send({type:'turn.created',turn:{id:turn.id,role:'user'}});
+    f.send({type:'input_transcript.added',item:{id:'i',type:'input_transcript',text:turn.transcript}});
+    release('In de woonkamer is het 21 graden.');
+    await tick();
+    assert.deepEqual(f.scripts,[]);
+    f.send({type:'turn.done',turn});
+  } else f.say(turn.id,turn.transcript);
+  await tick();
+  assert.equal(f.jobs.length,2);
+  assert.equal(f.jobs[1].speaker_check,'displaced');
+  release('In de woonkamer is het 21 graden.');
+  await tick();
+  assert.deepEqual(f.scripts,['Ik controleer de keuken.']);
+  assert.equal(f.pc.evaDelivery.played_replies,1);
+  f.say('next','Wat is daar nu de temperatuur?');
+  await tick();
+  assert.equal(f.jobs[2].played_turn_id,undefined);
 });
 
 for (const mode of ['local','final','interrupted','legacy','other']) test('task playback proof on the next verified status, '+mode,async t=>{

@@ -2676,7 +2676,7 @@
         // another action. Ask once without repeating the partial words.
         if (conflict) {
           interruptTask(task);
-          notice='Wil je je vraag met de naam van de opdracht herhalen?';
+          if (!task.room) notice='Wil je je vraag met de naam van de opdracht herhalen?';
         } else if (await task.accepted || !live(gen)) return;
       }
       event({type:'turn.done',turn:{role:'user',id:q.id,transcript:''}});
@@ -2761,6 +2761,9 @@
       if (d.id!==id || d.audio || d.count>=12 || d.words.length>240) return;
       d.begin=null;
       d.words+=delta.slice(0,241);
+      // The local read already owns the reader. Retain the provider's
+      // words for conflict detection without preparing another reply.
+      if (repeat?.providerId===id) return;
       // Only a hint. The final transcript independently selects the display.
       if (earlyWall && question?.id===id) {
         const visual=wantsDocument(d.words);
@@ -3091,19 +3094,22 @@
       const text=taskWords(words);
       return taskStatus?.test(text) || roomRead?.test(text);
     }
-    function sameTaskQuestion(phrase,words) {
+    function sameTaskQuestion(task,words) {
       const final=taskWords(words);
-      if (phrase===final) return true;
+      if (task.phrase===final) return true;
+      // A room or quantity change is a new question. A task topic can
+      // never establish equivalence for a measurement.
+      if (task.room) return false;
       // Rust captures only the named topic, once per alternative. Compare
       // complete questions only within the same microphone turn.
       const topic=text=>taskStatus?.exec(text)?.slice(1).find(Boolean);
-      const name=topic(phrase);
+      const name=topic(task.phrase);
       return !!name && name===topic(final);
     }
     function conflictsWithTask(task) {
       const words=draft?.words;
       return meaningful(words) && !task.phrase.startsWith(taskWords(words)) &&
-        !sameTaskQuestion(task.phrase,words);
+        !sameTaskQuestion(task,words);
     }
     function interruptTask(task) {
       playedRead=undefined;
@@ -3138,6 +3144,11 @@
             await probe.check;
             if (!active()) return;
           }
+          if (task?.room && conflictsWithTask(task)) {
+            // Still unclaimed. Only an identical final may use this probe.
+            task.miss=true;
+            return;
+          }
           const visual=!task && offload && !window.evaWallPrivate && wantsDocument(transcript);
           const proof=pcmAudio && playedTurn && (playedTurn.room ? roomRead : taskStatus)?.test(taskWords(transcript));
           counts.submitted++;
@@ -3161,10 +3172,13 @@
           }
           taskAudio=result.task_audio===true;
           roomReading=result.room_reading===true;
-          if (task && !taskAudio) return;
-          approved=result.text;
           publicFact=result.public_fact===true;
           guestReply=result.guest_reply===true;
+          if (task?.room) {
+            if (conflictsWithTask(task) || result.local_room!==true || taskAudio || publicFact || (guestReply && roomReading) ||
+                (!guestReply && window.evaWallPrivate)) return;
+          } else if (result.local_room===true || (task && !taskAudio)) return;
+          approved=result.text;
           text=clean(approved);
           timing.core_ms=elapsed();
           if (text) counts.core_replies++;
@@ -3184,7 +3198,8 @@
             interrupted=false;
             counts.played_replies++;
             // drain() has finished every PCM packet, including voiced input.
-            if (pcmAudio && ((roomReading && !task) || (taskAudio && data.task_playback_proof===true)))
+            if (pcmAudio && !guestReply && !publicFact &&
+                ((roomReading && (!task || task.room)) || (taskAudio && data.task_playback_proof===true)))
               playedRead={id,room:roomReading};
             if (!task && taskAudio && pcmAudio && earlyWall && data.protocol==='codex_v3') {
               taskCapture=true;
@@ -3346,12 +3361,13 @@
         const res=await fetch('/internal/v1/appliance/living/realtime/prepare-audio',{
           method:'POST', credentials:'same-origin', headers:{'Content-Type':'application/json'},
           signal:d.abort.signal, body:JSON.stringify({session_id:data.session_id, turn_token:data.turn_token,
-            turn_id:task.id, offset, pcm, final, task_audio:true})
+            turn_id:task.id, offset, pcm, final, task_audio:true, local_rooms:true})
         });
         if (!res.ok) { task.failed=true; return; }
         if (!final) return;
         const result=await res.json();
         if (d!==draft || closed || result.turn_id!==task.id || result.matched!==true) return;
+        task.room=result.read_kind==='room';
         task.phrase=taskWords(result.utterance || '');
         if (!task.phrase) return;
         // A matched opening is still only a hint until both peers are ready.
@@ -3675,7 +3691,7 @@
         const task=repeat;
         const q=question;
         clearTimeout(q?.timer);
-        const corrected=!sameTaskQuestion(task.phrase,words);
+        const corrected=!sameTaskQuestion(task,words);
         if (corrected) interruptTask(task);
         task.accepted.then(ok=>{
           if (closed || task!==repeat || q!==question) return;
@@ -3701,7 +3717,7 @@
           // sample or the already accepted playback of the local request.
           pc.evaProbe={id:m.turn.id,reason:'displaced'};
           event(m);
-          if (q) { q.words=words; handoff(q); }
+          if (q) { q.playedRead=undefined; q.words=words; handoff(q); }
         });
         return;
       }
