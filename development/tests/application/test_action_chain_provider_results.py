@@ -117,6 +117,10 @@ def test_project_bound_result(kind, case, monkeypatch):
     assert (record is not None) == (case == "success")
     has_response = case == "success" or (not effect and expected == "rejected")
     assert projected.attempt.response_sha256 == (digest(result) if has_response else None)
+    if not effect:
+        invalid = kwargs["attempt"].model_copy(update={"ordinal": 3})
+        with pytest.raises(ValueError, match="ordinal"):
+            project(result=result, **{**kwargs, "attempt": invalid})
     if case == "success":
         success["result"]["completed_at"] = envelope["deadline"]
         with pytest.raises(ValueError, match="outside the host observation window"):

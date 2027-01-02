@@ -53,7 +53,7 @@ def project_action_chain_read_result(
         manifest=manifest, result=result, observed_at=observed_at, recorded_at=recorded_at,
         retention_until=retention_until,
     )
-    terminal_attempt = attempt.model_copy(update=updates)
+    terminal_attempt = ReadAttempt.model_validate({**attempt.model_dump(mode="json"), **updates})
     observation = None
     if record is not None:
         observation = ReadObservation.model_validate({

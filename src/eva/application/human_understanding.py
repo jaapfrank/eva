@@ -6,7 +6,6 @@ from typing import Any
 
 from eva.application.memory import ConversationMemoryDocument
 from eva.application.task_runtime import engine
-from eva.contracts.canonical_json import canonical_json_bytes
 
 CONTENT_PREFIX = "Eva human understanding v1\n"
 EVIDENCE_PREFIX = "human-understanding:"
