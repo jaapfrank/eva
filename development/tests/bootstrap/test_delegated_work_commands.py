@@ -8,7 +8,9 @@ from uuid import UUID
 
 import pytest
 
+from eva.adapters.postgres.delegated_work import DelegatedWorkStoreError
 from eva.adapters.postgres.operational_timeline import external_timeline_scope
+from eva.adapters.postgres.work_source_retention import WorkSourceUnavailable
 from eva.application.conversation import ConversationTurn
 from eva.bootstrap.delegated_work_commands import DelegatedWorkConversationCommands, wall_task_reply
 
@@ -105,9 +107,9 @@ def _commands(store: FakeStore) -> DelegatedWorkConversationCommands:
     )
 
 
-def test_wall_rechecks_task_source_after_loss_without_restarting(monkeypatch):
+@pytest.mark.parametrize("failure", [WorkSourceUnavailable, DelegatedWorkStoreError, OSError])
+def test_wall_rechecks_task_source_after_loss_without_restarting(monkeypatch, failure):
     from eva.adapters.postgres import work_reply
-    from eva.adapters.postgres.work_source_retention import WorkSourceUnavailable
 
     store = FakeStore()
     service = _commands(store)._service
@@ -126,7 +128,7 @@ def test_wall_rechecks_task_source_after_loss_without_restarting(monkeypatch):
         if subject != "begroting":
             return None
         if len(reads) == 1:
-            raise WorkSourceUnavailable("private source details")
+            raise failure("private source details")
         return store._work(state="succeeded", result=SimpleNamespace(output="Het totaal is honderd euro."))
 
     monkeypatch.setattr(work_reply, "named_owner_work", lookup)

@@ -254,11 +254,12 @@ def test_named_result_uses_the_assigned_subject_and_same_execution_only(monkeypa
     spec = DelegatedDigitalWorkSpec.model_construct(
         source=SimpleNamespace(principal_id="owner", conversation_id=original.conversation_id),
         source_ingress_sha256="a" * 64, task="Controleer de plattegrond",
+        deadline=(NOW - timedelta(seconds=1)).isoformat(),
         work_id="work:one", execution_id="work:one", generation=1, parent_task_id="chat:one")
     first = SimpleNamespace(spec=spec, state="stopped", updated_at=NOW)
     resumed = SimpleNamespace(spec=spec.model_copy(update={
         "generation": 2, "parent_task_id": spec.work_id, "work_id": "work:two"}),
-        state="succeeded", updated_at=NOW, result=SimpleNamespace(output="De begroting is niet bekeken."))
+        state="succeeded", created_at=NOW, updated_at=NOW, result=SimpleNamespace(output="De begroting is niet bekeken."))
     rows = [resumed]
     service = SimpleNamespace(validate_authority=lambda turn: None, now=lambda: NOW, _owner={},
                               store=SimpleNamespace(list_owned=lambda **kwargs: tuple(rows)))
@@ -275,6 +276,14 @@ def test_named_result_uses_the_assigned_subject_and_same_execution_only(monkeypa
     assert find("plattegrond", "other") is None
     rows.reverse()
     assert find("PLATTEGROND") is resumed
+    first.state = "admitted"
+    assert find("plattegrond") is resumed
+    resumed.created_at = NOW - timedelta(seconds=1)
+    assert find("plattegrond") is None
+    resumed.created_at = NOW
+    first.state = "call_started"
+    assert find("plattegrond") is None
+    first.state = "stopped"
     sibling = spec.model_copy(update={"work_id": "work:three", "execution_id": "work:three"})
     rows.append(SimpleNamespace(spec=sibling, state="admitted", updated_at=NOW))
     assert find("plattegrond") is None
@@ -315,7 +324,8 @@ def test_wall_follows_only_a_unique_current_owner_task_from_another_channel(dele
         output_sha256=hashlib.sha256(output.encode()).hexdigest(), usage=_usage().to_payload(),
         completed_at=clock[0].strftime("%Y-%m-%dT%H:%M:%SZ")))
     store.record_success(call, result, now=clock[0])
-    budget_id = start_digital(message(5, "Vergelijk de begrotingen"))
+    budget_request = message(5, "Vergelijk de begrotingen")
+    budget_id = start_digital(budget_request)
     prefix = "[Stemherkenning: geverifieerde spreker is Test (89% stemmatch)] "
     question = replace(message(6, prefix + "Is de plattegrond gelukt?"),
                        conversation_id=dashboard, message_id="wall:6")
@@ -346,6 +356,10 @@ def test_wall_follows_only_a_unique_current_owner_task_from_another_channel(dele
     current = replace(budget_question, occurred_at=message(11, "Vraag").occurred_at, message_id="wall:11")
     assert "wachtrij" in (wall_task_reply(runtime, current) or "")
     assert wall_task_reply(runtime, budget_question) is None  # The resume postdates this question.
+    quoted = message(12, "Is het gelukt?", budget_request)
+    status = DelegatedWorkConversationCommands(service=service).handle(quoted, principal_binding_id=binding)
+    assert status and "wachtrij" in status.text
+    assert len(service.replied_work(quoted)) == 2  # A stop still requires an unambiguous target.
 
 
 def test_private_retrieval_of_voice_work_never_publishes_to_the_wall(delegated_engine, tmp_path, monkeypatch):

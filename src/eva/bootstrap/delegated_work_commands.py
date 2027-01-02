@@ -8,6 +8,7 @@ from datetime import datetime
 from uuid import UUID
 
 from eva.adapters.postgres.delegated_work import (
+    DelegatedWorkStoreError,
     PostgresDelegatedWorkStore,
 )
 from eva.application.conversation import ConversationTurn, GroundedReply
@@ -75,7 +76,7 @@ def wall_task_reply(runtime, turn: ConversationTurn) -> str | None:
             return None
         try:
             work = named_owner_work(service, turn, subject, channels)
-        except WorkSourceUnavailable:
+        except (WorkSourceUnavailable, DelegatedWorkStoreError, OSError):
             # Missing proof is a read-only outcome. Do not fall through to a
             # model or disclose the candidate, even if its output was saved.
             from eva.application.work_result_presentation import UNCONFIRMED_WORK
