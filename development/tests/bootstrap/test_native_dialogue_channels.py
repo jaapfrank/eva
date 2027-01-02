@@ -1,12 +1,14 @@
 """Exercise the native owner, guest, Telegram and outbox routes."""
 
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import UUID
 
 import pytest
 
-from eva.application.conversation import ConversationConflict
+from eva.application.conversation import ConversationConflict, ConversationTurn
+from eva.application.telegram_ingress import TelegramPrincipalBinding, TelegramPrincipalBindings
 from eva.bootstrap import dialogue_runtime
 from eva.bootstrap.runtime import PostgresHindsightMemoryRuntime as Runtime
 
@@ -109,7 +111,85 @@ def test_telegram_voice_confirmation_is_not_replayed(runtime):
     )
     runtime._voice_identity.confirm_message.assert_called_once_with(turn, 42, "42")
     journal.commit_reply.assert_called_once()
-    runtime._delegated_work_commands.matches.assert_not_called()
+    runtime._delegated_work_commands.prepare.assert_not_called()
+
+
+@pytest.fixture
+def telegram_turn(runtime):
+    owner = str(runtime._dashboard_owner_principal_id)
+    binding = str(runtime._dashboard_principal_binding_id)
+    runtime._telegram_principal_bindings = TelegramPrincipalBindings((
+        TelegramPrincipalBinding(42, owner, ("42",), binding),
+    ))
+    return ConversationTurn.private(
+        "tenant", "fixture", owner, "telegram:42", "telegram:42:123",
+        "Is het gelukt?", "2026-10-12T10:00:00Z",
+    )
+
+
+@pytest.mark.parametrize("event", ["answer", "replay", "miss"])
+def test_telegram_status_reads_previous_work_once(runtime, telegram_turn, monkeypatch, event):
+    from eva.adapters.postgres import work_reply
+    from eva.bootstrap.delegated_work_commands import DelegatedWorkConversationCommands
+
+    service = Mock(
+        owner_principal_id=runtime._dashboard_owner_principal_id,
+        principal_binding_id=runtime._dashboard_principal_binding_id,
+    )
+    service.now.return_value = datetime(2026, 10, 12, 10, tzinfo=UTC)
+    service.available_for.return_value = True
+    runtime._delegated_work_commands = DelegatedWorkConversationCommands(service=service)
+    journal = runtime._journal.return_value
+    def read(*_):
+        journal.admit.assert_called_once_with(telegram_turn)
+        journal.committed_reply.assert_called_once_with(telegram_turn)
+        return () if event == "miss" else (SimpleNamespace(state="stopped", stop_requested_at=None),)
+    lookup = Mock(side_effect=read)
+    monkeypatch.setattr(work_reply, "preceding_work", lookup)
+    if event == "replay":
+        journal.committed_reply.return_value = object()
+    journal.commit_reply.side_effect = lambda turn, reply: reply
+    reply = Runtime.respond_telegram_delegated_work(
+        runtime, telegram_turn, telegram_user_id=42, chat_id="42"
+    )
+    if event == "replay":
+        assert reply is journal.committed_reply.return_value
+        lookup.assert_not_called()
+    else:
+        lookup.assert_called_once_with(service, telegram_turn)
+    if event == "answer":
+        assert "gestopt" in reply.text
+        journal.commit_reply.assert_called_once_with(telegram_turn, reply)
+    else:
+        journal.commit_reply.assert_not_called()
+        if event == "miss":
+            assert reply is None
+    service.execute.assert_not_called()
+
+
+@pytest.mark.parametrize("replay", [False, True])
+@pytest.mark.parametrize("revoked", ["telegram", "store"])
+def test_telegram_revoked_during_admission_blocks_reply_and_execution(
+    runtime, telegram_turn, replay, revoked
+):
+    journal = runtime._journal.return_value
+    journal.committed_reply.return_value = Mock() if replay else None
+    commands = runtime._delegated_work_commands
+    if revoked == "telegram":
+        def revoke(turn):
+            runtime._telegram_principal_bindings = TelegramPrincipalBindings((
+                TelegramPrincipalBinding(42, turn.principal_id, ("42",), str(UUID(int=3))),
+            ))
+
+        journal.admit.side_effect = revoke
+    else:
+        commands.validate_authority.side_effect = [None, RuntimeError("owner revoked")]
+    with pytest.raises(RuntimeError, match="binding changed|owner revoked"):
+        Runtime.respond_telegram_delegated_work(
+            runtime, telegram_turn, telegram_user_id=42, chat_id="42"
+        )
+    commands.prepare.return_value.assert_not_called()
+    journal.commit_reply.assert_not_called()
 
 
 @pytest.mark.parametrize(

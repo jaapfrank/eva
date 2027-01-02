@@ -10947,9 +10947,9 @@
             }
           },
           "currentCheck": {
-            "baseline": "697b43554787e18b1fd1452d89a939934fd5fd79",
+            "baseline": "cc38bace96fed6b589c5cb06cfefdee7d4ebaf00",
             "stage": "in_progress",
-            "observed": "Op #649 vond de wand de taak bij een open verbinding in 447 tot 508 ms. Na een stille herstart begon het eerste geluid na 5226 ms. De herhalingen kostten 628 en 607 ms. Na 69,5 seconden pauze verslechterde de mediaan over drie proeven van 3853 naar 5542 ms. De browser gebruikte een gesimuleerde microfoon. De fysieke luidspreker blijft onbevestigd. Vier woningvragen leverden elk een broncontrole zonder modeltokens op. De eerste liep nog via de tragere opdrachtroute.",
+            "observed": "Op #651 vond de geïnstalleerde taakselectie dezelfde afgeronde opdracht in 309, 55 en 55 ms. Drie onbevestigde spraakvragen kregen geen privéresultaat. Na 69,5 seconden stilte kostte het resterende laden van het lokale spraakmodel 3 ms tegen 61 ms op #650. Eén reeks per versie, zonder meting aan de luidspreker. De volledige statusvraag via het privédashboard duurde op #651 44.986 ms met vijf modelpogingen, vier toolaanroepen, 111.953 invoertokens en 274 uitvoertokens. Eén livebeurt, los van de drie selectiemetingen. Controleer late herformulering, correctie, bronverlies en hervatting in één gesprek.",
             "acceptance": "Een bewoner kan na rust een taak hervatten, een actuele meting navragen en van onderwerp wisselen. Eva bewaart de juiste bron, spreker, project en correcties. Een geweigerde actie, wachtrij of oud gegeven geldt nooit als voltooid resultaat. Controleer herhaling zonder dubbele uitvoering en meet het eerste audiosignaal apart van de taakopzoeking."
           }
         },
@@ -18393,9 +18393,9 @@
           }
         },
         "currentCheck": {
-          "baseline": "697b43554787e18b1fd1452d89a939934fd5fd79",
+          "baseline": "cc38bace96fed6b589c5cb06cfefdee7d4ebaf00",
           "stage": "in_progress",
-          "observed": "Op #649 vond de wand de taak bij een open verbinding in 447 tot 508 ms. Na een stille herstart begon het eerste geluid na 5226 ms. De herhalingen kostten 628 en 607 ms. Na 69,5 seconden pauze verslechterde de mediaan over drie proeven van 3853 naar 5542 ms. De browser gebruikte een gesimuleerde microfoon. De fysieke luidspreker blijft onbevestigd. Vier woningvragen leverden elk een broncontrole zonder modeltokens op. De eerste liep nog via de tragere opdrachtroute.",
+          "observed": "Op #651 vond de geïnstalleerde taakselectie dezelfde afgeronde opdracht in 309, 55 en 55 ms. Drie onbevestigde spraakvragen kregen geen privéresultaat. Na 69,5 seconden stilte kostte het resterende laden van het lokale spraakmodel 3 ms tegen 61 ms op #650. Eén reeks per versie, zonder meting aan de luidspreker. De volledige statusvraag via het privédashboard duurde op #651 44.986 ms met vijf modelpogingen, vier toolaanroepen, 111.953 invoertokens en 274 uitvoertokens. Eén livebeurt, los van de drie selectiemetingen. Controleer late herformulering, correctie, bronverlies en hervatting in één gesprek.",
           "acceptance": "Een bewoner kan na rust een taak hervatten, een actuele meting navragen en van onderwerp wisselen. Eva bewaart de juiste bron, spreker, project en correcties. Een geweigerde actie, wachtrij of oud gegeven geldt nooit als voltooid resultaat. Controleer herhaling zonder dubbele uitvoering en meet het eerste audiosignaal apart van de taakopzoeking."
         }
       },

@@ -408,7 +408,7 @@ fn run_turn<'py>(
         let text = turn.getattr("text")?;
         if turn.getattr("conversation_id")?.extract::<String>()?.starts_with("dashboard:") {
             let answer = py.import("eva.bootstrap.delegated_work_commands")?
-                .call_method1("wall_task_reply", (runtime, turn))?;
+                .call_method1("wall_task_reply", (runtime, turn, authority::private_text(turn)?))?;
             if !answer.is_none() {
                 if let Some(reply) = local_reply("core:private-task", answer)? { return Ok(reply); }
             }

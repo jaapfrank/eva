@@ -47,15 +47,24 @@ pub(super) fn respond_telegram_delegated_work<'py>(
                 .map(Some);
         }
     }
-    let bindings = (|| {
+    let commands = runtime.getattr("_delegated_work_commands")?;
+    if commands.is_none()
+        || !turn
+            .getattr("audience")?
+            .getattr("kind")?
+            .eq("private_person")?
+    {
+        return Ok(None);
+    }
+    let load_bindings = || {
         let loader = runtime.getattr("_telegram_principal_bindings_loader")?;
         if loader.is_none() {
             runtime.getattr("_telegram_principal_bindings")
         } else {
             loader.call0()
         }
-    })();
-    let bindings = match bindings {
+    };
+    let bindings = match load_bindings() {
         Ok(b) => b,
         Err(e)
             if e.is_instance_of::<PyOSError>(py)
@@ -66,14 +75,7 @@ pub(super) fn respond_telegram_delegated_work<'py>(
         }
         Err(e) => return Err(e),
     };
-    let commands = runtime.getattr("_delegated_work_commands")?;
-    if bindings.is_none()
-        || commands.is_none()
-        || !turn
-            .getattr("audience")?
-            .getattr("kind")?
-            .eq("private_person")?
-    {
+    if bindings.is_none() {
         return Ok(None);
     }
     let principal = bindings.call_method1("resolve", (telegram_user_id, chat_id))?;
@@ -82,23 +84,39 @@ pub(super) fn respond_telegram_delegated_work<'py>(
         return Ok(None);
     }
     let args = PyDict::new(py);
-    args.set_item("principal_binding_id", binding)?;
-    if !commands
-        .call_method("matches", (turn,), Some(&args))?
-        .is_truthy()?
-    {
+    args.set_item("principal_binding_id", &binding)?;
+    // Prepare only the route. Read the current source after admission and
+    // after replay detection, never hold a private answer across admission.
+    let prepared = commands.call_method("prepare", (turn,), Some(&args))?;
+    if prepared.is_none() {
         return Ok(None);
     }
     commands.call_method1("validate_authority", (turn,))?;
     let (journal, committed) = admit(runtime, turn)?;
+    // Admission may block. Do not release a saved reply or run the command
+    // if either the Telegram grant or the stored owner authority changed.
+    let current = load_bindings()?;
+    if current.is_none()
+        || current
+            .call_method1("resolve", (telegram_user_id, chat_id))?
+            .ne(&principal)?
+        || current
+            .call_method1("resolve_binding_id", (telegram_user_id, chat_id))?
+            .ne(&binding)?
+    {
+        return Err(PyRuntimeError::new_err(
+            "delegated owner binding changed during admission",
+        ));
+    }
+    commands.call_method1("validate_authority", (turn,))?;
     if !committed.is_none() {
         return Ok(Some(committed));
     }
-    let reply = commands.call_method("handle", (turn,), Some(&args))?;
+    let reply = prepared.call0()?;
     if reply.is_none() {
-        return Err(PyRuntimeError::new_err(
-            "delegated owner command disappeared after admission",
-        ));
+        // A syntactic status question without a unique source belongs to
+        // ordinary conversation. The journal admits the same ID idempotently.
+        return Ok(None);
     }
     journal
         .call_method1("commit_reply", (turn, reply))

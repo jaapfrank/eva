@@ -2644,7 +2644,7 @@
         }
       };
     }
-    function incomplete(q) {
+    async function incomplete(q) {
       if (!q || q!==question || q.words || closed) return;
       // Retire this ID before asking again. Never use draft words or the
       // provider's proposed action in lieu of a final transcript.
@@ -2652,8 +2652,20 @@
       seen.add(q.id);
       inputId='';
       silence();
+      let notice='Ik miste het einde van je vraag. Wil je die nog eens stellen?';
+      if (repeat?.providerId===q.id) {
+        const task=repeat, gen=generation;
+        const conflict=conflictsWithTask(task);
+        repeat=null;
+        dropDraft();
+        // A fragment can invalidate the early reading, never authorize
+        // another action. Ask once without repeating the partial words.
+        if (conflict) {
+          interruptTask(task);
+          notice='Wil je je vraag met de naam van de opdracht herhalen?';
+        } else if (await task.accepted || !live(gen)) return;
+      }
       event({type:'turn.done',turn:{role:'user',id:q.id,transcript:''}});
-      const notice='Ik miste het einde van je vraag. Wil je die nog eens stellen?';
       onFailure?.(notice);
       submit('notice_'+(++typed),notice,true);
     }
@@ -3040,7 +3052,26 @@
     // local decoder misses it. Only Core can authenticate and read the task.
     const taskStatus = offload && data.task_status_pattern
       ? new RegExp('^(?:' + data.task_status_pattern + ')$', 'iu') : null;
-    const wantsTask = words => taskStatus?.test(taskWords(words).replace(/\s+/gu, ' '));
+    const wantsTask = words => taskStatus?.test(taskWords(words));
+    function sameTaskQuestion(phrase,words) {
+      const final=taskWords(words);
+      if (phrase===final) return true;
+      // Rust captures only the named topic, once per alternative. Compare
+      // complete questions only within the same microphone turn.
+      const topic=text=>taskStatus?.exec(text)?.slice(1).find(Boolean);
+      const name=topic(phrase);
+      return !!name && name===topic(final);
+    }
+    function conflictsWithTask(task) {
+      const words=draft?.words;
+      return meaningful(words) && !task.phrase.startsWith(taskWords(words)) &&
+        !sameTaskQuestion(task.phrase,words);
+    }
+    function interruptTask(task) {
+      generation++;
+      fileStop?.();
+      task.resolve(false);
+    }
     async function submit(id, transcript, script=false, task=null) {
       if (closed || !id || seen.has(id) || (!task && !clean(transcript))) {
         task?.resolve(false);
@@ -3288,6 +3319,9 @@
           task.failed || question?.output || question?.visual || busy || playing || rendering) return;
       const frame=task.match;
       task.match=null;
+      // Fragments cannot authorize a reading. They can veto a conflicting
+      // local result before it claims this speaker's sample.
+      if (inputId && conflictsWithTask(task)) return;
       const current=pcmSource?.();
       if (!current?.quiet || current.captureId!==task.captureId || current.voiceEnd!==frame.voiceEnd || current.samples<frame.samples ||
           !atob(current.pcm).startsWith(atob(frame.pcm))) return;
@@ -3588,12 +3622,8 @@
         const task=repeat;
         const q=question;
         clearTimeout(q?.timer);
-        const corrected=taskWords(words)!==task.phrase;
-        if (corrected) {
-          generation++;
-          fileStop?.();
-          task.resolve(false);
-        }
+        const corrected=!sameTaskQuestion(task.phrase,words);
+        if (corrected) interruptTask(task);
         task.accepted.then(ok=>{
           if (closed || task!==repeat || q!==question) return;
           repeat=null;

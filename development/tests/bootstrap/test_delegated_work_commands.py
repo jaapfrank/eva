@@ -173,8 +173,12 @@ def test_owner_can_spawn_one_sealed_replay_safe_research_task() -> None:
     commands = _commands(store)
     turn = _turn("Laat een onderzoeker uitzoeken welke trein morgen het snelst is")
 
+    grant = {"owner_principal_id": OWNER, "principal_binding_id": BINDING}
+    assert store.validated == [grant]  # Service construction
     first = commands.handle(turn, principal_binding_id=BINDING)
+    assert store.validated == [grant, grant]  # Recheck at execution
     replay = commands.handle(turn, principal_binding_id=BINDING)
+    assert store.validated == [grant, grant, grant]  # Also on replay
 
     assert first is not None
     assert first.text == (
@@ -197,12 +201,6 @@ def test_owner_can_spawn_one_sealed_replay_safe_research_task() -> None:
     assert spec.grant.maximum_model_runs == 1
     assert first_values["title"] == "uitzoeken welke trein morgen het snelst is"
     assert "trein" not in str(first_values["summary"])
-    assert store.validated == [
-        {
-            "owner_principal_id": OWNER,
-            "principal_binding_id": BINDING,
-        }
-    ]
 
 
 def test_owner_admission_passes_current_destination_in_same_store_call():
@@ -263,7 +261,7 @@ def test_stop_phrases_fall_through_to_shared_task_selection(text):
     store.active_work_id = "work:other"
     commands = _commands(store)
     turn = _turn(text)
-    assert commands.matches(turn, principal_binding_id=BINDING) is False
+    assert commands.prepare(turn, principal_binding_id=BINDING) is None
     assert commands.handle(turn, principal_binding_id=BINDING) is None
     assert not store.stopped and not store.admitted
 
