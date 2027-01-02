@@ -66,6 +66,22 @@ def test_verified_followup_keeps_the_complete_timeline_and_current_receipt(tmp_p
     assert json.loads(result["output"]) == measured().output
 
 
+def test_verified_followup_does_not_discard_corrections_to_force_a_budget_fit(tmp_path, monkeypatch):
+    import pytest
+    from eva.adapters.model.contracts import ConversationModelInputBudgetExceeded
+
+    attempts = []
+
+    def reject(self, body, *, autonomous):
+        attempts.append(body["instructions"])
+        raise ConversationModelInputBudgetExceeded("fixture")
+
+    monkeypatch.setattr(PydanticConversationModel, "_admit_request", reject)
+    with pytest.raises(ConversationModelInputBudgetExceeded):
+        fixture(tmp_path, completed_action=measured())
+    assert len(attempts) == 1 and all(f"bericht-{n} " in attempts[0] for n in range(12))
+
+
 def test_empty_discovery_keeps_full_instructions(tmp_path):
     body = fixture(tmp_path, completed_action=discovery("debiet", []))
     assert body["instructions"].count("berichttijd UTC:") == 12

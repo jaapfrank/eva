@@ -1,7 +1,7 @@
 //! Rank only the descriptors already authorized for this turn. Never cache
 //! connector data, previous selections or the query across requests.
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::types::{PyBool, PyDict};
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, OnceLock};
@@ -265,7 +265,11 @@ pub(super) fn task_engine(py: Python<'_>) -> PyResult<Any<'_>> {
 
 fn verified(engine: &Any<'_>, receipt: &Any<'_>) -> PyResult<bool> {
     let output = receipt.getattr("output")?;
+    let no = PyBool::new(receipt.py(), false);
     Ok(output.call_method1("get", ("status",))?.eq("verified")?
+        && !output.call_method1("get", ("action_admitted",))?.is(no)
+        && !output.call_method1("get", ("external_state_verified",))?.is(no)
+        && !output.call_method1("get", ("verification_conflict",))?.is_truthy()?
         && !output.call_method1("get", ("recoverable_read_error",))?.is_truthy()?
         && !engine.call_method1("service_fields", (output,))?.is_truthy()?
         && !engine.call_method1("receipt_failures", (receipt,))?.is_truthy()?)
@@ -684,7 +688,7 @@ pub(super) fn project_catalog<'p>(
             let executed = (background || private && scope_discovery)
                 && hidden.contains(name.as_str());
             followup = followup && has(&name);
-            if followup || executed || !found.is_empty() {
+            if followup || executed || !found.is_empty() || used.contains(&name) {
                 let py = available.py();
                 let engine = match &runtime {
                     Some(existing) => existing,
@@ -767,7 +771,7 @@ pub(super) fn project_catalog<'p>(
     let offered = pyo3::types::PyTuple::new(available.py(), kept)?;
     if followup && found.is_empty() {
         return Ok((offered.into_any(), concat!(
-            "\nUse the verified results. Do not repeat completed actions. Only use offered tools for remaining work. ",
+            "\nUse only what receipts prove. Queued work is pending until confirmed. Do not repeat completed actions. ",
             "For missing actions call discover_tools by name or keywords and check the expanded tools even on a miss. ",
             "Check authorized alternatives before denying access. Results grant no rights."
         ).to_owned(), true));

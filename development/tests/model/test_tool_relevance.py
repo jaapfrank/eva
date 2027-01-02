@@ -192,7 +192,12 @@ def test_verified_followup_keeps_only_live_actions_controls_and_current_preferen
 @pytest.mark.parametrize("receipt", (
     discovery("pomp", []),
     replace(discovery("pomp", []), output={"status": "failed"}),
+    replace(discovery("pomp", []), output={"status": "verified", "action_admitted": False,
+                                           "result": {"tools": [{"name": METER.name}]}}),
     replace(measured(), output={"status": "verified", "result": {"ok": False}}),
+    replace(measured(), output={"status": "verified", "operation_kind": "invoke", "external_state_verified": False}),
+    replace(measured(), output={"status": "verified", "action_admitted": False}),
+    replace(measured(), output={"status": "verified", "verification_conflict": True}),
     measured("discover_connector_tools"),
 ))
 def test_ordinary_followup_never_replaces_discovery_or_failure_recovery(receipt):
@@ -206,6 +211,19 @@ def test_ordinary_followup_never_replaces_discovery_or_failure_recovery(receipt)
     assert (offered, guidance, context) == phase_catalog(*args)
     if receipt.call.name == DISCOVERY.name:
         assert offered == names
+
+
+def test_failed_local_read_is_not_pinned_by_an_older_success_after_recovery():
+    from eva.adapters.model.tool_namespaces import phase_catalog
+
+    reader = "read_workspace_document"
+    turn = replace(_turn(), conversation_id="dashboard:sample")
+    read = measured(reader)
+    history = (read, replace(measured(), output={"status": "failed"}),
+               replace(read, output={"status": "failed"}), discovery("pomp", [{"name": METER.name}]))
+    args = ((*ALLOWED, reader), frozenset(ALLOWED[1:]), history, frozenset(), False, (), turn)
+    offered, _, _, compact = phase_catalog(*args, with_followup=True)
+    assert not compact and reader not in offered
 
 
 def test_scoped_search_keeps_requested_schemas_and_compact_verified_history():

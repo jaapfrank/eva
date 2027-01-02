@@ -827,7 +827,7 @@ class PydanticConversationModel:
         opening = preferred is not None and not receipts and offer_memory and "discover_tools" in available_actions
         compact, first = native.prompt_window(turn, window, starts, opening, voice, followup=followup)
         selected_recent, omitted, local_reads_deferred = window[first:], bool(first), False
-        shorter_windows = (offset for offset in starts if offset > first)
+        shorter_windows = (offset for offset in starts if not followup and offset > first)
         sizes = {} if os.getenv("EVA_PROMPT_METRICS") == "1" else None
         scene = conversation_scene(turn, guest=guest, social=social, after_action=bool(receipts))
         knowledge = (native.prompt_knowledge(turn, prompt, window, identity, available_actions, sizes)
