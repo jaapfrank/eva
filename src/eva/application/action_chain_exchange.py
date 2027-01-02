@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import NamedTuple
+from typing import Any, NamedTuple
 from uuid import UUID, uuid5
 
+from eva.application.task_runtime import engine
 from eva.contracts.canonical_json import canonical_sha256
 from eva.contracts.connector import ConnectorManifest, ConnectorOutcome
 from eva.contracts.connector_rpc import (
@@ -42,8 +43,12 @@ def validate_exchange(
     intent: EffectIntent | None = None,
 ) -> ValidatedExchange:
     kind = "read" if intent is None else "effect"
-    if isinstance(attempt, EffectAttempt) != (intent is not None):
+    if not isinstance(attempt, ReadAttempt if intent is None else EffectAttempt):
         raise ValueError("provider exchange has an inconsistent intent")
+    if intent is not None and not isinstance(intent, EffectIntent):
+        raise ValueError("provider exchange has an inconsistent intent")
+    if not isinstance(result, (ConnectorInvokeSuccess, ConnectorErrorResponse, ConnectorProtocolFailure)):
+        raise ValueError("provider exchange requires a typed result")
     for value, label in (
         (observed_at, "observed_at"),
         (recorded_at, "recorded_at"),
@@ -175,3 +180,24 @@ def provider_evidence(
         }
     )
     return evidence_id, evidence
+
+
+def project_exchange(
+    *, tenant_id: UUID, attempt: ReadAttempt | EffectAttempt,
+    initialize: ConnectorInitializeRequest, invoke: ConnectorInvokeRequest,
+    manifest: ConnectorManifest, result: ProviderResult,
+    observed_at: datetime, recorded_at: datetime, retention_until: datetime,
+    intent: EffectIntent | None = None,
+) -> tuple[dict[str, Any], str | None, dict[str, Any] | None, EvidenceEnvelopeV2]:
+    """Bind the RPC once, then derive terminal fields and evidence from the same digest."""
+    exchange = validate_exchange(
+        tenant_id=tenant_id, attempt=attempt, initialize=initialize, invoke=invoke,
+        manifest=manifest, result=result, observed_at=observed_at, recorded_at=recorded_at,
+        retention_until=retention_until, intent=intent,
+    )
+    updates, intent_state, record = engine().chain_result(exchange, attempt, invoke, observed_at)
+    _, evidence = provider_evidence(
+        tenant_id, attempt, result, recorded_at, retention_until,
+        result_sha256=exchange.result_sha256,
+    )
+    return updates, intent_state, record, evidence

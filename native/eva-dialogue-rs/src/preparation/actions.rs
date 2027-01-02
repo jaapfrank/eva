@@ -9,11 +9,7 @@ pub(crate) fn conversation_requires_read(ports: &Obj<'_>, receipt: &Obj<'_>) -> 
     )?)? {
         return Ok(false);
     }
-    ports
-        .py()
-        .import(READ)?
-        .call_method1("requires_read_grant", (receipt,))?
-        .is_truthy()
+    crate::evidence::requires_read_grant(receipt)
 }
 
 fn permitted(actions: &Obj<'_>, turn: &Obj<'_>, receipt: &Obj<'_>) -> PyResult<bool> {
@@ -90,9 +86,7 @@ pub(crate) fn conversation_continuations<'py>(
         {
             return Ok(empty);
         }
-        let next = py
-            .import(READ)?
-            .call_method1("alternative_read", (receipts, choices))?;
+        let next = crate::evidence::alternative_read(receipts.as_any(), &choices)?;
         return if next.is_none() {
             Ok(empty)
         } else {

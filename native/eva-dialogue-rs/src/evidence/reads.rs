@@ -7,9 +7,12 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyString};
 use std::collections::HashSet;
 
-const READ: &str = "eva.application.read_alternative";
+mod alternatives;
+pub(crate) use alternatives::{alternative_read, requires_read_grant, verification_read};
+use alternatives::{failed_inventory_target, failed_state_target, state_read_target};
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    alternatives::register(m)?;
     m.add_function(wrap_pyfunction!(undispatched_native_status_refusal, m)?)?;
     m.add_function(wrap_pyfunction!(recoverable_read_error, m)?)?;
     m.add_function(wrap_pyfunction!(recoverable_completion_context, m)?)?;
@@ -112,8 +115,7 @@ fn classify(row: &Obj<'_>) -> PyResult<Option<Recovery>> {
     let call = row.getattr("call")?;
     let name = call.getattr("name")?;
     let name = name.extract::<&str>()?;
-    let failed = name == "home_assistant_request"
-        && row.py().import(READ)?.call_method1("failed_state_target", (row,))?.is_truthy()?;
+    let failed = name == "home_assistant_request" && failed_state_target(row)?.is_some();
     recovery(row, name, &call, &row.getattr("output")?, failed)
 }
 
@@ -237,14 +239,10 @@ pub(super) fn state_read(
     ) {
         return Ok(false);
     }
-    let reads = row.py().import(READ)?;
-    let failure: Option<String> = match name {
-        "home_assistant_request" => reads.call_method1("failed_state_target", (row,))?.extract()?,
-        "read_home_assistant_inventory" => {
-            reads.call_method1("failed_inventory_target", (row,))?.extract()?
-        }
-        "read_home_assistant_state" => None,
-        _ => return Ok(false),
+    let failure = match name {
+        "home_assistant_request" => failed_state_target(row)?,
+        "read_home_assistant_inventory" => failed_inventory_target(row)?,
+        _ => None,
     };
     if let Some(target) = failure {
         missing.insert(target);
@@ -274,9 +272,7 @@ pub(super) fn state_read(
             if !result.is_instance_of::<PyDict>() || flag(&result, "success")? != Some(true) {
                 return Ok(false);
             }
-            if let Some(target) =
-                reads.call_method1("state_read_target", (row,))?.extract::<Option<String>>()?
-            {
+            if let Some(target) = state_read_target(row)? {
                 if missing.contains(&target) && rest_state(&result, &args, &target)? {
                     missing.remove(&target);
                 }

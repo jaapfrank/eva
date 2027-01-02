@@ -8,6 +8,7 @@ use pyo3::types::{PyBool, PyDict, PyInt, PyList, PyTuple};
 use std::collections::HashSet;
 
 mod reads;
+pub(crate) use reads::{alternative_read, requires_read_grant, verification_read};
 pub(crate) use reads::{recoverable_completion_context, recoverable_read_error};
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {

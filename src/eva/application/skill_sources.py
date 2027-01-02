@@ -147,7 +147,10 @@ def _verified_data(result, sid):
 
 
 def calculation_target(call):
-    request = _request(call)
+    return _calculation_target(_request(call))
+
+
+def _calculation_target(request):
     if request and request[0] == _BUILD and request[1].get("action") in ("run", "create_or_update"):
         return request[2], request[1].get("capability_id")
     return None

@@ -163,7 +163,7 @@ def _decode(clip: _Clip, data: bytes, final: bool) -> str | None:
     return words.strip() if isinstance(words, str) and 0 < len(words) <= 240 else None
 
 
-def process(service, turns, turn_id, pcm, offset, final) -> str | None:
+def process(service, turns, turn_id, pcm, offset, final, on_active=None) -> str | None:
     """Consume consecutive 20 ms frames at sample offsets. Only a final clip may yield text."""
     if (not isinstance(turn_id, str) or not turn_id or len(turn_id) > 128
             or not isinstance(pcm, str)
@@ -187,6 +187,10 @@ def process(service, turns, turn_id, pcm, offset, final) -> str | None:
             clip.busy = True
             clip.samples += len(data) // 2
             clip.quiet = clip.quiet + quiet if quiet * 2 == len(data) else quiet
+        # Only a reserved, voiced first packet can open a muted reader. Release
+        # the decoder lock first and overlap the offer with the first decode.
+        if on_active and offset == 0 and clip.samples >= 5120 and quiet < clip.samples:
+            on_active()
         words = _decode(clip, data, final)
     except Exception:
         discard(turns)

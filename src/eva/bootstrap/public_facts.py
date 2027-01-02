@@ -16,6 +16,7 @@ import httpx2 as httpx
 from eva.application.cancellation import check_cancellation, run_cancellable
 from eva.application.conversation import ConversationModelUsage
 from eva.application.research import ResearchArtifact, ResearchSource
+from eva.application.task_runtime import engine as native
 from eva.data_paths import runtime_data_dir
 
 _UA = "EvaHousehold/1.0 (https://github.com/jaapfrank/eva)"
@@ -111,20 +112,7 @@ async def _entity(client: httpx.AsyncClient, item: str) -> dict:
 
 
 def _statement(claims: dict, prop: str) -> dict:
-    rows = claims[prop]
-    rank = "preferred" if any(r["rank"] == "preferred" for r in rows) else "normal"
-    active = [r for r in rows if r["rank"] == rank and "P582" not in r.get("qualifiers", {})]
-    if len(active) != 1 or active[0]["mainsnak"]["property"] != prop:
-        raise ValueError
-    qualifiers = active[0].get("qualifiers", {})
-    if "P585" in qualifiers:
-        raise ValueError
-    today = datetime.now(timezone.utc).date().isoformat()
-    for start in qualifiers.get("P580", []):
-        date = start["datavalue"]["value"]["time"]
-        if not re.fullmatch(r"\+\d{4}-\d\d-\d\dT00:00:00Z", date) or date[1:11].replace("-00", "-99") > today:
-            raise ValueError
-    return active[0]
+    return native().public_fact_claim(claims, prop, datetime.now(timezone.utc).date().isoformat())
 
 
 def _confirms(body: str, prop: str, amount: str, qualifier: str) -> bool:
@@ -288,22 +276,20 @@ def _binding(turn, fact: PublicFact, **options):
 
 
 def remember_source(turn, words: str, receipt, urls: tuple[str, ...]) -> None:
-    result = receipt.output.get("result")
-    if len(urls) != 2 or not isinstance(result, dict) or result.get("provider") != "wikidata+nlwiki":
+    if len(urls) != 2:
         return
     fact = public_fact(words)
-    if fact and fact.prop and fact.question == result.get("question"):
-        hosts = [urlsplit(url).hostname for url in urls]
-        if set(hosts) == {"www.wikidata.org", "nl.wikipedia.org"}:
-            _binding(turn, fact, save={"first": hosts[0], "proof": result["content_sha256"]})
+    if fact and fact.prop:
+        hosts = [urlsplit(url).hostname or "" for url in urls]
+        hint = native().public_fact_hint(receipt.output.get("result"), fact.question, hosts)
+        if hint:
+            _binding(turn, fact, save={"first": hint[0], "proof": hint[1]})
 
 
 _UNAVAILABLE = (OSError, httpx.HTTPError, AttributeError, KeyError, TypeError, IndexError, ValueError)
 
 
 async def _ranked(fact: PublicFact, turn):
-    import hashlib
-
     async def probe(reader):
         start = monotonic()
         try:
@@ -313,11 +299,12 @@ async def _ranked(fact: PublicFact, turn):
             return None
 
     hint = _binding(turn, fact)
+    select = native().public_fact_witnesses
     if hint:
         first = _article if hint.get("first") == "nl.wikipedia.org" else _read
         previous = await probe(first)
-        if previous and hashlib.sha256(previous[0].encode()).hexdigest() == hint.get("proof"):
-            return previous[:2]
+        if answer := select(fact.prop, hint, previous):
+            return answer
         check_cancellation()
         _binding(turn, fact, forget=hint)
         if first is _article:
@@ -326,19 +313,10 @@ async def _ranked(fact: PublicFact, turn):
             data, article = previous, await probe(_article)
     else:
         data, article = await asyncio.gather(probe(_read), probe(_article))
-    if not data or not article:
-        # A change in one witness is not enough to replace an established fact.
-        single = data or article
-        if hint and single and hashlib.sha256(single[0].encode()).hexdigest() == hint.get("proof"):
-            return single[:2]
-        if not hint and data and fact.prop in ("P36", "P17"):
-            return data[:2]  # existing independently supported capital and country reads
+    answer = select(fact.prop, hint, data, article)
+    if answer is None:
         raise ValueError
-    if data[0].casefold() != article[0].casefold():
-        raise ValueError
-    # Order is durable evidence of which verified source was faster.
-    fast, other = sorted((data, article), key=lambda x: x[2])
-    return fast[0], fast[1] + other[1]
+    return answer
 
 
 def fact_artifact(fact: PublicFact, title: str, researched_at: str, *, turn=None) -> ResearchArtifact | None:

@@ -24,13 +24,17 @@ def _query(reader, text, now, doc=None):
         subject_ids=(principal,), query_text=text, maximum_facts=12)
 
 
+def _learning_record(doc):
+    return parse_human_understanding_record(doc.content, evidence_ref=doc.evidence_ref)
+
+
 def source_view(runtime, source_id, *, now=None):
     now = now or _now(); reader = runtime._owner_memory_sources()
     doc, state = reader.document(source_id, now=now)
     record = None
     current_learning, current_source_id = None, None
     if is_human_understanding_reference(doc.evidence_ref):
-        record = parse_human_understanding_record(doc.content, evidence_ref=doc.evidence_ref)
+        record = _learning_record(doc)
         context = reader.learning_source(_query(reader, "Inspect selected learning", now, doc),
             doc.source_ref, doc.evidence_ref, now=now, follow_revisions=False)
         if context is None:
@@ -79,7 +83,16 @@ def memory_view(runtime, text=None, *, now=None):
             resolved = reader.document_reference(fact.subject, head["source_ref"], head["evidence_ref"], now=now)
             if resolved is None: continue
             source_id, doc, state = resolved
-            presented_text = head["record"]["interpretation"]
+            # A recall projection cannot replace the retained record behind its reference.
+            if not is_human_understanding_reference(doc.evidence_ref) or isinstance(doc, CompactedPrivateMemorySource):
+                continue
+            try:
+                record = _learning_record(doc)
+            except ValueError:
+                continue
+            if record != head["record"]:
+                continue
+            presented_text = record["interpretation"]
         trust = value.get("semantic_trust", doc.trust)
         kind = "inference" if trust in {"model_inference_unconfirmed", "host_policy"} or fact.predicate == "memory.observation" else "legacy" if trust == "legacy_unverified" else "source"
         mentioned = value.get("mentioned_names", [])
@@ -97,7 +110,7 @@ def correct_source(runtime, source_id, text, *, now=None):
     if not isinstance(text, str) or not text.strip() or len(text) > 12000: raise ValueError("memory correction is invalid")
     now = now or _now(); reader = runtime._owner_memory_sources(); doc, _ = reader.document(source_id, now=now)
     if not is_human_understanding_reference(doc.evidence_ref): return runtime.dashboard_correct_memory_source(source_id, text)
-    old = parse_human_understanding_record(doc.content, evidence_ref=doc.evidence_ref)
+    old = _learning_record(doc)
     if len(text.strip()) > 1600: raise ValueError("learning correction is too long")
     current = reader.learning_source(_query(reader, "Correct current learning", now, doc),
         doc.source_ref, doc.evidence_ref, now=now, follow_revisions=True)

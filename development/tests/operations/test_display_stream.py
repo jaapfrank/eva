@@ -265,7 +265,7 @@ def test_pcm_keeps_soft_onset_without_queueing_a_silent_first_packet(monkeypatch
         return SimpleNamespace(planes=[array("h", [value] * 480).tobytes()], samples=480)
 
     async def stream():
-        active = asyncio.Event()
+        active = display_reader._Signal()
         active.set()
         parts = iter([0] * 4 + [3, 500] + [0] * 16)
 
@@ -277,8 +277,12 @@ def test_pcm_keeps_soft_onset_without_queueing_a_silent_first_packet(monkeypatch
         await display_reader.stream_audio(SimpleNamespace(recv=receive), active, active, active, pcm=True)
 
     asyncio.run(stream())
-    chunks = [base64.b64decode(b) for b in capsys.readouterr().out.splitlines()]
-    assert array("h", chunks[0])[:960] == array("h", [3] * 480 + [500] * 480)
+    timing, *lines = capsys.readouterr().out.splitlines()
+    kind, onset, prefix = timing.split()
+    assert kind == "!timing" and int(onset) >= 0 and int(prefix) == 0
+    chunks = [base64.b64decode(b, validate=True) for b in lines]
+    assert array("h", chunks[0]) == array("h", [3] * 480 + [500] * 480)
+    assert b"".join(chunks[1:]) == bytes(16 * 960)
 
 
 @pytest.mark.parametrize("stale", [False, True])

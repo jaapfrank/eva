@@ -153,18 +153,11 @@ impl<'py> Cycle<'py> {
                 "conversation model requested an unavailable action",
             ));
         }
-        if !self
-            .review
-            .call_method1("allows", (self.review_inputs()?.1, call))?
-            .is_truthy()?
-        {
-            if self.review.call_method0("retry_source")?.is_truthy()? {
-                return Ok(None);
-            }
-            let generated = self
-                .review
-                .call_method1("unconfirmed", (attempt.generated,))?;
-            return self.finish(&generated, &attempt.guard).map(Some);
+        use crate::tool_review::{decide, Decision};
+        match decide(&self.review, self.review_inputs()?.1.as_any(), call, &attempt.generated)? {
+            Decision::Allow => {}
+            Decision::Retry => return Ok(None),
+            Decision::Reply(generated) => return self.finish(&generated, &attempt.guard).map(Some),
         }
         let key_str = key.extract::<String>()?;
         if ![

@@ -10,6 +10,21 @@ from eva.operations.voice_core_session import CoreTurns
 from eva.voice_service.display_reader import verified
 
 
+def test_regular_handoff_replaces_the_speculative_deadline(monkeypatch):
+    clock = SimpleNamespace(monotonic=lambda: 10.0)
+    monkeypatch.setattr(ds, "time", clock)
+    monkeypatch.setattr(ds, "require_live_microphone", lambda *_: None)
+    turns = CoreTurns()
+    turns.server_audio = True
+    reader = turns.reader = ds._Output()
+    reader.offer_until = 11
+    ds.prepare(None, None, turns, "now", speculative=True, preview="Acht.")
+    assert reader.submitted.is_set()
+    clock.monotonic = lambda: 12.0
+    reader.check(None, None, turns)
+    assert not reader.expired() and not reader.stop.is_set()
+
+
 @pytest.mark.parametrize("reason", ["silent", "partial", "twice", "new", "guest", "cancelled"])
 def test_failed_reader_can_retry_only_before_the_first_packet(monkeypatch, reason):
     from eva.operations import wall_dashboard
@@ -108,6 +123,27 @@ def test_percent_spacing_during_playback_still_requires_both_transcripts(fragmen
     else:
         with pytest.raises(ValueError, match="mismatch"):
             asyncio.run(playback())
+
+
+@pytest.mark.parametrize("timing", [b"!timing 40 310", b"!timing 400 12", b"!timing invalid",
+                                  b"!timing 3 2\n!timing 3 2", b"YQ==\n!timing 2 3"])
+def test_packet_metrics_do_not_open_or_bypass_the_audio_gate(capsys, timing):
+    import os
+
+    output = ds._Output()
+    read, write = os.pipe()
+    with os.fdopen(read, "rb") as source:
+        with os.fdopen(write, "wb") as target:
+            target.write(timing + b"\nYg==\ndone\n")
+        if timing in (b"!timing 40 310", b"!timing 400 12"):
+            output._read(SimpleNamespace(stdout=source), lambda: None)
+            assert output.packets.get_nowait() == "Yg==" and output.packets.get_nowait() is None
+            _, audio, prefix = timing.decode().split()
+            assert f"audio_ms={audio} prefix_ms={prefix}" in capsys.readouterr().out
+        else:
+            with pytest.raises(ValueError):
+                output._read(SimpleNamespace(stdout=source), lambda: None)
+            assert "Yg==" not in output.packets.queue
 
 
 def test_error_packet_never_releases_later_audio_or_private_text(capsys):

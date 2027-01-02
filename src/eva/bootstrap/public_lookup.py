@@ -14,6 +14,7 @@ from eva.application.conversation import (
 )
 from eva.application.initiative_execution import require_initiative_context
 from eva.application.voice_context import current_voice_context
+from eva.application.task_runtime import engine as native
 from eva.bootstrap.background_research import verified_artifact_urls
 
 
@@ -307,20 +308,16 @@ class PublicLookupActions:
         if (not _standalone(turn, receipt.call) or data.get("durable") is not True
                 or data.get("contract") != "EvaConversationActionReceipt/v1"):
             return None
-        result = data.get("result")
+        spoken = _spoken(turn)
         urls = tuple(verified_artifact_urls(receipt, "Public lookup"))
-        if not urls or not isinstance(result, dict) or result.get("source_coverage") != "cited_topic_sources":
+        proof = native().public_lookup_proof(receipt, spoken, urls)
+        if proof is None:
             return None
-        sources, content = result.get("sources"), result.get("content")
-        if (not isinstance(sources, list) or not isinstance(content, str)
-                or len(urls) != len(sources) or any(re.search(r"[\[\]()]", u) for u in urls)):
-            return None
-        if _spoken(turn):
-            spoken = self.direct_voice_reply(turn, (receipt,))
-            return spoken if spoken and len(spoken.split()) <= self.maximum_reply_words else None
-        # The provider appends its own bibliography. Rebuild links from the bound
-        # URLs only, without copying titles or duplicate inline citations.
-        text = content.rsplit("\n\n## Bronnen\n\n", 1)[0].strip()
+        text, urls = proof
+        if spoken:
+            answer = self._voice_answer(turn, text, urls)
+            return answer if answer and len(answer.split()) <= self.maximum_reply_words else None
+        # Rebuild citations using only the verified URLs.
         for url in urls:
             host = urlsplit(url).hostname or ""
             for label in (host, host.removeprefix("www.")):
@@ -340,30 +337,19 @@ class PublicLookupActions:
         if len(receipts) != 1:
             return None
         receipt = receipts[0]
-        if (receipt.call.name != PUBLIC_LOOKUP.name
-                or receipt.call.arguments.get("answer_directly") is not True
-                or receipt.output.get("status") != "verified"):
-            return None
-        result = receipt.output.get("result")
-        if not isinstance(result, dict) or not result.get("sources"):
-            return None
-        text = result.get("content")
-        if not isinstance(text, str) or not text.strip() or len(text.split()) > 120:
-            return None
-        import hashlib
-        if (result.get("verification_scope") != "research_artifact_only"
-                or result.get("content_sha256") != hashlib.sha256(text.encode()).hexdigest()):
-            return None
+        urls = tuple(verified_artifact_urls(receipt, "Public lookup")) if receipt.output.get("durable") is True else None
+        proof = native().public_lookup_proof(receipt, True, urls)
+        return self._voice_answer(turn, *proof) if proof else None
+
+    def _voice_answer(self, turn, text, urls):
         self._authorize(turn)
         # Streaming clients display the answer and strip URLs at synthesis.
         # Literal clients speak the committed text verbatim.
         voice = current_voice_context()
-        text = text.rsplit("\n\n## Bronnen\n\n", 1)[0].strip()
         spoken = re.sub(r"\(\s*\[[^\]]+\]\(https?://[^)]+\)\s*\)", "", text)
         spoken = re.sub(r"\[([^\]]+)\]\(https?://[^)]+\)", r"\1", spoken)
         spoken = re.sub(r"\(\s*https?://[^\s)]+\s*\)", "", spoken)
-        citations = {row["url"] for row in result["sources"]
-                     if isinstance(row, dict) and isinstance(row.get("url"), str)}
+        citations = set(urls)
         show_links = voice is not None and not voice.literal_speech
         spoken = re.sub(r"https?://\S+", lambda m: m[0] if show_links and m[0] in citations else "", spoken)
         spoken = re.sub(r"\s+([.,!?;:])", r"\1", spoken)

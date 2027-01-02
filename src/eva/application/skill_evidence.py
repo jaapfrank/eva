@@ -239,6 +239,10 @@ def rejected_skill_input(receipts) -> bool:
 
 def storage_inspection(receipts, call=None) -> bool:
     """Only one adjacent local read after the host's post-write readback failed."""
+    return _storage_inspection(receipts, call)
+
+
+def _storage_inspection(receipts, call, decoded=...):
     from eva.operations.mcp_plugins.common import CAPABILITY_ID_RE
 
     build = _isolated_build(receipts)
@@ -256,7 +260,7 @@ def storage_inspection(receipts, call=None) -> bool:
     if call is None:
         return True
     previous = receipts[-1].call
-    request = _request(call)
+    request = _request(call) if decoded is ... else decoded
     return bool(request and request[0] == _BUILD and call.name == previous.name
                 and all(call.call_id != item.call.call_id for item in receipts)
                 and call.arguments.get("tool_id") == previous.arguments.get("tool_id")

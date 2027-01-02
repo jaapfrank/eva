@@ -312,7 +312,14 @@ def prepare_voice_audio(service, payload: Mapping[str, Any]) -> dict[str, Any]:
                 raise InactiveTurn()
             turns.task_match = None
             previous = turns.current
-        words = process(service, turns, turn_id, sample, payload.get("offset"), payload.get("final"))
+
+        def open_reader():
+            from eva.operations.display_stream import prepare_task_reader
+
+            require_live_microphone(service, call)
+            prepare_task_reader(service, call, turns, turn_id, previous)
+
+        words = process(service, turns, turn_id, sample, payload.get("offset"), payload.get("final"), open_reader)
         require_live_microphone(service, call)
         with turns.lock:
             matched = bool(words and turns.current == previous and native_text().named_task_topic(words))

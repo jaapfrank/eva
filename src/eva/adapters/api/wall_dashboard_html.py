@@ -2388,24 +2388,22 @@ WALL_DASHBOARD_HTML = """<!doctype html>
               method: 'POST', credentials: 'same-origin', signal: sess.connectAbort.signal, headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({ offer_sdp: pc.localDescription?.sdp || offer.sdp, client_id: wallClientId, core_voice: 1, for_live_call: true })
             });
-            const d = await r.json().catch(() => ({}));
-            return { ok: Boolean(r.ok && d.answer_sdp), status: r.status, data: d };
+            const data = await r.json().catch(() => ({}));
+            return { ok: Boolean(r.ok && data.answer_sdp), status: r.status, data };
           })();
       const data = neg.data || {};
       if (wallLiveSession !== sess) {
         if (data.session_id && window.evaStopRealtimeSession) window.evaStopRealtimeSession(data.session_id, false);
         return;
       }
-      if (!neg.ok) {
-        stopWallLiveCall('Geen verbinding met Eva. ' + (data.detail || neg.status));
-        return;
-      }
+      if (!neg.ok) return stopWallLiveCall('Geen verbinding met Eva. ' + (data.detail || neg.status));
       sess.sessionId = data.session_id || null;
       if (echoReady && (!await echoReady || wallLiveSession!==sess)) return;
       sess.audioOpening = gemini || data.backend === 'chatgpt_codex_webrtc' && (!displayCall || !wokenByVoice || sess.postWakeCap?.localWake === true);
       sess.protocol = (data.media || data.protocol === 'codex_v3' || data.backend === 'chatgpt_codex_webrtc') ? 'codex_v3' : 'openai_realtime';
       sess.sessionUpdate = data.session_update || null;
       if (data.media) window.evaBindCoreVoice(pc,dc,data,msg => { $('eva-voice-status').textContent=msg; },()=>sess.speakerMon?.previewPcm?.());
+      if (nativeInput && !sess.initialPrompt && !sess.postWakeCap) pc.evaPrepareOpening?.(nativeInput, sess.speakerMon);
       await pc.setRemoteDescription({ type: 'answer', sdp: data.answer_sdp });
       if (wallLiveSession !== sess) return;
       wallLiveIdleTimer = setInterval(() => {
