@@ -1,7 +1,5 @@
 """Model descriptions for the host's optional, private durable-goal provider."""
 
-from collections.abc import Callable
-
 from eva.application.conversation import ConversationActionReceipt
 
 CREATE = "create_bounded_durable_goal"
@@ -12,7 +10,17 @@ def _text(maximum: int) -> dict[str, object]:
     return {"type": "string", "minLength": 1, "maxLength": maximum}
 
 
-def goal_tools(tool: Callable) -> dict:
+def tool(name: str, description: str, /, **properties: dict) -> dict:
+    return {
+        "name": name, "description": description, "strict": True, "type": "function",
+        "parameters": {
+            "type": "object", "additionalProperties": False,
+            "properties": properties, "required": list(properties),
+        },
+    }
+
+
+def goal_tools() -> dict:
     """Describe the configured store's exact inputs. This grants no authority."""
     pivot = {
         "type": "object", "additionalProperties": False,

@@ -181,28 +181,7 @@ def _voice_preamble_tool(tool: dict[str, Any]) -> dict[str, Any]:
     return native_text().prompt_preamble(tool, _registry())
 
 
-def _tool(
-    name: str,
-    tool_description: str,
-    *,
-    required: tuple[str, ...] | None = None,
-    **properties: dict[str, Any],
-) -> dict[str, Any]:
-    return {
-        "description": tool_description,
-        "name": name,
-        "parameters": {
-            "additionalProperties": False,
-            "properties": properties,
-            "required": list(properties) if required is None else list(required),
-            "type": "object",
-        },
-        "strict": True,
-        "type": "function",
-    }
-
-
-_GOAL_TOOLS = goal_tools(_tool)
+_GOAL_TOOLS = goal_tools()
 
 
 def _descriptor_tool(descriptor: ConversationToolDescriptor) -> dict[str, Any]:
