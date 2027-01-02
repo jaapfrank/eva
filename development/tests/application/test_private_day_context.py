@@ -175,3 +175,32 @@ def test_revalidation_binds_the_selected_excerpt_as_well_as_the_full_hash():
     view = private_initiative_day_context(runtime, now=NOW)
     view["sources"][0]["text"] = "Unrelated content, same digest field"
     assert not private_initiative_day_context_current(runtime, view, now=NOW)
+
+
+def test_private_status_archive_is_historical_once_and_removed_for_a_guest():
+    from eva.adapters.local_tokenizer import native_text
+    from eva.application.conversation import ConversationTurn
+    from eva.application.work_result_presentation import UNCONFIRMED_WORK
+    from eva.bootstrap.private_continuity import with_private_continuity
+
+    before, at = "2026-10-18T20:30:01Z", "2026-10-18T20:30:02Z"
+    turn = ConversationTurn.private("tenant", "instance", "person", "voice:private", "next", "En die?", at)
+    doc = SimpleNamespace(tenant_id=turn.tenant_id, installation_id=turn.installation_id,
+        principal_id=turn.principal_id, audience=turn.audience, project_id=None, source_ref="first",
+        conversation_id="dashboard:fixture", content="Wat is de status van de offerte?", occurred_at=before)
+    reply = SimpleNamespace(generated_at=before, text="De offerte is gecontroleerd.", provider="core:private-task")
+    reader = SimpleNamespace(recent_channel_exchanges=lambda *a, **k: ((doc, None), (doc, None)))
+    journal = SimpleNamespace(committed_reply=lambda _: reply)
+    runtime = SimpleNamespace(private_person_memory_sources=lambda _: reader, _journal=lambda _: journal)
+    archive = with_private_continuity(runtime, turn, ())
+    item, = archive
+    assert item.role == "Eerder privégesprek" and not item.private_task_status and not item.local_answer
+    assert "geen nieuwe opdracht" in item.text and "geen geverifieerd feit" in item.text
+    assert item.text.count(doc.content) == item.text.count(reply.text) == 1
+    assert with_private_continuity(runtime, turn, archive) == archive
+    assert not native_text().prompt_needs_context(archive)
+    guest = ConversationTurn.private("tenant", "instance", "guest-room-visitor", "household:guest:example",
+                                     "guest", "En die?", at)
+    assert with_private_continuity(runtime, guest, archive) == ()
+    for reply.text in (UNCONFIRMED_WORK, "Welke bedoel je? Kies een versie."):
+        assert native_text().prompt_needs_context(with_private_continuity(runtime, turn, archive))

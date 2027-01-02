@@ -8,6 +8,7 @@ from uuid import NAMESPACE_URL, uuid5
 
 import sqlalchemy as sa
 
+from eva.application.task_runtime import engine as task_engine
 from eva.adapters.postgres.current_catalog import delegated_work_runs as runs
 from eva.adapters.postgres.delegated_work_delivery import PostgresDelegatedWorkDeliveryStore, _read as read_destination
 from eva.adapters.postgres.telegram_delivery_authority import TelegramDeliveryAuthority
@@ -123,37 +124,6 @@ def preceding_work(service, turn):
     return _source_work(service, turn, rows[0][0], status=True)
 
 
-def _current_attempts(rows, turn):
-    """Collapse proven retries only for status reads, never for stop or other commands."""
-    from eva.contracts.delegated_digital_work import DelegatedDigitalWorkSpec
-
-    if len(rows) >= 9:
-        return ()
-    attempts = {}
-    requested_at = datetime.fromisoformat(turn.occurred_at)
-    if any(type(work.spec) is not DelegatedDigitalWorkSpec or work.updated_at > requested_at for work in rows):
-        return ()
-    for work in sorted(rows, key=lambda row: row.spec.generation):
-        spec = work.spec
-        # Admission binds a resume to one immutable execution. Count only its
-        # current attempt, never merge siblings from a multi-part request.
-        prior = attempts.get(spec.execution_id)
-        if prior is not None and (
-                spec.generation != prior.spec.generation + 1
-                or spec.parent_task_id != prior.spec.work_id
-                or spec.source != prior.spec.source
-                or spec.source_ingress_sha256 != prior.spec.source_ingress_sha256
-                or spec.task != prior.spec.task
-                # An expired queued attempt can be superseded without a
-                # state change. A started call may still have had an effect.
-                or not (prior.state in {"failed", "ambiguous", "needs_help", "stopped"}
-                        or (prior.state == "admitted"
-                            and work.created_at > datetime.fromisoformat(prior.spec.deadline)))):
-            return ()
-        attempts[spec.execution_id] = work
-    return tuple(attempts.values())
-
-
 def named_owner_work(service, turn, topic: str, channels: tuple[str, ...]):
     """Resolve a single retained task whose original user request names the subject.
 
@@ -168,7 +138,7 @@ def named_owner_work(service, turn, topic: str, channels: tuple[str, ...]):
     rows = service.store.list_owned(**service._owner, query=topic, limit=9, retained_at=now)
     pattern = re.compile(r"(?<!\w)" + re.escape(topic) + r"(?!\w)", re.IGNORECASE)
     selected = None
-    for work in _current_attempts(rows, turn):
+    for work in task_engine().delegation_current_attempts(rows, turn):
         spec = work.spec
         source = spec.source
         same_owner = source.principal_id == turn.principal_id
@@ -250,5 +220,5 @@ def _source_work(service, turn, original, *, status):
             found.append(completed[0][0])
     service.validate_authority(turn)
     if status and len(found) > 1:
-        return _current_attempts(found, turn)
+        return task_engine().delegation_current_attempts(found, turn)
     return tuple(found)

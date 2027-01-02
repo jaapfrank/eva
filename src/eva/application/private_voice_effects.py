@@ -40,6 +40,11 @@ def private_voice_effect_scope(
         _CURRENT.reset(token)
 
 
+def in_private_voice_scope() -> bool:
+    """A voice ingress must never be treated as typed dashboard input."""
+    return _CURRENT.get() is not None
+
+
 def require_current_private_voice_effect(turn: ConversationTurn) -> None:
     scope = _CURRENT.get()
     if (scope is None or scope.source != _source(turn)

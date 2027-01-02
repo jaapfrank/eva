@@ -270,11 +270,20 @@ fn private_status_pair(turn: &Obj<'_>, ingress: &Obj<'_>, reply: &Obj<'_>) -> Py
         let prefix = speaker.get_item(0)?.extract::<String>()?;
         Ok(prefix.rsplit_once(" (").map(|(name, _)| name.to_owned()))
     };
-    let Some(owner) = label(&previous)? else { return Ok(false) };
+    let owner = label(&previous)?;
+    // Only the admitted dashboard ingress can represent typed input.
+    // Allow its device prefix, never an unlabelled wall/speaker frame.
+    let plain = |raw: &Obj<'_>| -> PyResult<bool> {
+        Ok(!direct.call_method1("split_device", (raw,))?.get_item(1)?.extract::<&str>()?
+            .trim_start().starts_with('['))
+    };
+    if owner.is_none() && (!get(&prior, "message_id")?.extract::<&str>()?.starts_with("dashboard:")
+        || !plain(&previous)?) {
+        return Ok(false);
+    }
     Ok(match label(&current)? {
-        Some(speaker) => speaker == owner,
-        None => !direct.call_method1("split_device", (&current,))?.get_item(1)?.extract::<&str>()?
-            .trim_start().starts_with('['),
+        Some(speaker) => owner.as_ref() == Some(&speaker),
+        None => plain(&current)?,
     })
 }
 

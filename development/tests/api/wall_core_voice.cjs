@@ -1294,6 +1294,57 @@ for (const mode of ['first','repeat','different','correction','miss']) test('loc
   }
 });
 
+// Like the session pattern, exactly one capture holds the named subject.
+const statusPattern=String.raw`is de (\p{L}{4,80}) klaar|hoe staat het met de (\p{L}{4,80})`;
+for (const mode of ['same','different','missing','empty','miss','missing other','empty correction','missing rephrased']) test('one named lookup per spoken turn with a late final, '+mode,async t=>{
+  const task={matched:true,miss:mode==='miss',sample:{pcm:Buffer.alloc(32000).toString('base64'),samples:16000,quiet:true,captureId:1}};
+  const timers=new Map();
+  const schedule=(fn,ms)=>{timers.set(ms,fn); return 1;};
+  const response=mode==='different'?['De kaart is geplaatst.','Ik kan je niet herkennen.','Nieuwe controle.']:'De kaart is geplaatst.';
+  const f=fixture(response,false,{direct:true,native:true,offload:true,early:true,pcm:true,
+    task,firstTask:true,statusPattern,schedule,preview:()=>null});
+  t.after(()=>f.pc.evaCloseCore());
+  f.pc.evaTaskSpeaker=id=>({id,check:Promise.resolve(),reason:'submitted'});
+  f.pc.evaPreviewReady();
+  await tick();
+  const local=f.chunks[0].turn_id;
+  assert.equal(f.jobs.length,1);
+  assert.equal(f.pc.evaDelivery.played_replies,task.miss?0:1);
+  const partial={
+    'missing other':['Is de ','fiets klaar?'],
+    'empty correction':['Is de kaart klaar?',' Nee, stop de opdracht.'],
+    'missing rephrased':['Hoe staat het met de ','kaart?']
+  }[mode];
+  const turn={id:'provider',role:'user',transcript:partial?.[0] || 'Is de kaart klaar?'};
+  f.send({type:'turn.created',turn});
+  f.send({type:'delegation.created',item:{type:'delegation',target:'client',handoff_id:'h',user_bidi_turn_id:turn.id}});
+  if (partial) f.send({type:'turn.delta',turn_id:turn.id,delta:partial[1]});
+  const final={...turn,transcript:mode==='different'?'Hoe staat het met de fiets?':'Hoe staat het met de KAART?'};
+  if (mode.startsWith('empty')) {
+    f.send({type:'turn.done',turn:{...turn,transcript:''}});
+    timers.get(650)();
+  } else if (mode.startsWith('missing')) timers.get(8000)();
+  f.send({type:'turn.done',turn:final});
+  await tick();
+  f.send({type:'turn.done',turn:final});
+  await tick();
+  if (mode==='different'||task.miss) {
+    assert.equal(f.jobs.length,2);
+    assert.equal(f.jobs[1].turn_id,task.miss?local:turn.id);
+    assert.equal(f.jobs[1].speaker_check,task.miss?'submitted':'displaced');
+    assert.equal(f.jobs[1].transcript,final.transcript);
+  } else assert.equal(f.jobs.length,1);
+  if (mode==='missing other'||mode==='empty correction') {
+    assert.deepEqual(f.scripts,[response,'Wil je je vraag met de naam van de opdracht herhalen?']);
+  } else assert.deepEqual(f.scripts,mode==='different'?response.slice(0,2):[response]);
+  const next={...final,id:'new'};
+  f.send({type:'turn.created',turn:next});
+  f.send({type:'turn.done',turn:next});
+  await tick();
+  assert.equal(f.jobs.at(-1).turn_id,next.id);
+  assert.equal(f.jobs.at(-1).speaker_check,undefined);
+});
+
 for (const resumed of [false,true]) test('local audio bundles a backlog and rejects speech resumed during decoding '+resumed,async t=>{
   let release;
   const task={matched:true,slow:new Promise(resolve=>{ release=resolve; })};
@@ -1348,12 +1399,12 @@ test('a failed local packet allows one fallback warmup without retrying its audi
   assert.deepEqual(f.jobs,[]);
 });
 
-for (const mode of ['matched', 'miss', 'provider first']) test('delegation during final local recognition preserves one speaker check, '+mode, async t=>{
-  const matched=mode==='matched';
+for (const mode of ['matched', 'miss', 'provider first', 'same subject', 'other subject', 'extended']) test('delegation during final local recognition preserves one speaker check, '+mode, async t=>{
+  const matched=mode==='matched'||mode==='same subject';
   let finish;
   const task={matched:mode!=='miss',wait:new Promise(resolve=>{finish=resolve;})};
   const f=fixture('De kaart is geplaatst.',false,
-    {direct:true,native:true,offload:true,early:true,pcm:true,task,firstTask:true,preview:()=>null});
+    {direct:true,native:true,offload:true,early:true,pcm:true,task,firstTask:true,statusPattern,preview:()=>null});
   t.after(()=>f.pc.evaCloseCore());
   const probes=[];
   f.pc.evaHoldSpeaker=(id,recognition)=>{
@@ -1368,8 +1419,14 @@ for (const mode of ['matched', 'miss', 'provider first']) test('delegation durin
   task.sample={pcm:Buffer.alloc(32000).toString('base64'),samples:16000,quiet:true,captureId:1};
   f.pc.evaPreviewReady();
   await tick();
-  const turn={id:'provider',role:'user',transcript:'Is de kaart klaar?'};
+  const text=mode==='other subject'?'Is de fiets klaar?':mode==='same subject'?'Hoe staat het met de kaart?':'Is de kaart klaar?';
+  const turn={id:'provider',role:'user',transcript:text};
   f.send({type:'turn.created',turn});
+  if (mode==='extended') {
+    const delta=' Controleer ook de lamp.';
+    f.send({type:'turn.delta',turn_id:turn.id,delta});
+    turn.transcript+=delta;
+  }
   f.send({type:'delegation.created',item:{type:'delegation',target:'client',handoff_id:'h',user_bidi_turn_id:turn.id}});
   await tick();
   assert.deepEqual(probes,[]);
@@ -1377,10 +1434,11 @@ for (const mode of ['matched', 'miss', 'provider first']) test('delegation durin
   finish();
   await tick();
   assert.deepEqual(probes,[matched ? f.chunks[0].turn_id : turn.id]);
-  assert.equal(f.jobs.length,mode==='miss'?0:1);
+  assert.equal(f.jobs.length,matched || mode==='provider first'?1:0);
   if (mode!=='provider first') f.send({type:'turn.done',turn});
   await tick();
   assert.equal(f.jobs.length,1);
+  if (!matched) assert.equal(f.jobs[0].transcript,turn.transcript);
   assert.equal(f.pc.evaDelivery.played_replies,1);
 });
 

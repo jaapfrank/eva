@@ -69,6 +69,10 @@ def test_private_tasks_keep_their_own_result_and_stop_target(delegated_engine):
     store, binding = service.store, service.principal_binding_id
     commands = DelegatedWorkConversationCommands(service=service)
 
+    def resolve(turn, *, principal_binding_id):
+        plan = commands.prepare(turn, principal_binding_id=principal_binding_id)
+        return plan() if plan else None
+
     def command(turn):
         answer = commands.handle(turn, principal_binding_id=binding)
         assert answer is not None
@@ -103,14 +107,14 @@ def test_private_tasks_keep_their_own_result_and_stop_target(delegated_engine):
     running = store.load(research.work_id, **service._owner)
     assert running.state == "call_started" and not running.stop_requested_at
     current = message(6, "Is het gelukt?")
-    assert commands.matches(current, principal_binding_id=binding)
+    assert resolve(current, principal_binding_id=binding)
     assert "wachtrij" in command(current)
     # A local Telegram-only exchange cannot be silently skipped to find a task.
     local = message(6, "Controleer de camera")
     delivered(local, message(6, "De camera is bereikbaar."), 990)
-    assert not commands.matches(message(7, "Is het gelukt?"), principal_binding_id=binding)
+    assert not resolve(message(7, "Is het gelukt?"), principal_binding_id=binding)
     assert command(message(7, "Is het gelukt?")) == "Welke opdracht bedoel je?"
-    assert not commands.matches(replace(current, conversation_id="telegram:202", message_id="telegram:202:6"),
+    assert not resolve(replace(current, conversation_id="telegram:202", message_id="telegram:202:6"),
                                 principal_binding_id=binding)
     output = "De tuinkalender is bijgewerkt."
     finished = NOW + timedelta(seconds=6)
@@ -127,7 +131,7 @@ def test_private_tasks_keep_their_own_result_and_stop_target(delegated_engine):
     other = start_digital(budget)
     foreground = message(11, "En wat gaan we eten?")
     journal.admit(foreground)
-    assert not commands.matches(message(12, "Is het gelukt?"), principal_binding_id=binding)
+    assert not resolve(message(12, "Is het gelukt?"), principal_binding_id=binding)
     stop = message(12, "Stop deze opdracht", document)
     reply = runtime.respond(stop)
     journal.ensure_running(foreground)
@@ -159,11 +163,11 @@ def test_private_tasks_keep_their_own_result_and_stop_target(delegated_engine):
     delivered(neighbour, replace(ack, conversation_id="telegram:202", message_id="telegram:202:17"), 702)
     followup = message(18, "Is het al gelukt?", ack)
     assert service.active_work_metadata(followup)["reply_work_id"] == other
-    assert commands.matches(followup, principal_binding_id=binding)
+    assert resolve(followup, principal_binding_id=binding)
     assert "wachtrij" in command(followup)
-    assert not commands.matches(followup, principal_binding_id=None)
+    assert not resolve(followup, principal_binding_id=None)
     assert output == command(message(18, "Is het gelukt?", first))
-    assert not commands.matches(message(18, "Is het gelukt? Doe het opnieuw.", first),
+    assert not resolve(message(18, "Is het gelukt? Doe het opnieuw.", first),
                                 principal_binding_id=binding)
     context = PostgresDelegatedWorkActions(delegated_engine, service).active_context(followup)
     assert other in context[0] and sibling not in context[0]
@@ -333,6 +337,22 @@ def test_wall_follows_only_a_unique_current_owner_task_from_another_channel(dele
     assert answer and "ingesteld" in answer and "onbevestigd" in answer
     assert "https://" not in answer
     assert wall_task_reply(runtime, replace(question, text=prefix + "Is het gelukt met de plattegrond?")) == answer
+    runtime._dashboard_owner_principal_id = service.owner_principal_id
+    runtime._dashboard_principal_binding_id = binding
+    typed = replace(question, message_id="dashboard:6", text="Hoe staat het met de plattegrond?")
+    assert wall_task_reply(runtime, typed) is None  # The host voice endpoint still requires a speaker.
+    from eva.application.private_voice_effects import private_voice_effect_scope
+    with private_voice_effect_scope(typed, lambda: None):
+        assert wall_task_reply(runtime, typed, owner_channel=True) is None
+    typed_answer = wall_task_reply(runtime, typed, owner_channel=True)
+    assert typed_answer and "ingesteld" in typed_answer and "onbevestigd" in typed_answer
+    assert wall_task_reply(runtime, replace(typed, message_id="wall:6"), owner_channel=True) is None
+    assert wall_task_reply(runtime, replace(typed, text=typed.text + " Probeer opnieuw."), owner_channel=True) is None
+    commands = DelegatedWorkConversationCommands(service=service)
+    plan = commands.prepare(message(6, "Wat is de status van de plattegrond?"), principal_binding_id=binding)
+    selected = plan() if plan else None
+    assert selected and selected.text == typed_answer
+    assert commands.prepare(message(6, "Hoe ver ben je met de plattegrond?"), principal_binding_id=None) is None
     for words in ("Is de plattegrond gelukt?", prefix + "Is de plattegrond gelukt? Doe het opnieuw.",
                   prefix + "Is het gelukt met de lichtscène?"):
         assert wall_task_reply(runtime, replace(question, text=words)) is None

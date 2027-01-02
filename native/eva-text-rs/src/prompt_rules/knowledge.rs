@@ -163,14 +163,26 @@ fn completed_pair(user: &Obj<'_>, reply: &Obj<'_>) -> PyResult<bool> {
         && !answer.contains("[Fragment;"))
 }
 
+fn unresolved_status(py: Python<'_>, answer: &str) -> PyResult<bool> {
+    let unavailable = py.import("eva.application.work_result_presentation")?.getattr("UNCONFIRMED_WORK")?;
+    Ok(answer.contains('?') || answer.trim().eq_ignore_ascii_case(unavailable.extract::<&str>()?))
+}
+
 fn previous_question(item: &Obj<'_>, reply: &Obj<'_>, raw: &str) -> PyResult<bool> {
+    let status = |question: &str| -> PyResult<Option<bool>> {
+        let marked = reply.getattr_opt("private_task_status")?.as_ref().is_some_and(yes);
+        let named = crate::speech_turn::named_task_topic(question).is_some();
+        if !marked && !named {
+            return Ok(None);
+        }
+        // A completed status read says nothing about completion of the task.
+        // A missing source or clarification still needs the original context.
+        Ok(Some(marked && named && !continuing_instruction(question)
+            && !unresolved_status(item.py(), &field(reply, "text")?)?))
+    };
     let closed_spoken = |question: &str, labeled: bool| -> PyResult<Option<bool>> {
-        if reply.getattr_opt("private_task_status")?.as_ref().is_some_and(yes) {
-            // The journal confirms only a status exchange. Match the complete
-            // original request with the very same grammar used for that read.
-            return Ok(Some(labeled && !continuing_instruction(question)
-                && !reply.getattr("text")?.contains("?")?
-                && crate::speech_turn::named_task_topic(question).is_some()));
+        if let Some(valid) = status(question)? {
+            return Ok(Some(labeled && valid));
         }
         if let Some(valid) = crate::speech_turn::closed_calendar(item.py(), question)? {
             return Ok(Some(valid));
@@ -231,6 +243,8 @@ fn previous_question(item: &Obj<'_>, reply: &Obj<'_>, raw: &str) -> PyResult<boo
         if closed_request(&request) {
             return Ok(true);
         }
+    } else if let Some(valid) = status(&rest.to_lowercase())? {
+        return Ok(valid);
     }
     if continuing_instruction(&request) || request.len() > 220 {
         return Ok(false);
@@ -268,7 +282,7 @@ pub(crate) fn needs_context(recent: &Obj<'_>) -> PyResult<bool> {
         let role = field(&item, "role")?.to_lowercase();
         match role.as_str() {
             "user" | "gebruiker" => {
-                // Calendar and room questions require the corresponding completed
+                // Calendar, room and status questions require a completed
                 // source pair, even when their punctuation looks like ordinary text.
                 let closed = match crate::speech_turn::closed_calendar(item.py(), &raw)? {
                     Some(valid) => Some(valid),
@@ -277,7 +291,9 @@ pub(crate) fn needs_context(recent: &Obj<'_>) -> PyResult<bool> {
                 if closed == Some(false) {
                     return Ok(true);
                 }
-                if closed.is_some() || !closed_request(&text) {
+                if closed.is_some() || !closed_request(&text)
+                    || crate::speech_turn::named_task_topic(&raw).is_some()
+                {
                     if pending || index + 1 >= recent.len()? {
                         return Ok(true);
                     }
@@ -297,6 +313,8 @@ pub(crate) fn needs_context(recent: &Obj<'_>) -> PyResult<bool> {
                 // An archived exchange is explicitly marked as historical. A
                 // finished one-off exchange on another channel is not a new task.
                 if open_question(answer)
+                    || (crate::speech_turn::named_task_topic(request).is_some()
+                        && unresolved_status(item.py(), answer)?)
                     || (!closed_request(request) && continuing_instruction(request))
                 {
                     return Ok(true);

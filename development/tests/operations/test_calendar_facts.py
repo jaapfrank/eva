@@ -427,7 +427,39 @@ def test_completed_screen_history_separates_framing_from_the_previous_request(ca
         assert case.run(turn) == ANSWER
 
 
-def _task_history(turn, request, *, response="De opdracht staat in de wachtrij.", provider="core:private-task",
+@pytest.mark.parametrize("question", [
+    "Is de tekening klaar?", "Hoe staat het met de tekening?",
+    "Wat is de status van de tekening?", "Hoe ver ben je met de tekening?",
+])
+def test_admitted_dashboard_task_uses_one_read_without_model(case, question, monkeypatch):
+    from types import SimpleNamespace
+    from eva.adapters.postgres import work_reply
+    from eva.application.private_voice_effects import private_voice_effect_scope
+
+    rt = case.runtime
+    service = rt._delegated_work_owner_service
+    service.owner_principal_id = rt._dashboard_owner_principal_id = PRIVATE.principal_id
+    service.principal_binding_id = rt._dashboard_principal_binding_id = "fixture"
+    reader = rt.private_person_memory_sources.return_value
+    reader._owner, reader._binding = PRIVATE.principal_id, "fixture"
+    reader._private_channels.return_value = (PRIVATE.conversation_id,)
+    work = SimpleNamespace(state="succeeded", stop_requested_at=None, result=SimpleNamespace(output="Tekening gecontroleerd."))
+    lookup = Mock(return_value=work)
+    monkeypatch.setattr(work_reply, "named_owner_work", lookup)
+    turn = replace(PRIVATE, message_id="dashboard:typed", text=question)
+    reply = case.run(turn)
+    assert reply.provider == "core:private-task" and reply.text == work.result.output
+    assert reply.model_usage.model_attempts == reply.model_usage.input_tokens == reply.model_usage.output_tokens == 0
+    case.model.assert_not_called()
+    lookup.assert_called_once_with(service, turn, "tekening", (PRIVATE.conversation_id,))
+    case.journal.commit_reply.assert_called_once_with(turn, reply)
+    with private_voice_effect_scope(turn, lambda: None):
+        assert case.run(turn) == ANSWER
+    assert case.run(replace(turn, text=question + " Stuur die door.")) == ANSWER
+    assert lookup.call_count == 1
+
+
+def _task_history(turn, request, *, message_id="status", response="De opdracht staat in de wachtrij.", provider="core:private-task",
                   ingress_change=None, reply_change=None):
     """Project the same committed rows the private dashboard supplies to the shared router."""
     from types import SimpleNamespace
@@ -435,7 +467,7 @@ def _task_history(turn, request, *, response="De opdracht staat in de wachtrij."
     from eva.application.task_runtime import engine
 
     at = "2026-12-18T10:00:15Z"
-    prior = replace(PRIVATE, message_id="status", text=request, occurred_at=at)
+    prior = replace(PRIVATE, message_id=message_id, text=request, occurred_at=at)
     reply = GroundedReply(prior.conversation_id, prior.message_id, response, (), at, provider,
                           ConversationModelUsage("measured", 0, 0, 0, 0))
     native = engine()
@@ -510,9 +542,44 @@ def test_status_history_marker_requires_matching_private_source_and_speaker():
         recent = _task_history(other, question)
         assert not recent[-1].private_task_status
         assert native_text().prompt_needs_context(recent)
-    for prior in (task, screen_prompt(task, task), LABEL + UNBOUND_TURN + task,
+    for prior in (DEVICE + task, screen_prompt(task, task), LABEL + UNBOUND_TURN + task,
                   LABEL + task + " Doe voortaan alles in het Engels.", LABEL + "Nee, ik bedoelde de planning."):
         assert native_text().prompt_needs_context(_task_history(turn, prior))
+
+
+@pytest.mark.parametrize("question", [
+    "Is de planning gereed?", "Hoe staat het met de begroting?",
+    "Wat is de status van de offerte?", "Hoe ver ben je met de plattegrond?",
+])
+def test_typed_status_needs_a_bound_read_before_omitting_private_context(question, monkeypatch):
+    from eva.application.work_result_presentation import UNCONFIRMED_WORK
+    from tests.model.test_completed_spoken_knowledge import LABEL
+    from tests.model.test_knowledge_prompt import QUESTION as general, minimal
+
+    monkeypatch.delenv("EVA_MODEL_PROVIDER_DIRECTORY", raising=False)
+    turn = replace(PRIVATE, text=general)
+    result = "De fictieve tekening staat klaar."
+    user, reply = _task_history(turn, question, response=result, message_id="dashboard:status")
+    assert reply.private_task_status and not reply.local_answer
+    prompt = minimal(general, (user, reply))
+    assert prompt and question not in prompt and result not in prompt
+    assert minimal("En de andere versie?", (user, reply)) is None
+    assert minimal("Nee, ik bedoel de bijlage.", (user, reply)) is None
+
+    for prior in (question, LABEL + question):
+        for history in (
+            _task_history(turn, prior, message_id="dashboard:status", provider="model"),
+            _task_history(turn, prior, message_id="dashboard:status", reply_change={"text_sha256": "b" * 64}),
+            _task_history(turn, prior, message_id="dashboard:status", response=UNCONFIRMED_WORK),
+            _task_history(turn, prior, message_id="dashboard:status", response="Welke bedoel je? Kies een versie."),
+        ):
+            assert native_text().prompt_needs_context(history)
+    for other in (replace(turn, text=LABEL + general), replace(turn, text=UNBOUND_TURN + general),
+                  replace(turn, conversation_id="household:guest:example")):
+        history = _task_history(other, question, message_id="dashboard:status")
+        assert not history[-1].private_task_status
+        assert native_text().prompt_needs_context(history)
+    assert native_text().prompt_needs_context((user, replace(reply, source_turn_sha256="b" * 64)))
 
 
 def test_task_status_does_not_close_an_instruction_or_supply_a_room(case, monkeypatch):

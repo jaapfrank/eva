@@ -18,12 +18,16 @@ fn full(pattern: &str) -> Regex {
 
 // Deliver the same pattern to the wall for muting a speculative provider
 // reply. Only the complete server transcript can select a task.
-const TOPIC: &str = r"(?:de |het |mijn |onze )?(\p{L}{4,80})";
+const TOPIC: &str = r"(?:de |het |mijn |onze )?(\p{L}{4,80}(?:-\p{L}{2,40})?)";
 const COMPLETION: &str = r"(?:al )?(?:gelukt|klaar|af|gereed|uitgevoerd)";
 
 #[pyfunction]
 fn task_status_pattern() -> String {
-    format!("is (?:{TOPIC} {COMPLETION}|(?:het|dat|dit) {COMPLETION} met {TOPIC})")
+    // Rust and the display must extract exactly one subject. Keep the whole
+    // question anchored so a subsequent correction or action stays intact.
+    format!(
+        r"(?:(?:hé |hey )?eva,? )?(?:is {TOPIC} {COMPLETION}|(?:is (?:het|dat|dit) {COMPLETION} met|hoe (?:staat het|ver ben je) met|wat is de status van) {TOPIC})"
+    )
 }
 
 fn status_words(text: &str) -> String {
