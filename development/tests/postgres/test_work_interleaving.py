@@ -208,6 +208,8 @@ def test_private_tasks_keep_their_own_result_and_stop_target(delegated_engine):
 
 def test_owner_proof_checks_and_locks_both_live_rows_in_one_read(delegated_engine):
     import sqlalchemy as sa
+    from sqlalchemy.event import listen
+    from sqlalchemy.exc import OperationalError
     from eva.adapters.postgres.delegated_work import principal_bindings, principals
 
     _, service, *_ = _private_work_fixture(delegated_engine, "work-proof-lock")
@@ -215,7 +217,7 @@ def test_owner_proof_checks_and_locks_both_live_rows_in_one_read(delegated_engin
     with delegated_engine.connect() as current, delegated_engine.connect() as other:
         store._scope(current)
         statements = []
-        sa.event.listen(current, "before_cursor_execute", lambda *args: statements.append(args[2]))
+        listen(current, "before_cursor_execute", lambda *args: statements.append(args[2]))
         store._validate_owner_binding(current, **service._owner)
         assert len(statements) == 1
         locks = (
@@ -226,7 +228,7 @@ def test_owner_proof_checks_and_locks_both_live_rows_in_one_read(delegated_engin
         )
         for lock in locks:
             store._scope(other)
-            with pytest.raises(sa.exc.OperationalError) as failure:
+            with pytest.raises(OperationalError) as failure:
                 other.execute(lock)
             assert getattr(failure.value.orig, "sqlstate", None) == "55P03"
             other.rollback()

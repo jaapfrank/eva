@@ -149,11 +149,14 @@ def test_compacted_then_erased_source_keeps_no_text_and_valid_status(selected_pr
 
     thread = case.outbox._thread_id(case.document.document_id)
     data = deepcopy(overview._timeline.events(thread)[0].payload["data"])
-    data["content_erasure"]["erased_at"] = (NOW - timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    assert isinstance(data, dict)
+    erasure = data["content_erasure"]
+    assert isinstance(erasure, dict)
+    erasure["erased_at"] = (NOW - timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
     with pytest.raises(PeopleMemoryOverviewError, match="precedes its compaction"):
         _erased_memory_status_source(data)
     with pytest.raises(RuntimeError, match="precedes its compaction"):
-        _validate_erased_queued_data(data)
+        _validate_erased_queued_data(dict(data))
 
 
 def _legacy_closed(people_memory_engine, label):

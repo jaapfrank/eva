@@ -33,7 +33,7 @@ def _room_read(source, entered, read, project=None) -> tuple[bool, float | None]
         pass
     else:
         value = project(data) if project is not None and data is not None else data
-        if type(value) not in (int, float) or not isfinite(value):
+        if (type(value) is not int and type(value) is not float) or not isfinite(value):
             value = None
         status = "measured" if value is not None else "unavailable"
         # A fenced live read that yielded no unique value is conclusive.
