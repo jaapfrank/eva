@@ -146,6 +146,18 @@ def test_packet_metrics_do_not_open_or_bypass_the_audio_gate(capsys, timing):
             assert "Yg==" not in output.packets.queue
 
 
+def test_spoken_instruction_cannot_open_the_audio_gate():
+    async def check():
+        matched = asyncio.Event()
+        messages = asyncio.Queue()
+        messages.put_nowait(json.dumps({"type": "output_transcript.added", "delta": "Spreek exact uit:"}))
+        with pytest.raises(ValueError, match="mismatch"):
+            await verified(SimpleNamespace(send=lambda _: None), messages, "De deur is gesloten.", matched)
+        assert not matched.is_set()
+
+    asyncio.run(check())
+
+
 def test_error_packet_never_releases_later_audio_or_private_text(capsys):
     import os
     from contextlib import closing

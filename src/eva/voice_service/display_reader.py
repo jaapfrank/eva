@@ -201,6 +201,7 @@ async def stream_script(channel, messages, track, *, pcm=False, reuse=False):
 
 
 async def verified(channel, messages, text, matched=None, *, seen=None):
+    expected = normalized(text)
     fragments = []
     turn = None
     source = None
@@ -211,9 +212,11 @@ async def verified(channel, messages, text, matched=None, *, seen=None):
         kind = event["type"]
         if kind == "session.started" and not requested:
             requested = True
-            for target, words in (("commentary", "Spreek exact uit: " + json.dumps(text)), ("speakable", text)):
-                channel.send(json.dumps(dict(type="session.context.append", channel=target,
-                                             content=[dict(type="input_text", text=words)])))
+            # Keep the literal script and its delivery instruction together.
+            # Only the script itself may match the provider transcript.
+            words = "Spreek exact uit: " + json.dumps(text, ensure_ascii=False)
+            channel.send(json.dumps(dict(type="session.context.append", channel="speakable",
+                                         content=[dict(type="input_text", text=words)]), ensure_ascii=False))
         elif kind == "output_transcript.added" and requested:
             if seen is not None:
                 item_id = event.get("turn_id") or (event.get("item") or {}).get("turn_id")
@@ -224,7 +227,7 @@ async def verified(channel, messages, text, matched=None, *, seen=None):
             fragments.append((event.get("item") or {}).get("text") or event.get("delta") or "")
             current = normalized("".join(fragments))
             if matched is not None and current:
-                if not normalized(text).startswith(current):
+                if not expected.startswith(current):
                     raise TranscriptMismatch(partial=True)
                 matched.set()
         elif kind == "turn.created" and requested and not turn and event["turn"]["role"] == "assistant":
@@ -232,7 +235,6 @@ async def verified(channel, messages, text, matched=None, *, seen=None):
             if seen is not None and (not turn or turn in seen or (source and source != turn)):
                 raise ValueError("stale turn")
         elif kind == "turn.done" and turn and event["turn"]["role"] == "assistant" and event["turn"]["id"] == turn:
-            expected = normalized(text)
             if expected and normalized("".join(fragments)) == expected == normalized(event["turn"]["transcript"]):
                 if seen is not None:
                     seen.add(turn)

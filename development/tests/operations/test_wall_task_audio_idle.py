@@ -5,6 +5,8 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 import weakref
 
+import pytest
+
 from eva.application import holostage
 from eva.operations import sherpa_speaker_bridge as sherpa, wall_task_audio as wall
 
@@ -14,9 +16,16 @@ def test_wall_idle_releases_model_outside_lock(monkeypatch, tmp_path):
         pass
 
     refs = []
+
+    def allocate(*_):
+        assert not lock.locked()
+        handle = Model()
+        refs.append(weakref.ref(handle))
+        return handle
+
     monkeypatch.setattr(holostage, "HoloStageManager", lambda _: SimpleNamespace(
         biometrics=SimpleNamespace(speaker=SimpleNamespace(prepare_models=lambda: None))))
-    monkeypatch.setattr(wall, "import_module", lambda _: SimpleNamespace(SetLogLevel=lambda _: None))
+    monkeypatch.setattr(wall, "import_module", lambda _: SimpleNamespace(SetLogLevel=lambda _: None, KaldiRecognizer=allocate))
     monkeypatch.setattr(wall, "_model", None)
     monkeypatch.setattr(wall, "_loading", tmp_path)
     monkeypatch.setattr(wall, "_last_use", 0.0)
@@ -26,28 +35,65 @@ def test_wall_idle_releases_model_outside_lock(monkeypatch, tmp_path):
     now = 0.0
     monkeypatch.setattr(wall, "time", SimpleNamespace(monotonic=lambda: now))
 
-    def load(*_):
-        model = Model()
-        refs.append(weakref.ref(model))
-        return model
-
     def wait(delay):
         nonlocal now
         assert delay == 60.0 and wall._model == (tmp_path, refs[0]())
+        assert wall._first_decoder is refs[1]() and wall._first_decoder is not None
         now += delay
 
     trimmed = []
 
     def trim():
         assert not lock.locked()
-        assert wall._model is None and refs[0]() is None
+        assert wall._model is None and wall._first_decoder is None
+        assert len(refs) == 2 and all(ref() is None for ref in refs)
         trimmed.append(True)
 
-    monkeypatch.setattr(wall, "_wall_model", load)
+    monkeypatch.setattr(wall, "_wall_model", allocate)
     monkeypatch.setattr(condition, "wait", wait)
     monkeypatch.setattr(wall, "trim_native_heap", trim)
     wall._load(tmp_path, SimpleNamespace(_model_providers_dir=lambda: tmp_path))
     assert trimmed == [True] and wall._loading is None
+
+
+@pytest.mark.parametrize("fail_first", [False, True])
+def test_prepared_decoder_is_unused_until_claimed_and_never_recycled(monkeypatch, tmp_path, fail_first):
+    model = object()
+    first, second = Mock(), Mock()
+    new_decoder = Mock(side_effect=([RuntimeError()] if fail_first else []) + [first, second])
+    vosk = SimpleNamespace(SetLogLevel=Mock(), KaldiRecognizer=new_decoder)
+    service = SimpleNamespace(_model_providers_dir=lambda: tmp_path)
+    monkeypatch.setattr(holostage, "HoloStageManager", lambda _: Mock())
+    monkeypatch.setattr(wall, "import_module", lambda _: vosk)
+    monkeypatch.setattr(wall, "_model_path", lambda _: tmp_path)
+    monkeypatch.setattr(wall, "_wall_model", lambda *_: model)
+    monkeypatch.setattr(wall, "_clips", {})
+    monkeypatch.setattr(wall, "threading", SimpleNamespace(Timer=Mock()))
+    monkeypatch.setattr(wall, "trim_native_heap", Mock())
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr(wall, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    condition = threading.Condition()
+    monkeypatch.setattr(wall, "_LOCK", condition)
+
+    def wait(delay):
+        assert not wall._clips
+        wall.threading.Timer.assert_not_called()
+        new_decoder.assert_called_once_with(model, 16000)
+        assert not first.mock_calls
+        turns = object()
+        clip = wall._start(service, turns, "local_1")
+        assert clip and clip.recognizer is first
+        assert new_decoder.call_count == 1 + fail_first
+        assert wall._first_decoder is None
+        wall.discard(turns)
+        other = wall._start(service, turns, "local_2")
+        assert other and other.recognizer is second
+        wall.discard(turns)
+        clock.now += delay
+
+    monkeypatch.setattr(condition, "wait", wait)
+    wall._load(tmp_path, service)
+    assert wall._model is None and wall._first_decoder is None
 
 
 def test_speaker_reuse_postpones_idle_eviction(monkeypatch, tmp_path):

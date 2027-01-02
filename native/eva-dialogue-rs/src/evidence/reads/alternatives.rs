@@ -1,11 +1,12 @@
 //! Only a bound, single-resource read may replace a failed observation.
-use super::{field, flag, recovery, Obj, Recovery};
+use super::{flag, recovery, Obj, ReadSource, Recovery};
 use pyo3::prelude::*;
+use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyDict, PyInt, PyList, PyTuple};
 
-const API: &str = "home_assistant_request";
-const INVENTORY: &str = "read_home_assistant_inventory";
-const STATE: &str = "read_home_assistant_state";
+pub(super) const API: &str = "home_assistant_request";
+pub(super) const INVENTORY: &str = "read_home_assistant_inventory";
+pub(super) const STATE: &str = "read_home_assistant_state";
 const DISCOVER: &str = "discover_connector_tools";
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -20,29 +21,44 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
 #[pyfunction]
 pub(crate) fn requires_read_grant(receipt: &Obj<'_>) -> PyResult<bool> {
     let output = receipt.getattr("output")?;
-    if flag(&output, "recoverable_read_error")? == Some(true) {
+    if flag(&field!(&output, "recoverable_read_error")?) == Some(true) {
         return Ok(true);
     }
-    let result = field(&output, "result")?;
+    let result = field!(&output, "result")?;
     Ok(receipt.getattr("call")?.getattr("name")?.eq(API)?
-        && result.is_instance_of::<PyDict>() && flag(&result, "success")? == Some(false))
+        && result.is_instance_of::<PyDict>() && flag(&field!(&result, "success")?) == Some(false))
+}
+
+// Cache only Python's importer. Module replacement, optional provider
+// removal, and the current policy's exceptions remain observable.
+fn module<'p>(py: Python<'p>, name: &str) -> PyResult<Obj<'p>> {
+    static IMPORT: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+    IMPORT.import(py, "importlib", "import_module")?.call1((name,))
 }
 
 fn policy<'p>(py: Python<'p>, name: &str) -> PyResult<Obj<'p>> {
-    py.import("eva.providers.receipt_policies")?.call_method1("receipt_policy", (name,))
+    module(py, "eva.providers.receipt_policies")?.call_method1(pyo3::intern!(py, "receipt_policy"), (name,))
+}
+
+pub(super) fn state_target<'p>(args: &Obj<'p>, provider: &mut Option<Obj<'p>>) -> PyResult<Option<String>> {
+    let py = args.py();
+    let policy = match provider {
+        Some(current) => current,
+        None => provider.insert(policy(py, API)?),
+    };
+    if policy.is_none() {
+        return Ok(None);
+    }
+    policy.call_method1(pyo3::intern!(py, "state_read_target"), (args,))?.extract()
 }
 
 #[pyfunction]
-pub(super) fn state_read_target(receipt: &Obj<'_>) -> PyResult<Option<String>> {
+fn state_read_target(receipt: &Obj<'_>) -> PyResult<Option<String>> {
     let call = receipt.getattr("call")?;
     if !call.getattr("name")?.eq(API)? {
         return Ok(None);
     }
-    let provider = policy(receipt.py(), API)?;
-    if provider.is_none() {
-        return Ok(None);
-    }
-    provider.call_method1("state_read_target", (call.getattr("arguments")?,))?.extract()
+    state_target(&call.getattr("arguments")?, &mut None)
 }
 
 fn entity(target: &str, sensor: bool) -> bool {
@@ -54,57 +70,63 @@ fn entity(target: &str, sensor: bool) -> bool {
 }
 
 fn bounded(args: &Obj<'_>, maximum: u16, optional: bool) -> PyResult<bool> {
-    let offset = field(args, "offset")?;
+    let offset = field!(args, "offset")?;
     if !offset.is_exact_instance_of::<PyInt>() || !offset.eq(0)? {
         return Ok(false);
     }
-    let limit = field(args, "limit")?;
+    let limit = field!(args, "limit")?;
     Ok((optional && !args.contains("limit")?) || (limit.is_exact_instance_of::<PyInt>()
         && limit.ge(1)? && limit.le(maximum)?))
 }
 
-fn failed_read(row: &Obj<'_>, name: &str, source: &str) -> PyResult<bool> {
-    let output = row.getattr("output")?;
-    if recovery(row, name, &row.getattr("call")?, &output, false)? != Some(Recovery::Read) {
+// A verified HTTP exchange can still be a failed read.
+fn failed_exchange(output: &Obj<'_>) -> PyResult<bool> {
+    let py = output.py();
+    if !field!(output, "status")?.eq(pyo3::intern!(py, "verified"))? {
         return Ok(false);
     }
-    let evidence = field(&field(&output, "proof")?, "evidence")?;
-    field(&evidence, "source")?.eq(source)
+    let result = field!(output, "result")?;
+    if !result.is_instance_of::<PyDict>() || flag(&field!(&result, "success")?) != Some(false)
+        || (result.contains("request_sent")? && flag(&field!(&result, "request_sent")?) != Some(true))
+    {
+        return Ok(false);
+    }
+    let codes = PyTuple::new(py, [404, 408, 500, 502, 503, 504])?;
+    codes.contains(field!(&result, "http_status")?)
+}
+
+pub(super) fn failed_state<'p>(
+    call: &Obj<'p>, output: &Obj<'p>, context: Option<Recovery>, provider: &mut Option<Obj<'p>>,
+) -> PyResult<Option<String>> {
+    if context != Some(Recovery::Read(ReadSource::Api)) && !failed_exchange(output)? {
+        return Ok(None);
+    }
+    let py = call.py();
+    let args = call.getattr(pyo3::intern!(py, "arguments"))?;
+    let pointer = field!(&args, "response_pointer")?;
+    let query = pyo3::intern!(py, "target_query");
+    let empty = pyo3::intern!(py, "");
+    if args.len()? != 7 + usize::from(args.contains(query)?)
+        || !field!(&args, "transport")?.eq(pyo3::intern!(py, "rest"))?
+        || !field!(&args, "method")?.eq(pyo3::intern!(py, "GET"))?
+        || !field!(&args, "body_json")?.eq(empty)? || !args.contains(pyo3::intern!(py, "path"))?
+        || !args.call_method1(pyo3::intern!(py, "get"), (query, empty))?.eq(empty)?
+        || !(pointer.eq(empty)? || pointer.eq(pyo3::intern!(py, "/state"))?) || !bounded(&args, 50, false)?
+    {
+        return Ok(None);
+    }
+    Ok(state_target(&args, provider)?.filter(|id| entity(id, true)))
 }
 
 #[pyfunction]
-pub(super) fn failed_state_target(receipt: &Obj<'_>) -> PyResult<Option<String>> {
+fn failed_state_target(receipt: &Obj<'_>) -> PyResult<Option<String>> {
     let call = receipt.getattr("call")?;
     if !call.getattr("name")?.eq(API)? {
         return Ok(None);
     }
-    let args = call.getattr("arguments")?;
-    let pointer = field(&args, "response_pointer")?;
-    if args.len()? != 7 + usize::from(args.contains("target_query")?)
-        || !field(&args, "transport")?.eq("rest")? || !field(&args, "method")?.eq("GET")?
-        || !field(&args, "body_json")?.eq("")? || !args.contains("path")?
-        || !args.call_method1("get", ("target_query", ""))?.eq("")?
-        || !(pointer.eq("")? || pointer.eq("/state")?) || !bounded(&args, 50, false)?
-    {
-        return Ok(None);
-    }
-    let Some(target) = state_read_target(receipt)?.filter(|id| entity(id, true)) else {
-        return Ok(None);
-    };
-    if failed_read(receipt, API, "home_assistant_api_read_error")? {
-        return Ok(Some(target));
-    }
-    // A verified HTTP exchange can still be a failed read.
     let output = receipt.getattr("output")?;
-    let result = field(&output, "result")?;
-    if !field(&output, "status")?.eq("verified")? || !result.is_instance_of::<PyDict>()
-        || flag(&result, "success")? != Some(false)
-        || (result.contains("request_sent")? && flag(&result, "request_sent")? != Some(true))
-    {
-        return Ok(None);
-    }
-    let codes = PyTuple::new(receipt.py(), [404, 408, 500, 502, 503, 504])?;
-    Ok(codes.contains(field(&result, "http_status")?)?.then_some(target))
+    let context = recovery(receipt, API, &call, &output)?;
+    failed_state(&call, &output, context, &mut None)
 }
 
 fn inventory_selector<'p>(py: Python<'p>, target: &str) -> PyResult<Bound<'p, PyDict>> {
@@ -121,22 +143,27 @@ fn inventory_selector<'p>(py: Python<'p>, target: &str) -> PyResult<Bound<'p, Py
 }
 
 #[pyfunction]
-pub(super) fn failed_inventory_target(receipt: &Obj<'_>) -> PyResult<Option<String>> {
+fn failed_inventory_target(receipt: &Obj<'_>) -> PyResult<Option<String>> {
     let call = receipt.getattr("call")?;
     if !call.getattr("name")?.eq(INVENTORY)?
-        || !failed_read(receipt, INVENTORY, "home_assistant_inventory_read_error")?
+        || recovery(receipt, INVENTORY, &call, &receipt.getattr("output")?)?
+            != Some(Recovery::Read(ReadSource::Inventory))
     {
         return Ok(None);
     }
+    failed_inventory(&call)
+}
+
+pub(super) fn failed_inventory(call: &Obj<'_>) -> PyResult<Option<String>> {
     let args = call.getattr("arguments")?;
-    let query = field(&args, "query")?;
+    let query = field!(&args, "query")?;
     // Inventory does not grant access to raw sensor readings.
     let Some(target) = query.extract::<&str>().ok().and_then(|s| s.strip_prefix("entity_id="))
         .filter(|id| entity(id, false)) else { return Ok(None) };
     if !bounded(&args, 200, true)? {
         return Ok(None);
     }
-    let expected = inventory_selector(receipt.py(), target)?;
+    let expected = inventory_selector(call.py(), target)?;
     if args.contains("limit")? {
         expected.set_item("limit", args.get_item("limit")?)?;
     }
@@ -147,19 +174,26 @@ pub(super) fn failed_inventory_target(receipt: &Obj<'_>) -> PyResult<Option<Stri
 // to be absent from all earlier reads, even with other argument shapes.
 type Selection<'p> = (&'static str, Obj<'p>, Option<String>);
 
-fn choice<'p>(row: &Obj<'p>, available: &Obj<'p>) -> PyResult<Option<Selection<'p>>> {
+fn choice<'p>(
+    row: &Obj<'p>, call: &Obj<'p>, available: &Obj<'p>, provider: &mut Option<Obj<'p>>,
+) -> PyResult<Option<Selection<'p>>> {
     let py = row.py();
-    let call = row.getattr("call")?;
-    let name = call.getattr("name")?;
-    let selected = match name.extract::<&str>()? {
+    let name = call.getattr(pyo3::intern!(py, "name"))?;
+    let name = name.extract::<&str>()?;
+    if !matches!(name, API | INVENTORY | "use_connector_tool") {
+        return Ok(None);
+    }
+    let out = row.getattr(pyo3::intern!(py, "output"))?;
+    let context = recovery(row, name, call, &out)?;
+    let selected = match name {
         API => {
-            let Some(target) = failed_state_target(row)? else { return Ok(None) };
+            let Some(target) = failed_state(call, &out, context, provider)? else { return Ok(None) };
             let args = inventory_selector(py, &target)?;
             args.set_item("limit", 1)?;
             (INVENTORY, args.into_any(), None)
         }
-        INVENTORY => {
-            let Some(target) = failed_inventory_target(row)? else { return Ok(None) };
+        INVENTORY if context == Some(Recovery::Read(ReadSource::Inventory)) => {
+            let Some(target) = failed_inventory(call)? else { return Ok(None) };
             let domain = target.split_once('.').map_or("", |(domain, _)| domain);
             if matches!(domain, "light" | "switch") && available.contains(STATE)? {
                 let args = PyDict::new(py);
@@ -167,19 +201,18 @@ fn choice<'p>(row: &Obj<'p>, available: &Obj<'p>) -> PyResult<Option<Selection<'
                 args.set_item("entity_kind", domain)?;
                 (STATE, args.into_any(), None)
             } else {
-                let provider = policy(py, API)?;
+                let provider = provider.insert(policy(py, API)?);
                 if provider.is_none() {
                     return Ok(None);
                 }
                 (API, provider.call_method1("state_read_arguments", (&target,))?, Some(target))
             }
         }
-        "use_connector_tool" if failed_read(row, "use_connector_tool", "mcp_gateway_read_error")? => {
-            let out = row.getattr("output")?;
-            let tool = field(&out, "tool_id")?;
-            let connector = field(&out, "connector_id")?;
+        "use_connector_tool" if context == Some(Recovery::Read(ReadSource::Mcp)) => {
+            let tool = field!(&out, "tool_id")?;
+            let connector = field!(&out, "connector_id")?;
             let Ok(id) = connector.extract::<&str>() else { return Ok(None) };
-            if !tool.is_truthy()? || !tool.eq(field(&call.getattr("arguments")?, "tool_id")?)?
+            if !tool.is_truthy()? || !tool.eq(field!(&call.getattr("arguments")?, "tool_id")?)?
                 || !tool.extract::<&str>().is_ok_and(|s| !s.starts_with("eva-stored-result:"))
                 || !(1..=120).contains(&id.len()) || !id.as_bytes()[0].is_ascii_alphanumeric()
                 || !id.bytes().all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
@@ -196,36 +229,48 @@ fn choice<'p>(row: &Obj<'p>, available: &Obj<'p>) -> PyResult<Option<Selection<'
 }
 
 fn make_call<'p>(
-    receipts: &Obj<'p>, name: &str, args: &Obj<'p>, alternative: bool, target: Option<String>,
+    receipts: &Obj<'p>, last: &Obj<'p>, name: &str, args: &Obj<'p>, alternative: bool,
+    target: Option<String>, mut provider: Option<Obj<'p>>,
 ) -> PyResult<Obj<'p>> {
     let py = receipts.py();
     let empty = py.None().into_bound(py);
-    let source = receipts.get_item(receipts.len()? - 1)?.getattr("call")?.getattr("call_id")?;
+    let source = last.getattr(pyo3::intern!(py, "call_id"))?;
     let key = PyList::new(py, [source, name.into_pyobject(py)?.into_any(), args.clone()])?;
-    let hash: String = py.import("eva.contracts.canonical_json")?
-        .call_method1("canonical_sha256", (key,))?.extract()?;
+    let hash: String = module(py, "eva.contracts.canonical_json")?
+        .call_method1(pyo3::intern!(py, "canonical_sha256"), (key,))?.extract()?;
     let prefix = if alternative { "eva_alt_" } else { "eva_check_" };
     let id = format!("{prefix}{}", hash.chars().take(32).collect::<String>());
     for row in receipts.try_iter()? {
         let row = row?;
-        let call = row.getattr("call")?;
-        let previous = call.getattr("call_id")?;
-        if previous.eq(&id)? || (alternative && (previous.extract::<&str>()?.starts_with(prefix)
-            || (call.getattr("name")?.eq(name)? && call.getattr("arguments")?.eq(args)?)
-            || (target.is_some() && state_read_target(&row)? == target)))
-        {
+        let call = row.getattr(pyo3::intern!(py, "call"))?;
+        let previous = call.getattr(pyo3::intern!(py, "call_id"))?;
+        if previous.eq(&id)? {
             return Ok(empty);
         }
+        if alternative {
+            if previous.extract::<&str>()?.starts_with(prefix) {
+                return Ok(empty);
+            }
+            if call.getattr(pyo3::intern!(py, "name"))?.eq(name)? {
+                let prior = call.getattr(pyo3::intern!(py, "arguments"))?;
+                if prior.eq(args)? || (target.is_some() && state_target(&prior, &mut provider)? == target) {
+                    return Ok(empty);
+                }
+            }
+        }
     }
-    py.import(crate::CONVERSATION)?.call_method1("ConversationActionCall", (id, name, args))
+    module(py, crate::CONVERSATION)?.call_method1(pyo3::intern!(py, "ConversationActionCall"), (id, name, args))
 }
 
 #[pyfunction]
 pub(crate) fn alternative_read<'p>(receipts: &Obj<'p>, available_actions: &Obj<'p>) -> PyResult<Obj<'p>> {
-    if !receipts.is_empty()? {
-        let row = receipts.get_item(receipts.len()? - 1)?;
-        if let Some((name, args, target)) = choice(&row, available_actions)? {
-            return make_call(receipts, name, &args, true, target);
+    let len = receipts.len()?;
+    if len != 0 {
+        let row = receipts.get_item(len - 1)?;
+        let call = row.getattr(pyo3::intern!(receipts.py(), "call"))?;
+        let mut provider = None;
+        if let Some((name, args, target)) = choice(&row, &call, available_actions, &mut provider)? {
+            return make_call(receipts, &call, name, &args, true, target, provider);
         }
     }
     Ok(receipts.py().None().into_bound(receipts.py()))
@@ -251,7 +296,8 @@ pub(crate) fn verification_read<'p>(
         return Ok(empty);
     }
     let row = receipts.get_item(receipts.len()? - 1)?;
-    let name = row.getattr("call")?.getattr("name")?;
+    let call = row.getattr("call")?;
+    let name = call.getattr("name")?;
     if !available.contains(&name)? {
         return Ok(empty);
     }
@@ -266,5 +312,5 @@ pub(crate) fn verification_read<'p>(
     if !args.is_instance_of::<PyDict>() || args.is_empty()? {
         return Ok(empty);
     }
-    make_call(receipts, name, &args, false, None)
+    make_call(receipts, &call, name, &args, false, None, None)
 }

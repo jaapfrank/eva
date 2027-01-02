@@ -1315,6 +1315,7 @@ for (const resumed of [false,true]) test('local audio bundles a backlog and reje
   snapshot(16000,true,13120);
   await tick();
   assert.equal(f.chunks.length,1);
+  assert.deepEqual(f.warmups,[]);
   snapshot(19200,true,resumed?16320:13120);
   release();
   await tick();
@@ -1322,6 +1323,29 @@ for (const resumed of [false,true]) test('local audio bundles a backlog and reje
   assert.deepEqual(Buffer.concat(f.chunks.map(c=>Buffer.from(c.pcm,'base64'))),audio.subarray(0,32000));
   assert.equal(probes.length,resumed?0:1);
   assert.equal(f.jobs.length,resumed?0:1);
+});
+
+test('a failed local packet allows one fallback warmup without retrying its audio',async t=>{
+  let reject;
+  const task={slow:new Promise((_,fail)=>{reject=fail;})};
+  const f=fixture('unused',false,
+    {direct:true,native:true,offload:true,early:true,pcm:true,task,firstTask:true,preview:()=>null});
+  t.after(()=>f.pc.evaCloseCore());
+  task.sample={pcm:Buffer.alloc(16000).toString('base64'),samples:8000,quiet:false,captureId:1};
+  f.pc.evaPreviewReady();
+  await tick();
+  assert.equal(f.chunks.length,1);
+  assert.deepEqual(f.warmups,[]);
+  reject(new Error('offline'));
+  await tick();
+  f.pc.evaPreviewReady();
+  f.pc.evaPreviewReady();
+  await tick();
+  assert.equal(f.warmups.length,1);
+  assert.equal(f.warmups[0].warm_reader,true);
+  assert.equal(f.warmups[0].pcm,undefined);
+  assert.equal(f.chunks.length,1);
+  assert.deepEqual(f.jobs,[]);
 });
 
 for (const mode of ['matched', 'miss', 'provider first']) test('delegation during final local recognition preserves one speaker check, '+mode, async t=>{

@@ -106,3 +106,55 @@ def test_private_command_reads_only_zone_and_rechecks_membership(tmp_path, monke
     current.side_effect = [state, {"members": []}]
     assert lookup() is None
     request.assert_called_once()
+
+
+def test_home_point_preserves_mapping_contract_and_rejects_unknown_source():
+    from types import MappingProxyType
+    from eva.operations.home_zone import home_point
+
+    row = home(5)
+    row["attributes"] = MappingProxyType(row["attributes"])
+    assert home_point(MappingProxyType(row)) == (52.125, 5)
+    for change in ({"state": " Unknown "}, {"state": "UNAVAILABLE"}, {"state": 1},
+                   {"attributes": None}, {"entity_id": "zone.home "}):
+        assert home_point(row | change) is None
+
+
+def test_exact_source_is_never_rewritten_or_replaced_across_transports(monkeypatch):
+    from eva.adapters.connectors import home_assistant_service_query as query
+
+    other = {"entity_id": "climate.other", "state": "off", "attributes": {}}
+    stream = Mock(return_value=other)
+    api = Mock(return_value=other)
+    http = Mock(return_value=(200, {}, b'{"entity_id":"climate.other"}'))
+    provider = SmartHomeFastActions(None, device_context=SimpleNamespace(read_entity=stream))
+    monkeypatch.setattr(provider, "_ha_request", api)
+    monkeypatch.setattr(query, "ha_http_request", http)
+    for entity in ("climate.ROOM", "climate.ro-om", "climate.room/1", "climate.room.x", "climate.room\n",
+                   "climate.", ".room", "climate.room"):
+        assert query.read_ha_entity_state("fixture", "token", entity) is None
+        assert provider._fetch_entity_state(entity) is None
+        assert provider._stream_states("read_climate", None, entity) is None
+    stream.assert_called_once_with("climate.room")
+    api.assert_called_once_with("GET", "/api/states/climate.room")
+    http.assert_called_once_with("fixture", "token", "GET", "/api/states/climate.room",
+                                 timeout=2.0, max_bytes=16384)
+
+
+def test_town_lookup_propagates_stop_and_conflict_before_fallback(tmp_path, monkeypatch):
+    from eva.adapters.connectors import home_assistant_service_query as query
+    from eva.application.cancellation import CancellationSignal, WorkInterrupted, cancellation_scope
+    from eva.application.conversation import ConversationConflict
+    from eva.operations import home_zone, wall_dashboard_boards
+
+    monkeypatch.setattr(wall_dashboard_boards, "resolve_runtime_ha_credentials", lambda _: ("fixture", "token"))
+    http = Mock(side_effect=ConversationConflict("changed"))
+    monkeypatch.setattr(query, "ha_http_request", http)
+    signal = CancellationSignal()
+    signal.cancel()
+    with cancellation_scope(signal), pytest.raises(WorkInterrupted):
+        home_zone.configured_home_town(tmp_path)
+    http.assert_not_called()
+    with pytest.raises(ConversationConflict):
+        home_zone.configured_home_town(tmp_path)
+    http.assert_called_once()

@@ -26,23 +26,9 @@ def _thermostat(provider: Any, room: str, humidity: bool, inventory=None) -> flo
     else:
         data = None
     if data is None:
-        areas, rows = [], provider._fetch_states()
-    elif not isinstance(data, dict):
-        return None
-    else:
-        aliases = data.get("_search_aliases", {}).get("areas", {})
-        areas = [{**a, "aliases": aliases.get(a["area_id"], [])} for a in data["areas"]]
-        rows = data["entities"]
-    states = {}
-    for row in rows:
-        key = row["entity_id"]
-        if key.startswith("climate."):
-            if key in states:
-                return None
-            states[key] = row
-    return native_text().ha_room_measurement(
-        {"areas": areas, "entities": list(states.values()), "devices": []}, states, room, humidity, False,
-    )
+        check_cancellation()
+        data = {"areas": [], "entities": provider._fetch_states()}
+    return native_text().ha_thermostat(data, room, humidity) if isinstance(data, dict) else None
 
 
 class RoomMeasurement(str):

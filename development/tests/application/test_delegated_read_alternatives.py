@@ -1,6 +1,7 @@
 """A failed read must take a bound alternative before accepting a final answer."""
 
 import asyncio
+from typing import Any
 from uuid import UUID
 
 import pytest
@@ -123,6 +124,57 @@ def test_read_fallback_keeps_the_exact_selector_and_canonical_call_id():
     assert alternative_read([earlier, inventory], (API,)) is None
     assert alternative_read([failure(Call("inv", INVENTORY, selected.arguments | {"offset": False}),
                                      "home_assistant_inventory_read_error")], (API,)) is None
+
+
+def test_provider_is_local_to_one_scan_and_missing_policy_cannot_confirm_a_read(monkeypatch):
+    from eva.adapters.connectors.delegated_completion import unresolved_state_read
+    from eva.providers import receipt_policies
+
+    error = failure(Call("first", API, GET))
+    selected = alternative_read([error], (INVENTORY,))
+    assert selected
+    missing = failure(Call("inv", INVENTORY, selected.arguments), "home_assistant_inventory_read_error")
+    confirmed = Receipt(Call("retry", API, GET), {"status": "verified", "result": {
+        "success": True, "response_json": '"on"'}})
+    history = [missing, confirmed, missing, confirmed]
+    lookups = []
+    original = receipt_policies.receipt_policy
+
+    def lookup(name):
+        lookups.append(name)
+        return original(name)
+
+    monkeypatch.setattr(receipt_policies, "receipt_policy", lookup)
+    assert not unresolved_state_read(history)
+    assert lookups == [API]
+    monkeypatch.setattr(receipt_policies, "receipt_policy", lambda name: None)
+    assert unresolved_state_read(history)
+    assert requires_read_grant(error)
+    assert alternative_read([error], (INVENTORY,)) is None
+    assert alternative_read([missing], (API,)) is None
+    monkeypatch.setattr(receipt_policies, "receipt_policy", original)
+    assert not unresolved_state_read(history)
+
+
+def test_overridden_mapping_get_and_source_binding_survive_receipt_lookup():
+    from eva.application.read_alternative import failed_state_target
+
+    class MaskedDispatch(dict[str, Any]):
+        def get(self, key: str, default: Any = None) -> Any:
+            if key == "request_sent":
+                return False
+            return super().get(key, default)
+
+    call = Call("first", API, GET)
+    refused = Receipt(call, {"status": "verified"})
+    refused.output["result"] = MaskedDispatch(success=False, request_sent=True, http_status=503)
+    assert requires_read_grant(refused)
+    assert failed_state_target(refused) is None
+    assert alternative_read([refused], (INVENTORY,)) is None
+    for source in ("mcp_gateway_read_error", "home_assistant_inventory_read_error"):
+        mismatched = failure(call, source)
+        assert failed_state_target(mismatched) is None
+        assert alternative_read([mismatched], (INVENTORY,)) is None
 
 
 def test_discovery_uses_host_binding_not_error_text_and_does_not_finish_task():

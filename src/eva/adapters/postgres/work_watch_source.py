@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import re
 from dataclasses import replace
 from typing import TYPE_CHECKING, cast
 
@@ -21,10 +20,9 @@ from eva.adapters.postgres.operational_timeline import (
     operational_events,
 )
 from eva.application.background_execution import background_execution_namespace
-from eva.application.effect_verification import _pointer_tokens
 from eva.application.guest_conversation import guest_turn
 from eva.application.orchestration import AsyncToolPort
-from eva.contracts.canonical_json import canonical_sha256
+from eva.application.task_runtime import engine as task_engine
 
 
 if TYPE_CHECKING:
@@ -34,38 +32,7 @@ if TYPE_CHECKING:
 
 def _digest(evidence, pointer, arguments=None):
     """Select an exact RFC 6901 value from a complete, verified response."""
-    result = evidence.get("observation") if isinstance(evidence, dict) else None
-    if (not isinstance(result, dict) or evidence.get("source") != "mcp_gateway_read"
-            or evidence.get("observation_sha256") != canonical_sha256(result)):
-        raise ValueError("Missing or invalid gateway read evidence")
-    if (result.get("ok", True) is not True or result.get("success", True) is not True
-            or result.get("complete", True) is not True
-            or result.get("contract") == "EvaStoredConnectorResult/v1"
-            or result.get("status") in ("error", "failed", "unavailable", "partial", "truncated")
-            or any(result.get(key) for key in ("error", "errors", "isError", "eva_mcp_read_error",
-                                               "truncated", "partial", "has_more", "nextCursor", "next_cursor"))):
-        raise ValueError("Incomplete or failed watch source")
-    # A one-off read may auto-select a unique account. A recurring read must never
-    # silently switch accounts after vault changes, even for an unrelated pointer.
-    arguments = arguments or {}
-    if "service_id" in arguments or "service_id" in result:
-        service = arguments.get("service_id")
-        if (not isinstance(service, str) or not service.strip() or result.get("service_id") != service
-                or ("source_kind" in result and result["source_kind"] != arguments.get("kind"))):
-            raise ValueError("A watch requires an explicit, matching service")
-    return _select(result, pointer)
-
-
-def _select(result, pointer):
-    for part in _pointer_tokens(pointer):
-        if isinstance(result, dict) and part in result:
-            result = result[part]
-        elif (isinstance(result, list) and re.fullmatch(r"0|[1-9][0-9]*", part)
-              and int(part) < len(result)):
-            result = result[int(part)]
-        else:
-            raise ValueError("Invalid or missing watch selection")
-    return canonical_sha256(result)
+    return task_engine().schedule_watch_digest(evidence, pointer, arguments or {})
 
 
 class WorkWatchSource:
@@ -122,6 +89,13 @@ class WorkWatchSource:
             return conn.scalars(statement.limit(limit)).all()
 
     def _receipt(self, turn, name, origin=None) -> tuple[str, dict, dict]:
+        return task_engine().schedule_watch_receipt(
+            self._source_ids(turn, name, origin), name == "use_vault_service", self.timeline.load_with_events)
+
+    def _verified(self, thread) -> tuple[str, dict, dict]:
+        return task_engine().schedule_watch_receipt([thread], False, self.timeline.load_with_events)
+
+    def _source_ids(self, turn, name, origin):
         e = operational_events.c
         data = e.payload["data"]
         filters = [data["action_name"].astext == name]
@@ -132,38 +106,7 @@ class WorkWatchSource:
             args = data["action_arguments"]
             filters.append(args["operation"].astext.in_(("connect_public", "repair_public", "request")))
             filters.append(args["service_id"].astext.startswith("public_", autoescape=True))
-        ids = self._admitted_threads(turn, *filters, limit=9 if name == "use_vault_service" else 2, newest=True)
-        if not ids or len(ids) > 8 or (len(ids) > 1 and name != "use_vault_service"):
-            raise ValueError("Watch source is absent or ambiguous")
-        candidate = self._verified(ids[0])
-        if len(ids) > 1:
-            # A failed attempt can precede a correction. A second successful
-            # reading of the same source supersedes the first, never a different feed.
-            target = self._public_target(candidate[1])
-            for thread in ids[1:]:
-                _, prior, proof = self._verified(thread)
-                if proof.get("observation", {}).get("ok") is False:
-                    continue
-                if self._public_target(prior) != target:
-                    raise ValueError("Ambiguous public watch")
-        return candidate
-
-    @staticmethod
-    def _public_target(admission):
-        args = admission["action_arguments"]
-        query = json.loads(args["params_json"]).get("query", {})
-        return args["service_id"], json.dumps(query, sort_keys=True, allow_nan=False)
-
-    def _verified(self, thread) -> tuple[str, dict, dict]:
-        _, events = self.timeline.load_with_events(thread)
-        admission = events[0].payload["data"]
-        last = events[-1].payload["data"]
-        proof = last.get("proof") if isinstance(last, dict) else None
-        if (events[-1].event_type != "STATE_VERIFIED" or not isinstance(proof, dict)
-                or not isinstance(admission, dict) or "execution_namespace" in admission
-                or not isinstance(proof.get("evidence"), dict)):
-            raise ValueError("Watch source has no verified receipt")
-        return thread, admission, cast(dict, proof["evidence"])
+        return self._admitted_threads(turn, *filters, limit=9 if name == "use_vault_service" else 2, newest=True)
 
     def _direct(self, turn, name, admission):
         current = self.gateway_factory()
@@ -191,7 +134,10 @@ class WorkWatchSource:
                 or not isinstance(pointer, str) or len(pointer) > 256):
             raise ValueError("Invalid watch selector")
         self._authorize(turn)
-        thread, admission, evidence = self._receipt(turn, name, origin)
+        return task_engine().schedule_watch_pin(self, turn, name, pointer, self._source_ids(turn, name, origin))
+
+    def _bound_read(self, turn, name, thread, admission, proof):
+        """Resolve the currently configured adapter against its original admission."""
         if name == "use_connector_tool":
             if self.registered is None:
                 raise ValueError("Registered watch unavailable")
@@ -201,56 +147,18 @@ class WorkWatchSource:
         if command.thread_id != thread or command.tool_configuration_sha256 != spec.configuration_sha256:
             raise ValueError("Watch origin differs")
         gateway._validate_request_binding(command, spec)
-        identity: dict = {"thread": thread, "admission": canonical_sha256(admission),
-                    "mandate": self.authority.configuration_sha256, "pointer": pointer,
-                    "gateway": gateway._config.base_url, "configuration": spec.configuration_sha256}
-        pin: dict = {"action_name": name, "pointer": pointer}
-        if name in {"use_vault_service", "use_connector_tool"}:
-            pin["origin"] = thread
         if name == "use_vault_service":
-            pin["sha256"], identity["public"], pin["request"] = self._public_pin(
-                command, spec, admission, evidence, pointer)
-        else:
-            pin["sha256"] = _digest(evidence, pointer, command.arguments)
-            if registration:
-                identity["registration"] = registration
-                pin["tool_id"] = registration["tool_id"]
-        pin["binding_sha256"] = canonical_sha256(identity)
-        return pin, gateway, command, admission, identity
+            from eva.application.skill_sources import _specs
 
-    def _public_pin(self, command, spec, admission, proof, pointer):
-        from eva.application.skill_sources import _specs
-
-        # The host tool can also mutate services. Only translate a proven public
-        # result into a GET. Never replay the original invocation on the timer.
-        if (self.public is None or _specs().get(spec.configuration_sha256) != spec
-                or spec.operation_kind != "invoke" or spec.execute_tool_name != "use_vault_service"
-                or command.arguments != admission.get("action_arguments")
-                or not isinstance(proof, dict) or proof.get("source") != "mcp_gateway_invocation_response"
-                or proof.get("external_state_verified") is not False
-                or proof.get("invocation_request_sha256") != _invocation_request_sha256(command)
-                or proof.get("tool_configuration_sha256") != spec.configuration_sha256):
-            raise ValueError("Expected a verified public connection")
-        args, result = command.arguments, proof["observation"]
-        sid = args["service_id"]
-        params = json.loads(args["params_json"])
-        query = params.get("query", {})
-        allowed = {"connect_public": {"url", "query", "expect_keys"}, "request": {"query"},
-                   "repair_public": {"query", "source_version", "field_map"}}
-        if (args["operation"] not in allowed or set(params) - allowed[args["operation"]]
-                or proof.get("observation_sha256") != canonical_sha256(result)
-                or set(result) != {"ok", "status", "service_id", "data", "http_status", "expect_keys", "public_query_keys"}
-                or result["ok"] is not True or result["status"] != "verified" or result["http_status"] != 200
-                or result["service_id"] != sid or result["public_query_keys"] != sorted(query)
-                or sorted(result["expect_keys"]) != sorted(result["data"])
-                or (args["operation"] == "connect_public" and (
-                    not params.get("url") or params.get("expect_keys") != result["expect_keys"]))):
-            raise ValueError("Public source could not be verified")
-        binding = self.public.pin(sid, query, result["data"], expected_url=params.get("url"))
-        # Only the already validated public codes needed to re-read the source.
-        request = {"service_id": sid, "operation": "request", "params_json": json.dumps({"query": query},
-                   allow_nan=False, sort_keys=True, separators=(",", ":"))}
-        return _select({"data": result["data"]}, pointer or "/data"), binding, request
+            if (self.public is None or _specs().get(spec.configuration_sha256) != spec
+                    or spec.operation_kind != "invoke" or spec.execute_tool_name != name
+                    or command.arguments != admission.get("action_arguments")
+                    or proof.get("source") != "mcp_gateway_invocation_response"
+                    or proof.get("external_state_verified") is not False
+                    or proof.get("invocation_request_sha256") != _invocation_request_sha256(command)
+                    or proof.get("tool_configuration_sha256") != spec.configuration_sha256):
+                raise ValueError("Expected a verified public connection")
+        return gateway, command, registration
 
     def pin(self, turn, action_name: str, pointer: str) -> dict:
         return self._bind(turn, action_name, pointer)[0]
@@ -270,7 +178,7 @@ class WorkWatchSource:
             self._authorize(turn)
             data = self.public.read(args["service_id"], json.loads(args["params_json"])["query"], identity["public"])
             self._authorize(turn)
-            return _select({"data": data}, expected["pointer"] or "/data")
+            return task_engine().schedule_public_digest(data, expected["pointer"])
 
         def check():
             self._authorize(turn)

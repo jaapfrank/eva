@@ -1923,13 +1923,13 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     if (wakeTail || window.evaNativeMic) $('eva-voice-status').textContent = '🎙️ Ik luister…';
     else if (wokenByVoice) playWakeChime('wake');
 
-    // A second wake or tap must not take over while the first microphone request is pending.
     wallLiveOpening = true;
     const openingGeneration = typeof wakeGeneration === 'number' ? wakeGeneration : null;
     let stream, nativeInput;
     try {
       if (window.evaNativeMic) {
-        nativeInput = window.evaNativeMic.open(() => stopWallLiveCall('De microfoon reageert niet. Ik verbind opnieuw.'), wokenByVoice ? wallClientId : null);
+        nativeInput = await window.evaNativeMic.open(() => stopWallLiveCall('De microfoon reageert niet. Ik verbind opnieuw.'), wokenByVoice ? wallClientId : null);
+        if (!nativeInput || nativeInput.closed) return;
         stream = nativeInput.stream;
       } else if (sharedWake) {
         const uplink = sourceTrack.clone();
@@ -1949,6 +1949,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
 
     if (openingGeneration !== null && (wallSuspended || wakeGeneration !== openingGeneration)) {
       $('eva-orb-btn').classList.remove('active');
+      window.evaNativeMic?.finish();
       if (!wallSuspended && wakeEnabled) startWakeWordSentinel();
       stream.getTracks().forEach(t => t.stop());
       wakeTail?.abort();
@@ -2005,7 +2006,6 @@ WALL_DASHBOARD_HTML = """<!doctype html>
         }
       });
     }
-    // The speaker monitor has already cloned the raw track on a cold tap.
     if (!sharedWake && wakeTail) {
       if (sess.speakerMon) stream.getAudioTracks()[0].enabled = false;
       else { wakeTail.abort(); sess.postWakeCap = null; }
@@ -2657,7 +2657,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     window.evaCloseDocument?.();
     wallSuspended = true;
     window.takeEvaTap?.()?.abort();
-    if (wallLiveSession) stopWallLiveCall(null, { useKeepalive: true });
+    if (wallLiveSession || (wallLiveOpening && window.evaNativeMic)) stopWallLiveCall(null, { useKeepalive: true });
     stopWakeWordSentinel();
   };
   window.resumeEvaWallAudio = () => {

@@ -35,10 +35,14 @@ test('Android keeps the original opening for one sender and binds the same sampl
     assert.equal(native.wakeHeaders()['X-Eva-Wall-Wake'],'android-audiorecord');
     assert.equal(count,0);
     if (tap) start(); else send('wake');
+    assert.equal(commands.at(-1),'talk');
+    assert.equal(count,tap ? 0 : 1);
     const pcm=Int16Array.from({length:1920},(_,i)=>1234-i);
     for(const chunk of [pcm.slice(0,960),pcm.slice(960)]) send(':'+Buffer.from(chunk.buffer).toString('base64'));
     assert.equal(sent.length,0);
     assert.equal(checks.length,tap?0:1);
+    opened=await opened;
+    assert.equal(count,1);
     opened.start({feed:f=>heard.push(...f)});
     assert.deepEqual(heard,Array.from(pcm));
     assert.deepEqual(sent,heard);
@@ -47,6 +51,40 @@ test('Android keeps the original opening for one sender and binds the same sampl
     assert.deepEqual(commands,['arm','talk','ack','ack','stop']);
     send('wake');
     assert.equal(count,0);
+  }
+});
+
+test('leaving during a tap or failing to open the audio clock closes the activated native input',async()=>{
+  const dashboard=fs.readFileSync(path.resolve(__dirname,'../../../src/eva/adapters/api/wall_dashboard_html.py'),'utf8');
+  const pause=dashboard.match(/window\.pauseEvaWallAudio = \(\) => \{[\s\S]*?\n  \};/)[0];
+  for (const leave of [true,false]) {
+    const commands=[];
+    let listen, attempts=0;
+    const window={EvaDisplayNative:{hasWallMicrophone:()=>true},addEventListener:(_,fn)=>{listen=fn;}};
+    window.top=window;
+    class AudioContext {
+      constructor(){attempts++;throw new Error('device unavailable');}
+    }
+    const sandbox=vm.createContext({window,location:{pathname:'/wand'},AudioContext,atob,btoa,AbortController,
+      setTimeout,clearTimeout,wallLiveOpening:true,wallLiveSession:null,wallSuspended:false,
+      stopWallLiveCall:()=>window.evaNativeMic.finish(),stopWakeWordSentinel:()=>window.evaNativeMic.stop()});
+    vm.runInContext(src,sandbox);
+    vm.runInContext(pause,sandbox);
+    const port={postMessage:s=>commands.push(s)};
+    listen({source:null,ports:[port],data:'eva-wall-mic-v1'});
+    const opening=window.evaNativeMic.open(()=>assert.fail());
+    assert.deepEqual(commands,['stop','talk']);
+    port.onmessage({data:':'+Buffer.alloc(1920).toString('base64')});
+    if (leave) {
+      window.pauseEvaWallAudio();
+      assert.equal(commands.at(-1),'stop');
+      assert.equal(await opening,null);
+      assert.equal(attempts,0);
+    } else {
+      await assert.rejects(opening,/device unavailable/);
+      assert.equal(attempts,1);
+    }
+    assert.deepEqual(commands,['stop','talk','ack','stop']);
   }
 });
 
@@ -73,7 +111,7 @@ test('a bound opening is decoded once before session.started and claimed only wh
       }});
     const port={postMessage(){}};
     listen({source:null,ports:[port],data:'eva-wall-mic-v1'});
-    const mic=window.evaNativeMic.open(()=>assert.fail());
+    const mic=await window.evaNativeMic.open(()=>assert.fail());
     const push=pcm=>port.onmessage({data:':'+Buffer.from(pcm.buffer).toString('base64')});
     const pc={ontrack(){},addEventListener(){}};
     const speakerMon=window.createEvaLiveSpeakerMonitor(mic.stream,{ctx:mic.ctx,sharedFrames:true,wallMonitor:true,
@@ -162,7 +200,7 @@ test('both native providers preserve the opening and send AEC output using the s
     listen({source:null,ports:[port],data:'eva-wall-mic-v1'});
     const push=pcm=>port.onmessage({data:':'+Buffer.from(pcm.buffer).toString('base64')});
     const native=window.evaNativeMic,stop=new AbortController();
-    const mic=context.nativeInput=native.open(()=>assert.fail());
+    const mic=context.nativeInput=await native.open(()=>assert.fail());
     try {
       const ready=vm.runInContext('(()=>{'+setup+'return echoReady;} catch(e){throw e;}})()',context);
       assert.ok(worker,gemini?'Gemini':'Codex');
@@ -203,7 +241,7 @@ test('native direct audio and the reader share one output, never the microphone'
   window.top=window;
   vm.runInNewContext(src,{window,location:{pathname:'/wand'},AudioContext,AbortController,setTimeout,clearTimeout});
   const stop=new AbortController(),native=window.evaNativeMic,remote=node(),file=node();
-  const mic=native.open(()=>assert.fail());
+  const mic=await native.open(()=>assert.fail());
   try {
     const bus=native.speaker(remote,stop.signal);
     bus.gate(true);
@@ -234,7 +272,7 @@ test('the family calendar labels the last included date even through DST',()=>{
   assert.equal(window.evaCalendarSpan({date:'2027-03-26',end_exclusive:'2027-03-27'}),'2027-03-26');
 });
 
-test('native RTP keeps the microphone open through playback and the opening backlog',()=>{
+test('native RTP keeps the microphone open through playback and the opening backlog',async()=>{
   let listen;
   const sent=[], heard=[], starts=[];
   const window={EvaDisplayNative:{hasWallMicrophone:()=>true},addEventListener:(name,fn)=>{listen=fn;}};
@@ -247,12 +285,12 @@ test('native RTP keeps the microphone open through playback and the opening back
     createBufferSource(){return {playbackRate:{},connect(){},start(at){if(this.buffer.duration===.06)starts.push(at);if(this.buffer.duration===.06)sent.push(Math.round(this.buffer.getChannelData()[0]*32768));},stop(){},disconnect(){}};}
   }
   let pending;
-  const schedule=(fn,ms)=>{if(ms<4000)pending=fn;return 1;};
+  const schedule=(fn,ms)=>{if(!ms)return setImmediate(fn);if(ms<4000)pending=fn;return 1;};
   vm.runInNewContext(src,{window,location:{pathname:'/wand'},AudioContext,atob,btoa,AbortController,setTimeout:schedule,clearTimeout(){}});
   const port={postMessage(){}};
   listen({source:null,ports:[port],data:'eva-wall-mic-v1'});
   const push=n=>port.onmessage({data:':'+Buffer.from(new Int16Array(960).fill(n).buffer).toString('base64')});
-  const mic=window.evaNativeMic.open(()=>assert.fail()), ctx=mic.ctx;
+  const mic=await window.evaNativeMic.open(()=>assert.fail()), ctx=mic.ctx;
   mic.start({feed:f=>heard.push(f[0])});
   push(100);
   ctx.currentTime=.068;
@@ -303,7 +341,7 @@ test('WebRTC AEC3 suppresses a delayed speaker copy and keeps simultaneous near 
   assert.ok(received>speech*.3);
 });
 
-test('the opening catches up during queued silence without dropping soft speech or its lead-in',()=>{
+test('the opening catches up during queued silence without dropping soft speech or its lead-in',async()=>{
   let listen, pending;
   const sent=[], heard=[];
   const window={EvaDisplayNative:{hasWallMicrophone:()=>true},addEventListener:(name,fn)=>{listen=fn;}};
@@ -315,11 +353,11 @@ test('the opening catches up during queued silence without dropping soft speech 
     createBuffer(_,len,rate){const a=new Float32Array(len);return {getChannelData:()=>a,duration:len/rate};}
     createBufferSource(){return {playbackRate:{},connect(){},start(){sent.push(this.buffer.getChannelData()[0]*32768);},disconnect(){}};}
   }
-  const schedule=(fn,ms)=>{if(ms<4000)pending=fn;return 1;};
+  const schedule=(fn,ms)=>{if(!ms)return setImmediate(fn);if(ms<4000)pending=fn;return 1;};
   vm.runInNewContext(src,{window,location:{pathname:'/wand'},AudioContext,atob,btoa,AbortController,setTimeout:schedule,clearTimeout(){}});
   const port={postMessage(){}};
   listen({source:null,ports:[port],data:'eva-wall-mic-v1'});
-  const mic=window.evaNativeMic.open(()=>assert.fail()), ctx=mic.ctx;
+  const mic=await window.evaNativeMic.open(()=>assert.fail()), ctx=mic.ctx;
   const values=[...Array(20).fill(0),16,280,-18,...Array(30).fill(0),33,312];
   for (const v of values) port.onmessage({data:':'+Buffer.from(new Int16Array(960).fill(v).buffer).toString('base64')});
   mic.start({feed:f=>heard.push(f[0])});
@@ -339,7 +377,7 @@ test('the opening catches up during queued silence without dropping soft speech 
   window.evaNativeMic.finish();
 });
 
-test('only similar queued speech overlaps on the sender and the speaker check retains every sample',()=>{
+test('only similar queued speech overlaps on the sender and the speaker check retains every sample',async()=>{
   let listen, pending;
   const heard=[],sent=[];
   const window={EvaDisplayNative:{hasWallMicrophone:()=>true},addEventListener:(_,fn)=>{listen=fn;}};
@@ -355,10 +393,10 @@ test('only similar queued speech overlaps on the sender and the speaker check re
     }};}
   }
   vm.runInNewContext(src,{window,location:{pathname:'/wand'},AudioContext,atob,btoa,AbortController,
-    setTimeout(fn,ms){if(ms<4000)pending=fn;return 1;},clearTimeout(){}});
+    setTimeout(fn,ms){if(!ms)return setImmediate(fn);if(ms<4000)pending=fn;return 1;},clearTimeout(){}});
   const port={postMessage(){}};
   listen({source:null,ports:[port],data:'eva-wall-mic-v1'});
-  const native=window.evaNativeMic, mic=native.open(()=>assert.fail());
+  const native=window.evaNativeMic, mic=await native.open(()=>assert.fail());
   const vowel=Int16Array.from({length:960},(_,i)=>2000*Math.sin(i*Math.PI/40));
   const click=new Int16Array(960);
   click[421]=2500;

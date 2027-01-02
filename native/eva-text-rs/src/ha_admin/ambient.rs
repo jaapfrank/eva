@@ -67,6 +67,36 @@ fn ambient_label(name: &str, room: &str, humidity: bool) -> bool {
         })
 }
 
+// Inventory and REST have no fenced live registry. Reuse the same selection,
+// unit and ambiguity checks, without admitting even a named sensor here.
+#[pyfunction]
+fn ha_thermostat(data: &Map<'_>, room: &str, humidity: bool) -> PyResult<Option<f64>> {
+    let py = data.py();
+    let states = PyDict::new(py);
+    for row in field(data, "entities")?.try_iter()? {
+        let row = row?;
+        let key = row.get_item("entity_id")?;
+        let id = key.extract::<&str>()?;
+        if id.starts_with("climate.") {
+            if states.contains(id)? {
+                return Ok(None);
+            }
+            states.set_item(id, row)?;
+        }
+    }
+    let areas = PyList::empty(py);
+    let lookup = Search::new(data, "")?.areas;
+    for area in field(data, "areas")?.try_iter()? {
+        let area = area?.cast_into::<PyDict>()?.copy()?;
+        let names = lookup.get_item(field(&area, "area_id")?)?;
+        area.set_item("aliases", names)?;
+        areas.append(area)?;
+    }
+    let registry =
+        row!(py, "areas" => areas, "entities" => states.values(), "devices" => PyList::empty(py));
+    ha_room_measurement(&registry, &states, room, humidity, false)
+}
+
 #[pyfunction]
 fn ha_room_measurement<'p>(
     registry: &Map<'p>,
@@ -113,10 +143,10 @@ fn ha_room_measurement<'p>(
         } else if !id.starts_with("climate.") {
             continue;
         }
-        if !state.get_item("entity_id")?.eq(id)? {
+        let Some(row) = source::ha_source_row(&state, id, false)? else {
             return Ok(None);
-        }
-        candidates.insert(id.to_owned(), state.cast_into::<PyDict>()?);
+        };
+        candidates.insert(id.to_owned(), row);
     }
     let mut records = Index::new();
     for row in field(registry, "entities")?.cast::<PyList>()?.iter() {
@@ -207,5 +237,6 @@ fn ha_room_measurement<'p>(
 }
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(ha_thermostat, m)?)?;
     m.add_function(wrap_pyfunction!(ha_room_measurement, m)?)
 }

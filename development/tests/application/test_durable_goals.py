@@ -70,7 +70,9 @@ class Store:
         self.events.append("pivot")
         return "pivoted"
 
-    def prepare_effect(self, spec: DurableGoalSpec, instruction: str) -> str:
+    def prepare_effect(self, spec: DurableGoalSpec, instruction: str, *, evidence_sha256: str) -> str:
+        assert self.value is not None and self.value.evidence is not None
+        assert evidence_sha256 == self.value.evidence.sha256
         self.events.append("effect_prepared")
         return "prepared"
 
@@ -276,3 +278,21 @@ def test_cancelled_goal_creates_no_effect_or_delivery() -> None:
 
     assert state.status == "cancelled"
     assert work.effects == delivery.posts == 0
+
+
+def test_worker_reuses_effect_committed_during_empty_provider_readback() -> None:
+    store = Store()
+    result = GoalArtifact("other-worker", "Al gemaakt", "text/plain", NOW)
+
+    class RacingWork(Work):
+        async def readback(self, *, goal: DurableGoalSpec, idempotency_key: str) -> None:
+            store.record_effect(goal, result)
+            return None
+
+    work, delivery = RacingWork(), Delivery()
+    worker = DurableGoalWorker(store, Evidence({"ready": "yes"}), work, delivery)
+    first = asyncio.run(worker.on_wake(goal()))
+    assert first.status == "completed" and first.artifact == result
+    assert asyncio.run(worker.on_wake(goal())) == first
+    assert work.effects == 0 and delivery.posts == 1
+    assert store.events.count("effect") == 1

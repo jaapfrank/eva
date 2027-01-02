@@ -53,11 +53,16 @@ def test_explicit_reference_resolves_candidates_without_personal_facts():
     # Nonmatching search emits no candidate; no hidden file reads are performed.
     reads=host.reads;assert service.resolve_candidates(SCOPE,(),now=NOW)==();assert host.reads==reads
 
-@pytest.mark.parametrize('change',['invoke','unverified','wrong_owner','wrong_path','mismatch','read'])
+@pytest.mark.parametrize('change',[
+    'invoke', 'unverified', 'wrong_owner', 'wrong_path', 'mismatch', 'read',
+    'list_kind', 'dict_kind', 'unknown_kind', 'null_kind',
+])
 def test_invalid_save_sources_rejected(change):
     host,store,service=setup();s=deepcopy(host.source);a=s.admission
     if change=='invoke':a['receipt_output'].update(operation_kind='invoke',external_state_verified=False)
-    if change=='read':a['receipt_output']['operation_kind']='read'
+    kinds = {"read": "read", "list_kind": ["read"], "dict_kind": {}, "unknown_kind": "other", "null_kind": None}
+    if change in kinds:
+        a["receipt_output"]["operation_kind"] = kinds[change]
     if change=='unverified':s=replace(s,terminal_event_type='RECOVERY_FAILED')
     if change=='wrong_owner':a['principal_id']='person:other'
     if change=='wrong_path':a['request_observation_arguments']['path']='/other'
@@ -139,3 +144,86 @@ def test_action_identity_preserves_old_foreground_and_explicit_background_namesp
     assert procedure_action_thread_id(bound) != procedure_action_thread_id(identity)
     with pytest.raises(ProcedureReferenceRejected):
         procedure_action_thread_id({**identity, 'execution_namespace': 'model-chosen-job'})
+
+
+@pytest.mark.parametrize("change", ["path", "configuration", "content", "conversation"])
+def test_reference_cannot_redirect_a_verified_save_before_readback(change):
+    import hashlib
+    import json
+
+    host, store, service = setup()
+    ref = designate(service)
+    document = store.documents[ref.document_id]
+    wire = json.loads(document.content)
+    if change == "path":
+        wire["path"] = "/other/document.md"
+    elif change == "configuration":
+        wire["tool_configuration_sha256"] = "0" * 64
+    elif change == "content":
+        # A matching file and search index still need the original save proof.
+        host.bytes = b"Different version"
+        wire["content_sha256"] = hashlib.sha256(host.bytes).hexdigest()
+    else:
+        document = replace(document, conversation_id="another-chat")
+    store.documents[ref.document_id] = replace(document, content=json.dumps(wire))
+    reads = host.reads
+    with pytest.raises(ProcedureReferenceRejected, match="durable save source changed"):
+        service.resolve_candidates(SCOPE, (ref.document_id,), now=NOW)
+    assert host.reads == reads
+
+
+def test_candidate_limit_and_duplicates_fail_before_any_readback():
+    host, _, service = setup()
+    ref = designate(service)
+    reads = host.reads
+    for ids in ((ref.document_id,) * 2, (ref.document_id, *(str(i) for i in range(8)))):
+        with pytest.raises(ProcedureReferenceRejected, match="candidate bound"):
+            service.resolve_candidates(SCOPE, ids, now=NOW)
+    assert host.reads == reads
+
+
+@pytest.mark.parametrize("namespace", [None, "background-work:" + "b" * 64])
+def test_action_slot_matches_later_receipt_lookup(namespace):
+    from types import SimpleNamespace
+    from eva.application.procedure_references import procedure_action_thread_id
+    from eva.application.task_runtime import engine
+
+    turn = SimpleNamespace(principal_id="owner", conversation_id="chat", message_id="source")
+    identity, slot = engine().procedure_identity(turn, 2, namespace)
+    assert slot == procedure_action_thread_id(identity)
+    assert ("execution_namespace" in identity) is (namespace is not None)
+    for invalid in (dict(identity, extra=True), dict(identity, step_index=True), dict(identity, step_index=-1)):
+        with pytest.raises(ProcedureReferenceRejected):
+            procedure_action_thread_id(invalid)
+
+
+@pytest.mark.parametrize("kind", ["effect", "write"])
+def test_known_save_effect_kinds_are_accepted(kind):
+    host, _, service = setup()
+    host.source.admission["receipt_output"]["operation_kind"] = kind
+    assert designate(service).source_call_id == "save1"
+
+
+@pytest.mark.parametrize("change", ["erased", "modified"])
+def test_reference_changed_during_readback_is_not_returned(change):
+    import json
+
+    host, store, service = setup()
+    ref = designate(service)
+    original = store.documents[ref.document_id]
+    read = host.read_current
+
+    def change_reference(scope, path):
+        if change == "erased":
+            store.documents.clear()
+        else:
+            wire = json.loads(original.content)
+            wire["use_when"] = "Different applicability"
+            store.documents[ref.document_id] = replace(original, content=json.dumps(wire))
+        return read(scope, path)
+
+    host.read_current = change_reference
+    reads = host.reads
+    with pytest.raises(ProcedureReferenceRejected, match="reference changed during read"):
+        service.resolve_candidates(SCOPE, (ref.document_id,), now=NOW)
+    assert host.active and host.allowed and host.reads == reads + 1

@@ -17,6 +17,7 @@ _RATE = 16000
 _QUIET = 9 * 320
 _LOCK = threading.Condition()
 _model: tuple[Path, Any] | None = None
+_first_decoder: Any = None
 _loading: Path | None = None
 _failed: Path | None = None
 _last_use = 0.0
@@ -51,7 +52,7 @@ def _wall_model(vosk, path: Path):
 
 
 def _load(path: Path, service) -> None:
-    global _model, _loading, _failed, _last_use
+    global _model, _first_decoder, _loading, _failed, _last_use
     # The first live speaker check should not have to load both ONNX models.
     # This local preparation does not create a probe or retain any audio.
     try:
@@ -69,16 +70,25 @@ def _load(path: Path, service) -> None:
             _loading = None
             _failed = path
         return
+    # Construct one pristine decoder in the existing loader. No samples,
+    # turn state or timer until an admitted packet claims it under the lock.
+    try:
+        decoder = vosk.KaldiRecognizer(model, _RATE)
+    except Exception:
+        decoder = None  # The normal on-demand path can still recover.
     with _LOCK:
         _model = (path, model)
+        _first_decoder = decoder
+        del decoder
         _loading = None
         _last_use = time.monotonic()
         # The loading thread also retires the idle model. No permanent worker.
         while (remaining := 60 - (time.monotonic() - _last_use)) > 0:
             _LOCK.wait(remaining)
         _model = None
-    # Release the loader's final reference before returning free pages.
-    del model
+        unused, _first_decoder = _first_decoder, None
+    # Release both native handles outside the lock before trimming.
+    del unused, model
     trim_native_heap()
 
 
@@ -138,13 +148,14 @@ def _expire(key: int, turn_id: str) -> None:
 
 
 def _start(service, turns, turn_id: str) -> _Clip | None:
-    global _last_use
+    global _last_use, _first_decoder
     # Called under the short reservation lock. At most two active decoders.
     if len(_clips) >= 2 or not _model or _model[0] != _model_path(service):
         return None
     _last_use = time.monotonic()
-    vosk = import_module("vosk")
-    decoder = vosk.KaldiRecognizer(_model[1], _RATE)
+    decoder, _first_decoder = _first_decoder, None
+    if decoder is None:
+        decoder = import_module("vosk").KaldiRecognizer(_model[1], _RATE)
     timer = threading.Timer(6, _expire, args=(id(turns), turn_id))
     timer.daemon = True
     clip = _Clip(turns, turn_id, decoder, timer)
