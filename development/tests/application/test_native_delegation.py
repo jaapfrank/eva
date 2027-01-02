@@ -87,12 +87,13 @@ def test_recovery_and_delivery_cannot_borrow_each_others_authority():
             engine().delegation_access(None, None, None, None, execution, request, binding, False)
 
 
-def test_research_command_has_single_authority_check_and_a_utf8_byte_limit(monkeypatch):
+def test_research_command_rechecks_owner_after_preparation_and_limits_utf8_bytes(monkeypatch):
+    from dataclasses import replace
     from datetime import UTC, datetime
     from unittest.mock import Mock, create_autospec
     from uuid import UUID
 
-    from eva.adapters.postgres.delegated_work import PostgresDelegatedWorkStore
+    from eva.adapters.postgres.delegated_work import DelegatedWorkConflict, PostgresDelegatedWorkStore
     from eva.bootstrap.delegated_work_commands import DelegatedWorkConversationCommands
     from eva.bootstrap.delegated_work_owner_service import DelegatedWorkOwnerService
 
@@ -114,7 +115,12 @@ def test_research_command_has_single_authority_check_and_a_utf8_byte_limit(monke
         available.reset_mock()
         assert commands.handle(turn, principal_binding_id=UUID(int=3)) is None
         available.assert_not_called()
-        answer = commands.handle(turn, principal_binding_id=binding)
+        prepared = commands.prepare(turn, principal_binding_id=binding)
+        available.assert_called_once_with(turn)
+        assert prepared is not None
+        execute.assert_not_called()
+        available.reset_mock()
+        answer = prepared()
         available.assert_called_once_with(turn)
         assert answer is not None
         assert ("te lang" if count == 4097 else "ingepland") in answer.text
@@ -122,3 +128,12 @@ def test_research_command_has_single_authority_check_and_a_utf8_byte_limit(monke
             execute.assert_not_called()
         else:
             execute.assert_called_once_with("start", turn, request_key="msg", task="é" * 4096)
+
+    execute.reset_mock()
+    pending = commands.prepare(replace(source(), text="Vraag onderzoeker om een vergelijking"),
+                               principal_binding_id=binding)
+    assert pending is not None
+    available.return_value = False
+    with pytest.raises(DelegatedWorkConflict):
+        pending()
+    execute.assert_not_called()
