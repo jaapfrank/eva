@@ -158,6 +158,7 @@ def test_telegram_status_reads_previous_work_once(runtime, telegram_turn, monkey
     else:
         lookup.assert_called_once_with(service, telegram_turn)
     if event == "answer":
+        assert reply is not None
         assert "gestopt" in reply.text
         journal.commit_reply.assert_called_once_with(telegram_turn, reply)
     else:

@@ -567,9 +567,13 @@ def test_typed_status_needs_a_bound_read_before_omitting_private_context(questio
     assert minimal("Nee, ik bedoel de bijlage.", (user, reply)) is None
 
     for prior in (question, LABEL + question):
-        for change in ({"provider": "model"}, {"reply_change": {"text_sha256": "b" * 64}},
-                       {"response": UNCONFIRMED_WORK}, {"response": "Welke bedoel je? Kies een versie."}):
-            assert native_text().prompt_needs_context(_task_history(turn, prior, message_id="dashboard:status", **change))
+        for history in (
+            _task_history(turn, prior, message_id="dashboard:status", provider="model"),
+            _task_history(turn, prior, message_id="dashboard:status", reply_change={"text_sha256": "b" * 64}),
+            _task_history(turn, prior, message_id="dashboard:status", response=UNCONFIRMED_WORK),
+            _task_history(turn, prior, message_id="dashboard:status", response="Welke bedoel je? Kies een versie."),
+        ):
+            assert native_text().prompt_needs_context(history)
     for other in (replace(turn, text=LABEL + general), replace(turn, text=UNBOUND_TURN + general),
                   replace(turn, conversation_id="household:guest:example")):
         history = _task_history(other, question, message_id="dashboard:status")
