@@ -202,6 +202,8 @@ async def stream_script(channel, messages, track, *, pcm=False, reuse=False):
 
 async def verified(channel, messages, text, matched=None, *, seen=None):
     expected = normalized(text)
+    words = "Spreek exact uit: " + json.dumps(text, ensure_ascii=False)
+    echoed_instruction = normalized(words)
     fragments = []
     turn = None
     source = None
@@ -214,7 +216,6 @@ async def verified(channel, messages, text, matched=None, *, seen=None):
             requested = True
             # Keep the literal script and its delivery instruction together.
             # Only the script itself may match the provider transcript.
-            words = "Spreek exact uit: " + json.dumps(text, ensure_ascii=False)
             channel.send(json.dumps(dict(type="session.context.append", channel="speakable",
                                          content=[dict(type="input_text", text=words)]), ensure_ascii=False))
         elif kind == "output_transcript.added" and requested:
@@ -229,7 +230,9 @@ async def verified(channel, messages, text, matched=None, *, seen=None):
             if matched is not None and current:
                 if not expected.startswith(current):
                     raise TranscriptMismatch(partial=True)
-                matched.set()
+                # "Spreek" alone could still be a fragment of the instruction.
+                if not echoed_instruction.startswith(current):
+                    matched.set()
         elif kind == "turn.created" and requested and not turn and event["turn"]["role"] == "assistant":
             turn = event["turn"]["id"]
             if seen is not None and (not turn or turn in seen or (source and source != turn)):
@@ -238,6 +241,8 @@ async def verified(channel, messages, text, matched=None, *, seen=None):
             if expected and normalized("".join(fragments)) == expected == normalized(event["turn"]["transcript"]):
                 if seen is not None:
                     seen.add(turn)
+                if matched is not None:
+                    matched.set()
                 return
             raise TranscriptMismatch(partial=False)
         elif kind not in {"session.usage.updated", "session.context.appended", "turn.delta"}:

@@ -146,14 +146,36 @@ def test_packet_metrics_do_not_open_or_bypass_the_audio_gate(capsys, timing):
             assert "Yg==" not in output.packets.queue
 
 
-def test_spoken_instruction_cannot_open_the_audio_gate():
+@pytest.mark.parametrize(("script", "fragments"), [
+    ("De deur is gesloten.", ["Spreek exact uit:"]),
+    ("Spreek zachter.", ["Spreek", " exact", " uit:"]),
+])
+def test_spoken_instruction_cannot_open_the_audio_gate(script, fragments):
     async def check():
         matched = asyncio.Event()
         messages = asyncio.Queue()
-        messages.put_nowait(json.dumps({"type": "output_transcript.added", "delta": "Spreek exact uit:"}))
+        for fragment in fragments:
+            messages.put_nowait(json.dumps({"type": "output_transcript.added", "delta": fragment}))
         with pytest.raises(ValueError, match="mismatch"):
-            await verified(SimpleNamespace(send=lambda _: None), messages, "De deur is gesloten.", matched)
+            await verified(SimpleNamespace(send=lambda _: None), messages, script, matched)
         assert not matched.is_set()
+
+    asyncio.run(check())
+
+
+def test_short_script_matching_instruction_prefix_is_released_only_at_completion():
+    async def check():
+        matched = asyncio.Event()
+        messages = asyncio.Queue()
+        turn = {"id": "test", "role": "assistant", "transcript": "Spreek."}
+        messages.put_nowait(json.dumps({"type": "turn.created", "turn": turn}))
+        messages.put_nowait(json.dumps({"type": "output_transcript.added", "delta": "Spreek."}))
+        verifying = asyncio.create_task(verified(SimpleNamespace(send=lambda _: None), messages, "Spreek.", matched))
+        await asyncio.sleep(0)
+        assert messages.empty() and not matched.is_set()
+        messages.put_nowait(json.dumps({"type": "turn.done", "turn": turn}))
+        await verifying
+        assert matched.is_set()
 
     asyncio.run(check())
 
