@@ -13,6 +13,21 @@ from eva.adapters.connectors.home_assistant_service_query import ha_todo_request
 _DEFAULT_ENTITY = "todo.shopping_list"
 
 
+def confirmed_change(before: list, verified: dict | None, op: str, *, label: str, target_id: str, done: bool | None) -> bool:
+    """Only acknowledge a change observed on the shared list after writing."""
+    if verified is None or verified.get("grocery_error"):
+        return False
+    after = verified["groceries"]
+    if op == "add":
+        previous_ids = {row["id"] for row in before}
+        return any(row["label"] == label and row["id"] not in previous_ids for row in after)
+    if op == "clear":
+        return not any(row["done"] for row in after)
+    if op == "remove":
+        return not any(row["id"] == target_id for row in after)
+    return done is not None and any(row["id"] == target_id and row["done"] == done for row in after)
+
+
 class HomeAssistantGroceries:
     def __init__(self, entity: str, url: str, token: str, *, writable: bool, explicit: bool) -> None:
         self.entity = entity
