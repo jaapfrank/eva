@@ -79,15 +79,16 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
 // Only when the original scoped history remains searchable. Drop complete
 // earlier exchanges, never cut a message or the latest proposal. Keep at least
 // four messages including trailing unanswered requests.
-#[pyfunction(signature = (turn, messages, starts, enabled, voice=None))]
+#[pyfunction(signature = (turn, messages, starts, enabled, voice=None, *, followup=false))]
 fn prompt_window(
     turn: &Obj<'_>,
     messages: &Obj<'_>,
     starts: Vec<usize>,
     enabled: bool,
     voice: Option<&Obj<'_>>,
+    followup: bool,
 ) -> PyResult<(bool, usize)> {
-    if !enabled
+    if !(enabled || followup)
         || !turn.getattr("observation_binding")?.is_none()
         || !turn.getattr("reply_context")?.is_none()
         || !turn.getattr("media_context")?.is_none()
@@ -95,6 +96,12 @@ fn prompt_window(
         || !turn.getattr("audience")?.getattr("principal_id")?.eq(turn.getattr("principal_id")?)?
     {
         return Ok((false, 0));
+    }
+    // A verified follow-up may fold repeated policy but must retain every
+    // supplied exchange, including the original proposal and its corrections.
+    if followup {
+        let private = turn.getattr("audience")?.getattr("kind")?.eq("private_person")?;
+        return Ok((private && voice.is_none(), 0));
     }
     // A microphone may carry session-only messages. Keep the whole supplied
     // window, never route it to the independent text-only knowledge prompt.

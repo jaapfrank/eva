@@ -143,7 +143,7 @@ fn model_preference(
     .map(|names| (Some(names), false))
 }
 
-#[pyfunction(signature = (names, discoverable, receipts, preferred, background, turn, voice, context, model_choice=false))]
+#[pyfunction(signature = (names, discoverable, receipts, preferred, background, turn, voice, context, model_choice=false, *, with_followup=false))]
 #[allow(clippy::too_many_arguments)]
 fn model_catalog<'p>(
     names: &Obj<'p>,
@@ -155,13 +155,19 @@ fn model_catalog<'p>(
     voice: bool,
     context: &Obj<'p>,
     model_choice: bool,
-) -> PyResult<(Obj<'p>, String, Obj<'p>)> {
+    with_followup: bool,
+) -> PyResult<Obj<'p>> {
     let private = preferred.is_some() && !background && !voice && plain(turn)?;
-    let question = (private && !model_choice && !receipts.is_truthy()?)
+    let has_receipts = receipts.is_truthy()?;
+    let allow_followup = with_followup && private && has_receipts
+        && turn.getattr("observation_binding")?.is_none()
+        && turn.getattr("audience")?.getattr("kind")?.eq("private_person")?
+        && turn.getattr("audience")?.getattr("principal_id")?.eq(turn.getattr("principal_id")?)?;
+    let question = (private && !model_choice && (!has_receipts || allow_followup))
         .then(|| utterance(turn))
         .transpose()?;
-    let filter = preferred.is_some() && !background && (!receipts.is_truthy()? || private);
-    let (offered, guidance) = relevance::compact_catalog(
+    let filter = preferred.is_some() && !background && (!has_receipts || private);
+    let (offered, guidance, followup) = relevance::project_catalog(
         names,
         discoverable,
         receipts,
@@ -170,13 +176,19 @@ fn model_catalog<'p>(
         question.as_deref(),
         model_choice,
         private,
+        allow_followup,
     )?;
     let context = if filter && !guidance.is_empty() {
         phase_context(names, &offered, context)?
     } else {
         context.clone()
     };
-    Ok((offered, guidance, context))
+    let py = names.py();
+    if with_followup {
+        Ok((offered, guidance, context, followup).into_pyobject(py)?.into_any())
+    } else {
+        Ok((offered, guidance, context).into_pyobject(py)?.into_any())
+    }
 }
 
 // Match built-in instructions exactly. Tool selection affects presentation

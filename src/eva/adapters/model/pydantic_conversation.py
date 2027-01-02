@@ -814,8 +814,9 @@ class PydanticConversationModel:
         checkpoint_due = engine().research_checkpoint_due(
             receipts, available_actions, archived_job=background and archive is not None)
         original_actions = available_actions
-        available_actions, discovery_guidance, self_context = phase_catalog(
-            available_actions, self._discoverable_action_names, receipts, preferred, background, self_context, view, model_choice=model_choice)
+        available_actions, discovery_guidance, self_context, followup = phase_catalog(
+            available_actions, self._discoverable_action_names, receipts, preferred, background,
+            self_context, view, model_choice=model_choice, with_followup=True)
         social = not available_actions and not receipts and self.prefers_tool_free_contact(turn) and memory.recall.projection_version == DEFERRED_MEMORY_PROJECTION
         pydantic_catalog, offer_memory = native_text().model_tools(
             available_actions, action_tools, receipts, not guest and not social,
@@ -825,20 +826,21 @@ class PydanticConversationModel:
         starts = native_text().model_history(window)
         compact, first = native_text().prompt_window(
             turn, window, starts,
-            preferred is not None and not receipts and offer_memory and "discover_tools" in available_actions, voice)
+            preferred is not None and not receipts and offer_memory and "discover_tools" in available_actions,
+            voice, followup=followup)
         selected_recent, omitted, local_reads_deferred = window[first:], bool(first), False
         shorter_windows = (offset for offset in starts if offset > first)
         sizes = {} if os.getenv("EVA_PROMPT_METRICS") == "1" else None
         scene = conversation_scene(turn, guest=guest, social=social, after_action=bool(receipts))
         knowledge = (native_text().prompt_knowledge(turn, prompt, window, identity, available_actions, sizes)
-                     if compact and voice is None and scene == "ordinary" else None)
-        if compact:
+                     if compact and not receipts and voice is None and scene == "ordinary" else None)
+        if compact and not followup:
             pydantic_catalog = brief_tools(self, pydantic_catalog, knowledge=bool(knowledge))
         if voice is not None and SPEAK_DESCRIPTOR.name in available_actions:
             pydantic_catalog = tuple(_voice_preamble_tool(tool) for tool in pydantic_catalog)
         while True:
             shown = selected_recent
-            if compact and voice is None and not knowledge and turn.conversation_id.startswith("dashboard:"):
+            if compact and not followup and voice is None and not knowledge and turn.conversation_id.startswith("dashboard:"):
                 shown = screen_history(selected_recent, prompt)
             instructions = (guest_reply(identity.maximum_reply_words) + shared_tone(_read_live_json_cached)) if guest else knowledge or self._instructions(
                 identity, memory, shown,

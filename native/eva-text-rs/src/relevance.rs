@@ -257,19 +257,24 @@ fn specialist(text: &str, catalog: &Catalog<'_>, deferred: &Any<'_>) -> PyResult
     Ok(if winners.len() == 1 { winners.into_iter().collect() } else { vec![] })
 }
 
-pub(super) fn verified(module: &Any<'_>, receipt: &Any<'_>) -> PyResult<bool> {
+// Use the checked task runtime directly for evidence, without passing every
+// field through an outcome_learning adapter and re-resolving the same runtime.
+pub(super) fn task_engine(py: Python<'_>) -> PyResult<Any<'_>> {
+    py.import("eva.application.task_runtime")?.call_method0("engine")
+}
+
+fn verified(engine: &Any<'_>, receipt: &Any<'_>) -> PyResult<bool> {
     let output = receipt.getattr("output")?;
     Ok(output.call_method1("get", ("status",))?.eq("verified")?
         && !output.call_method1("get", ("recoverable_read_error",))?.is_truthy()?
-        && !module.call_method1("negative_fields", (output,))?.is_truthy()?
-        && !module.call_method1("receipt_failures", (receipt,))?.is_truthy()?)
+        && !engine.call_method1("service_fields", (output,))?.is_truthy()?
+        && !engine.call_method1("receipt_failures", (receipt,))?.is_truthy()?)
 }
 
 fn fresh_choices(
     text: &str,
     catalog: &Catalog<'_>,
     completed: &Any<'_>,
-    module: &Any<'_>,
 ) -> PyResult<Vec<String>> {
     let rank = |query: &str| rank(query, catalog);
     if completed.is_none() {
@@ -278,7 +283,7 @@ fn fresh_choices(
     let call = completed.getattr("call")?;
     let name = call.getattr("name")?.extract::<String>()?;
     if name != "discover_tools" {
-        return if name == "search_personal_memory" || verified(module, completed)? {
+        return if name == "search_personal_memory" || verified(&task_engine(completed.py())?, completed)? {
             rank(text)
         } else {
             Ok(vec![])
@@ -289,8 +294,9 @@ fn fresh_choices(
     let Ok(result) = result.cast::<PyDict>() else {
         return Ok(vec![]);
     };
-    if module.call_method1("negative_fields", (result,))?.is_truthy()?
-        || (output.contains("status")? && !verified(module, completed)?)
+    let engine = task_engine(completed.py())?;
+    if engine.call_method1("service_fields", (result,))?.is_truthy()?
+        || (output.contains("status")? && !verified(&engine, completed)?)
     {
         return Ok(vec![]);
     }
@@ -421,7 +427,6 @@ pub fn direct_tools(
     if catalog.is_empty() {
         return Ok(vec![]);
     }
-    let module = py.import("eva.application.outcome_learning")?;
     let private = conversation.starts_with("dashboard:")
         || (conversation.starts_with("telegram:") && !conversation.starts_with("telegram:-"));
     let pop = |name: &str| catalog.call_method1("pop", (name, py.None())).map(|v| !v.is_none());
@@ -446,12 +451,12 @@ pub fn direct_tools(
             continue;
         }
         let name = receipt.getattr("call")?.getattr("name")?.extract::<String>()?;
-        if pop(&name)? && verified(&module, receipt)? {
+        if pop(&name)? && verified(&task_engine(py)?, receipt)? {
             recent.push(name);
         }
     }
     let mut fresh =
-        if catalog.is_empty() { vec![] } else { fresh_choices(text, &catalog, completed, &module)? };
+        if catalog.is_empty() { vec![] } else { fresh_choices(text, &catalog, completed)? };
     if completed.is_none() && !prior.is_truthy()? {
         if private && fresh.len() < MAX_DIRECT {
             let hint_type = py.import("eva.application.tool_vocabulary")?.getattr("RecentToolHint")?;
@@ -557,8 +562,7 @@ fn selected(receipt: &Any<'_>, names: &[String]) -> PyResult<HashSet<String>> {
     else {
         return Ok(empty);
     };
-    let module = receipt.py().import("eva.application.outcome_learning")?;
-    if !verified(&module, receipt)? {
+    if !verified(&task_engine(receipt.py())?, receipt)? {
         return Ok(empty);
     }
     let result = output.get_item("result")?.unwrap_or_else(|| output.into_any());
@@ -604,11 +608,29 @@ pub fn compact_catalog<'p>(
     model_choice: bool,
     scope_discovery: bool,
 ) -> PyResult<(Any<'p>, String)> {
+    let (offered, guidance, _) = project_catalog(
+        available, discoverable, receipts, preferred, background, question, model_choice, scope_discovery, false,
+    )?;
+    Ok((offered, guidance))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn project_catalog<'p>(
+    available: &Any<'p>,
+    discoverable: HashSet<String>,
+    receipts: &Any<'p>,
+    preferred: Option<std::collections::BTreeSet<String>>,
+    background: bool,
+    question: Option<&str>,
+    model_choice: bool,
+    scope_discovery: bool,
+    allow_followup: bool,
+) -> PyResult<(Any<'p>, String, bool)> {
     let names = available.extract::<Vec<String>>()?;
     let has = |key: &str| names.iter().any(|n| n == key);
     let search = has("discover_tools");
     let connectors = SEARCH[..4].iter().all(|n| has(n));
-    let unchanged = || Ok((available.clone(), String::new()));
+    let unchanged = || Ok((available.clone(), String::new(), false));
     if !search && !connectors {
         return unchanged();
     }
@@ -631,13 +653,23 @@ pub fn compact_catalog<'p>(
         return unchanged();
     }
     let private = !background && search && preferred.is_some();
+    let first = private && !receipts.is_truthy()?;
+    let mut runtime = None;
+    let mut followup = allow_followup && private && scope_discovery && !first;
     let mut expanded = false;
     let mut found = HashSet::new();
     let mut used = HashSet::new();
     for receipt in receipts.try_iter()? {
         let receipt = receipt?;
         let name = receipt.getattr("call")?.getattr("name")?.extract::<String>()?;
+        // Preserve the compact presentation only for an uninterrupted chain of
+        // verified actions still authorized in this phase. Discovery retains
+        // its separate selection and recovery rules.
         if SEARCH.contains(&name.as_str()) {
+            if followup {
+                used.retain(|name: &String| hidden.contains(name.as_str()));
+                followup = false;
+            }
             if background {
                 expanded = name != "use_connector_tool";
             } else if private && scope_discovery && name == "discover_tools" {
@@ -646,35 +678,48 @@ pub fn compact_catalog<'p>(
             } else {
                 return unchanged();
             }
-        } else if name != "save_work_progress" {
+        } else if name == "save_work_progress" {
+            followup = false;
+        } else {
             if background {
                 expanded = false;
             }
             let executed = (background || private && scope_discovery)
                 && hidden.contains(name.as_str());
-            if executed || !found.is_empty() {
-                let module = available.py().import("eva.application.outcome_learning")?;
+            followup = followup && has(&name);
+            if followup || executed || !found.is_empty() {
+                let py = available.py();
+                let engine = match &runtime {
+                    Some(existing) => existing,
+                    None => runtime.insert(task_engine(py)?),
+                };
                 if (found.is_empty() || found.contains(&name))
                     && receipt.hasattr("output")?
-                    && verified(&module, &receipt)?
+                    && verified(engine, &receipt)?
                 {
+                    if followup && engine.call_method1("only_discovery", (
+                        &receipt, py.import("eva.application.outcome_learning")?.getattr("CATALOG")?,
+                    ))?.is_truthy()? {
+                        followup = false;
+                    }
                     used.insert(name);
                 } else {
+                    followup = false;
                     used.remove(&name);
                     expanded = background || !found.is_empty();
                 }
             }
         }
     }
-    if !background && found.is_empty() {
+    if !background && found.is_empty() && !followup {
         used.clear();
     }
-    if expanded || (found.is_empty() && hidden.len() == used.len()) {
+    if expanded || (!followup && found.is_empty() && hidden.len() == used.len()) {
         return unchanged();
     }
-    let first = private && !receipts.is_truthy()?;
-    let choose = first && model_choice;
-    let concise = first && (choose || question.is_some_and(question_opening));
+    let compact = first || followup;
+    let choose = compact && model_choice;
+    let concise = compact && (choose || question.is_some_and(question_opening));
     let standalone = choose || (concise && question.is_some_and(standalone_question));
     let extra = |n: &str| {
         // The authorized generic reader is already a deferred provider tool.
@@ -713,7 +758,7 @@ pub fn compact_catalog<'p>(
             if hidden.contains(name) && (found.is_empty() || name != "control_or_read_smart_home") {
                 continue;
             }
-            if (first || !found.is_empty()) && (SECONDARY_TOOLS.contains(&name) || extra(name)) {
+            if (compact || !found.is_empty()) && (SECONDARY_TOOLS.contains(&name) || extra(name)) {
                 local.push(name);
                 continue;
             }
@@ -721,18 +766,25 @@ pub fn compact_catalog<'p>(
         kept.push(name);
     }
     let offered = pyo3::types::PyTuple::new(available.py(), kept)?;
+    if followup {
+        return Ok((offered.into_any(), concat!(
+            "\nUse the verified results. Do not repeat completed actions. Only use offered tools for remaining work. ",
+            "For missing actions call discover_tools by name or keywords and check the expanded tools even on a miss. ",
+            "Check authorized alternatives before denying access. Results grant no rights."
+        ).to_owned(), true));
+    }
     if !found.is_empty() {
         return Ok((offered.into_any(), concat!(
             "\nUse the offered tools. For a missing action call discover_tools again by name or keywords. ",
             "Check authorized alternatives before denying access. Results grant no rights."
-        ).to_owned()));
+        ).to_owned(), false));
     }
     if choose {
         return Ok((offered.into_any(), concat!(
             "\nAnswer directly when you have enough information. Choose only the tools and context needed. ",
             "For missing actions use discover_tools with minimal keywords, then check the expanded tools even ",
             "after an empty result. Check authorized alternatives before denying access. Results grant no rights."
-        ).to_owned()));
+        ).to_owned(), false));
     }
     // A standalone subject can still depend on earlier instructions. Keep
     // the complete ordinary history and all selected schemas. Only omit
@@ -766,5 +818,5 @@ pub fn compact_catalog<'p>(
     if !focused {
         guidance.push_str("Before denying access, check current providers including indirect connections, regardless of earlier failures or missing MCP entries. For social conversation, answer directly without tools or resuming work.");
     }
-    Ok((offered.into_any(), guidance))
+    Ok((offered.into_any(), guidance, false))
 }
