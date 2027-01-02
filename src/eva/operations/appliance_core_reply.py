@@ -19,7 +19,7 @@ class PublicFact(str):
 
 
 class PrivateTask(str):
-    """Core has resolved a named owner task without invoking a tool or model."""
+    """Private, read-only status or neutral notice that the lookup failed."""
 
 
 def spoken_result(text: str, provider: object) -> str:

@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: Toets één gesprek over meerdere beurten. Verbind een eerder idee aan passend initiatief, controleer beweringen over uitvoering en herstel een tijdelijke fout vóór aflevering. Meet ingrijpen, hoorbare reactie en verbruik tot het resultaat.
+Volgende stap: Volg een eerdere opdracht van idee tot terugmelding. Vraag na stilte op de wand naar het resultaat en vervolg via tekst. Controleer spreker, actuele bron, herstel bij uitval en één uitvoering. Meet menselijke hulp, hoorbare snelheid en werkelijk tokengebruik.
 
 ## Voortgang
 
@@ -24,7 +24,7 @@ Volgende stap: Toets één gesprek over meerdere beurten. Verbind een eerder ide
 1. Karakter en initiatief · Werk met de juiste herinneringen iets bruikbaars uit. Controleer uitstel, correctie, wissen en timing per persoon (E1.6–E1.12).
 2. Zelfstandig werk · Herstel de opdracht, controleer het effect bij de bron en lever één keer. Toon later hergebruik aan (E1.14, E4.15, E4.16, E4.19).
 3. Gesprek en spraak · Deel beslissingen over scherm, stem en taken. Meet na rust, tijdens onderbreking en bij een andere spreker (C3.4–C3.6, C4.1, E4.11).
-4. Gezamenlijke release · Vergelijk dezelfde en anders geformuleerde invoer. Controleer verwijderde routes, menselijke hulp, tijd en werkelijk tokengebruik op de geïnstalleerde versie.
+4. Gezamenlijke release · Kies per subsysteem tussen aanpassen en opnieuw bouwen. Ontwerp de vervanging samen, werk parallel en verwijder de oude routes. Test en installeer als geheel. Vergelijk behouden functies, verdwenen complexiteit, menselijke hulp, snelheid en werkelijk tokengebruik op dezelfde invoer en varianten.
 5. Praktijk · Zeven dagen gezinsgebruik op één stabiele versie, daarna het oordeel van de eigenaar over nut, initiatief en herkenbaarheid (F2.1, F2.2).
 
 ## Open taken

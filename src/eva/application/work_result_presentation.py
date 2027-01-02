@@ -2,6 +2,9 @@
 
 import json
 
+UNCONFIRMED_WORK = "Ik kan nu niet controleren of het gelukt is. Ik voer niets opnieuw uit."
+
+
 def readable_work_result(output: str) -> str:
     """Render the known tool-free output shape without hiding unknown fields."""
     try:

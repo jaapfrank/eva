@@ -11,6 +11,11 @@ from eva.application import holostage
 from eva.operations import sherpa_speaker_bridge as sherpa, wall_task_audio as wall
 
 
+@pytest.fixture(autouse=True)
+def isolate_speaker_clock(monkeypatch):
+    monkeypatch.setattr(wall, "_speaker_requested_at", None)
+
+
 def test_standby_starts_both_local_loaders_once_before_the_worker_lookup(monkeypatch, tmp_path):
     from eva.operations.voice_core_session import prepare_standby
 
@@ -63,6 +68,31 @@ def test_idle_tap_reuses_the_dutch_model_and_only_refreshes_speaker_loading(monk
     assert wall.warm(service)
     assert wall._model is model and wall._last_use == 71.5
     assert jobs == [(wall._prepare_speaker, (service,))]
+
+
+def test_silent_open_does_not_postpone_speaker_preparation(monkeypatch, tmp_path):
+    (tmp_path / "conf").mkdir()
+    jobs = []
+    now = 0.0
+    service = object()
+    monkeypatch.setattr(wall, "_model_path", lambda _: tmp_path)
+    monkeypatch.setattr(wall, "_model", None)
+    monkeypatch.setattr(wall, "_loading", None)
+    monkeypatch.setattr(wall, "_last_use", now)
+    monkeypatch.setattr(wall, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(wall, "threading", SimpleNamespace(Thread=lambda **kw: SimpleNamespace(
+        start=lambda: jobs.append(kw["target"]))))
+    assert wall.warm(service)
+    assert jobs == [wall._load, wall._prepare_speaker]
+    wall._model, wall._loading = (tmp_path, object()), None
+
+    # A connection without a speaker sample only touches the Dutch model.
+    now = 40.0
+    assert wall.warm(service) and wall._last_use == now
+    assert len(jobs) == 2
+    now = 69.5
+    assert wall.warm(service) and wall.warm(service)
+    assert jobs == [wall._load, wall._prepare_speaker, wall._prepare_speaker]
 
 
 def test_wall_idle_releases_model_outside_lock(monkeypatch, tmp_path):

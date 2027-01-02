@@ -23,6 +23,7 @@ _first_decoder: Any = None
 _loading: Path | None = None
 _failed: Path | None = None
 _last_use = 0.0
+_speaker_requested_at: float | None = None
 
 
 def _model_path(service) -> Path:
@@ -100,7 +101,7 @@ def _load(path: Path) -> None:
 
 def warm(service) -> bool:
     """Start or reuse an installed Dutch model. Never download or block the call."""
-    global _loading, _last_use
+    global _loading, _last_use, _speaker_requested_at
     try:
         path = _model_path(service)
     except (AttributeError, OSError, TypeError):
@@ -109,9 +110,10 @@ def warm(service) -> bool:
         if _model:
             if _model[0] != path:
                 return False
-            now = time.monotonic()
-            elapsed, _last_use = now - _last_use, now
-            if elapsed < 55:
+            _last_use = time.monotonic()
+            # A silent tap renews Vosk, but does not touch the speaker
+            # models. Only a scheduled preparation starts their cooldown.
+            if _speaker_requested_at is not None and _last_use - _speaker_requested_at < 55:
                 return True
         else:
             if _loading is not None:
@@ -127,8 +129,9 @@ def warm(service) -> bool:
         # The speaker models retire independently after a minute.
         try:
             threading.Thread(target=_prepare_speaker, args=(service,), daemon=True, name="eva-wall-speaker").start()
+            _speaker_requested_at = time.monotonic()
         except RuntimeError:
-            pass  # The normal speaker check can still load its own models.
+            _speaker_requested_at = None  # The next tap can try again.
         return True
 
 

@@ -414,6 +414,7 @@ def prepare_voice_turn(service, payload: Mapping[str, Any]) -> dict[str, Any]:
 
 def read_spoken_task(service, prompt: str) -> str | None:
     """One read-only owner lookup for both local and provider transcripts."""
+    from eva.application.work_result_presentation import UNCONFIRMED_WORK
     from eva.operations.appliance_core_reply import PrivateTask
     from eva.operations.appliance_maintenance_status import local_work_read
 
@@ -421,8 +422,12 @@ def read_spoken_task(service, prompt: str) -> str | None:
         service.core_base_url, service._secrets_dir() / "dashboard-token",
         "POST", "/internal/v1/dashboard/work/spoken", payload={"text": prompt}, limit=32768,
     )
-    text = result.get("text") if result else None
-    return PrivateTask(text) if isinstance(text, str) and text.strip() else None
+    # Only an explicit miss permits ordinary conversation. A timeout or broken
+    # response cannot establish whether the task exists or what it did.
+    if result == {"text": None}:
+        return None
+    text = result["text"] if result and set(result) == {"text"} else None
+    return PrivateTask(text if isinstance(text, str) and text.strip() else UNCONFIRMED_WORK)
 
 
 def _spoken_task(service, payload):

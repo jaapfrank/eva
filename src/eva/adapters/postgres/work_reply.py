@@ -65,8 +65,8 @@ class _ReplyRoute:
             raise ValueError("the private Telegram route changed")
 
 
-def replied_work(service, turn):
-    """At most two matches. A collision is ambiguity, never a recency tie-break."""
+def replied_work(service, turn, *, status=False):
+    """A collision is ambiguity, never a recency tie-break."""
     if (turn.reply_context is None or turn.audience.kind != "private_person"
             or not turn.conversation_id.startswith("telegram:")):
         return ()
@@ -74,13 +74,13 @@ def replied_work(service, turn):
     original = _original_message(service, turn)
     if original is None:
         return ()
-    return _source_work(service, turn, original)
+    return _source_work(service, turn, original, status=status)
 
 
 def preceding_work(service, turn):
     """Only the immediately preceding private question can bind an unquoted follow-up."""
     if turn.reply_context is not None:
-        return replied_work(service, turn)
+        return replied_work(service, turn, status=True)
     service.validate_authority(turn)
     scope = service.conversation_scope
     timeline = PostgresOperationalTimeline(service.store.engine, scope)
@@ -120,7 +120,38 @@ def preceding_work(service, turn):
         ).limit(1))
         if intervening:
             return ()
-    return _source_work(service, turn, rows[0][0])
+    return _source_work(service, turn, rows[0][0], status=True)
+
+
+def _current_attempts(rows, turn):
+    """Collapse proven retries only for status reads, never for stop or other commands."""
+    from eva.contracts.delegated_digital_work import DelegatedDigitalWorkSpec
+
+    if len(rows) >= 9:
+        return ()
+    attempts = {}
+    requested_at = datetime.fromisoformat(turn.occurred_at)
+    if any(type(work.spec) is not DelegatedDigitalWorkSpec or work.updated_at > requested_at for work in rows):
+        return ()
+    for work in sorted(rows, key=lambda row: row.spec.generation):
+        spec = work.spec
+        # Admission binds a resume to one immutable execution. Count only its
+        # current attempt, never merge siblings from a multi-part request.
+        prior = attempts.get(spec.execution_id)
+        if prior is not None and (
+                spec.generation != prior.spec.generation + 1
+                or spec.parent_task_id != prior.spec.work_id
+                or spec.source != prior.spec.source
+                or spec.source_ingress_sha256 != prior.spec.source_ingress_sha256
+                or spec.task != prior.spec.task
+                # An expired queued attempt can be superseded without a
+                # state change. A started call may still have had an effect.
+                or not (prior.state in {"failed", "ambiguous", "needs_help", "stopped"}
+                        or (prior.state == "admitted"
+                            and work.created_at > datetime.fromisoformat(prior.spec.deadline)))):
+            return ()
+        attempts[spec.execution_id] = work
+    return tuple(attempts.values())
 
 
 def named_owner_work(service, turn, topic: str, channels: tuple[str, ...]):
@@ -131,30 +162,27 @@ def named_owner_work(service, turn, topic: str, channels: tuple[str, ...]):
     """
     from eva.adapters.postgres.work_source_retention import retained_source_guard
     from eva.application.direct_contact import routing_text
-    from eva.contracts.delegated_digital_work import DelegatedDigitalWorkSpec
 
     service.validate_authority(turn)
     now = service.now()
     rows = service.store.list_owned(**service._owner, query=topic, limit=9, retained_at=now)
-    if len(rows) >= 9:
-        return None
     pattern = re.compile(r"(?<!\w)" + re.escape(topic) + r"(?!\w)", re.IGNORECASE)
     selected = None
-    for work in rows:
+    for work in _current_attempts(rows, turn):
         spec = work.spec
-        if type(spec) is not DelegatedDigitalWorkSpec or work.updated_at > datetime.fromisoformat(turn.occurred_at):
-            return None
         source = spec.source
         same_owner = source.principal_id == turn.principal_id
         private_bridge = source.conversation_id.startswith("telegram:") and source.principal_id == source.conversation_id
         if source.conversation_id not in channels or not (same_owner or private_bridge):
             return None
+        if not pattern.search(spec.task):
+            continue
         with retained_source_guard(service, spec, compacted_result=True) as original:
             if original is None:
                 # A verified compacted ingress grants no right to restore
                 # its words. Only a named retained result may be consulted.
                 if (work.state not in {"verified", "succeeded"} or not work.result
-                        or not pattern.search(work.title) or not pattern.search(spec.task)):
+                        or not pattern.search(work.title)):
                     return None
             else:
                 if original.project_id is not None or original.observation_binding is not None:
@@ -168,7 +196,7 @@ def named_owner_work(service, turn, topic: str, channels: tuple[str, ...]):
     return selected
 
 
-def _source_work(service, turn, original):
+def _source_work(service, turn, original, *, status):
     origin = replace(turn, message_id=original, reply_context=None, reply_context_sha256=None)
     keys = ("tenant_id", "installation_id", "principal_id", "conversation_id", "message_id")
     legacy_id = "work:eva-chat:" + str(uuid5(NAMESPACE_URL, service.command_key(origin)))
@@ -192,7 +220,9 @@ def _source_work(service, turn, original):
             runs.c.created_at <= now,
             sa.or_(runs.c.work_id == legacy_id, runs.c.work_id.in_(private_return),
                    sa.and_(*(source[key].astext == getattr(origin, key) for key in keys))),
-        ).limit(2)).all()
+        ).limit(9 if status else 2)).all()
+        if status and len(matches) >= 9:
+            return ()
         found = []
         for work_id in matches:
             work = store.load_delivery_work(connection, work_id)
@@ -219,4 +249,6 @@ def _source_work(service, turn, original):
                 return ()  # Never break a conflicting source identity tie by recency.
             found.append(completed[0][0])
     service.validate_authority(turn)
+    if status and len(found) > 1:
+        return _current_attempts(found, turn)
     return tuple(found)
