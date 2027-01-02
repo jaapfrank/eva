@@ -208,6 +208,8 @@ def test_unverified_visitor_only_gets_current_room_measurements(monkeypatch):
     provider = SmartHomeFastActions(ha)
     fetch = Mock(return_value=[row])
     monkeypatch.setattr(provider, "_fetch_states", fetch)
+    assert ask(turn.text) is None  # The old ID conflicts with the current name.
+    row["attributes"].pop("friendly_name")
     assert ask(turn.text) == "Daar is het nu 20 graden."
     row["state"] = "unavailable"
     assert ask(turn.text) is None

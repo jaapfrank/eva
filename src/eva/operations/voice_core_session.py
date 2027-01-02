@@ -201,6 +201,15 @@ class _TaskReference(NamedTuple):
     delivered: bool = False
 
 
+class _RoomReference(NamedTuple):
+    subject: tuple[str, bool]
+    speaker: str
+    source: str
+    until: float
+    depth: int = 1
+    delivered: bool = False
+
+
 class CoreTurns:
     """Transport bookkeeping lives only on the lease. Never keep a second transcript."""
 
@@ -222,6 +231,7 @@ class CoreTurns:
         self.private_task = False
         self.task_match: tuple[str, str, float] | None = None
         self.task_ref: _TaskReference | None = None
+        self.room_ref: _RoomReference | None = None
         self.public_fact = False
         self.render_scope: tuple[str, ...] = ()
         self.reader_voice: _ReaderVoice | None = None
@@ -237,10 +247,16 @@ class CoreTurns:
             if not self.seen.preview(turn_id, self.server_audio, time.monotonic()):
                 raise InactiveTurn()
 
-    def admit(self, turn_id: str, *, words: str = "") -> None:
+    def admit(self, turn_id: str, *, words: str = "", played_turn_id: object = None) -> None:
         with self.lock:
             previous = self.task_ref
+            room = self.room_ref
             self._admit_locked(turn_id)
+            # The browser can confirm only the last drained PCM turn. It
+            # never supplies the subject, value, identity or source authority.
+            if (room and room.delivered and room.depth <= 6 and room.source == played_turn_id
+                    and time.monotonic() < room.until and native_text().room_read_request(words)):
+                self.room_ref = room._replace(delivered=False)
             if (previous and previous.delivered and time.monotonic() < previous.until
                     and native_text().previous_task_status(words)):
                 # Only this final input may consume the opaque reference.
@@ -255,6 +271,7 @@ class CoreTurns:
         self.reader_identity = None
         self.task_match = None
         self.task_ref = None
+        self.room_ref = None
         self.private_task = False
 
 
@@ -524,7 +541,7 @@ def submit_voice_turn(service, payload: Mapping[str, Any]) -> dict[str, Any]:
     if payload.get("task_audio") is True:
         return _spoken_task(service, payload)
     call, turns, turn_id, words = _validated_input(service, payload)
-    turns.admit(turn_id, words=words)
+    turns.admit(turn_id, words=words, played_turn_id=payload.get("played_turn_id"))
     if turns.server_audio and payload.get("stream_audio") is True:
         from eva.operations.display_stream import prepare
         prepare(service, call, turns, turn_id, words=words)
@@ -543,7 +560,8 @@ def submit_voice_turn(service, payload: Mapping[str, Any]) -> dict[str, Any]:
             if turns.current != turn_id:
                 raise InactiveTurn()
             prior, turns.last_public = turns.last_public, None
-        if turns.server_audio and not getattr(call, "show_on_wall", False):
+        if (turns.server_audio and not getattr(call, "show_on_wall", False)
+                and not native_text().room_read_request(text)):
             try:
                 today = datetime.now(ZoneInfo(turns.zone or "Europe/Amsterdam")).date()
                 text, topic = wall_followup(text, prior[0] if prior and time.monotonic() < prior[1] else None, today)
@@ -556,6 +574,9 @@ def submit_voice_turn(service, payload: Mapping[str, Any]) -> dict[str, Any]:
             from eva.operations.appliance_core_reply import PrivateTask, PublicFact
             from eva.operations.voice_speaker_routing import InconclusiveVoice
             authorize(turns, turn_id, reply)
+            with turns.lock:
+                if turns.room_ref and turns.room_ref.source == turn_id:
+                    return {"turn_id": turn_id, "text": str(reply), "room_reading": True}
             if isinstance(reply, InconclusiveVoice) and prior:
                 # Restore only the public request, never text, a result or identity.
                 with turns.lock:
@@ -585,6 +606,8 @@ def submit_voice_turn(service, payload: Mapping[str, Any]) -> dict[str, Any]:
         with turns.lock:
             if turns.current == turn_id:
                 turns.task_ref = None
+                if turns.room_ref and turns.room_ref.source != turn_id:
+                    turns.room_ref = None
 
 
 def _reader_delivery() -> str:
@@ -738,6 +761,7 @@ def negotiate_voice(service, payload: Mapping[str, Any]) -> tuple[bool, dict[str
                 turns.render_scope = (fixed.resolved_model, fixed.voice, fixed.language,
                                       str(payload.get("client_id") or "")[:128], _reader_delivery())
                 response["display_audio"] = True
+                response["room_read_pattern"] = native_text().room_read_pattern()
                 if payload.get("display_pcm") is True:
                     turns.server_pcm = True
                     response["display_pcm"] = True

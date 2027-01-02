@@ -299,6 +299,44 @@ def test_named_result_uses_the_assigned_subject_and_same_execution_only(monkeypa
     assert find("plattegrond") is None
 
 
+def test_dashboard_room_followup_cannot_jump_hidden_or_tied_events(delegated_engine):
+    from eva.adapters.local_tokenizer import native_text
+
+    _, service, journal, _, message, _ = _private_work_fixture(delegated_engine, "dashboard-room")
+
+    def question(second, words="En de luchtvochtigheid?", *, guest=False):
+        source = message(second, words)
+        principal = "guest-room-visitor" if guest else source.principal_id
+        return ConversationTurn.private(source.tenant_id, source.installation_id, principal,
+            f"dashboard:{service.principal_binding_id}", f"dashboard:{second}", words, source.occurred_at)
+
+    def read(second, area="woonkamer"):
+        turn = question(second, f"Hoe warm is het in de {area}?")
+        journal.admit(turn)
+        journal.commit_reply(turn, GroundedReply(turn.conversation_id, turn.message_id,
+            "Daar is het nu 19 graden.", (), turn.occurred_at, "core:room-measurement"))
+        return turn
+
+    def subject(turn):
+        recent = journal.recent(turn, exclude_message_id=turn.message_id)
+        return native_text().room_reference(turn, recent, turn.text)
+
+    read(1)
+    assert subject(question(2)) == ("woonkamer", True)
+    hidden = read(3, "keuken")
+    journal.erase_message_content(principal_id=hidden.principal_id, message_id=hidden.message_id,
+                                  operation_sha256="b" * 64, erased_at=NOW + timedelta(seconds=4))
+    assert subject(question(5)) is None
+    read(6)
+    journal.admit(question(7, "Hoi", guest=True))
+    assert subject(question(8)) is None
+    latest = read(9)
+    journal.admit(replace(question(10, "Hoi"), occurred_at=latest.occurred_at))
+    assert subject(question(11)) is None
+    read(12, "keuken")
+    assert subject(question(13)) == ("keuken", True)
+
+
 def test_dashboard_followup_reads_only_the_immediately_preceding_pair(delegated_engine):
     from sqlalchemy import event
 

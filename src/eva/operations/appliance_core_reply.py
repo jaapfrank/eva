@@ -22,7 +22,13 @@ class PrivateTask(str):
     """Private, read-only status or neutral notice that the lookup failed."""
 
 
+class RoomReading(str):
+    """Source-checked room response, always subject to private playback checks."""
+
+
 def spoken_result(text: str, provider: object) -> str:
+    if provider in ("core:room-measurement", "core:room-unavailable"):
+        return RoomReading(text)
     if provider == "core:private-task":
         return PrivateTask(text)
     return PublicFact(text) if provider == "core:public-computation" else text

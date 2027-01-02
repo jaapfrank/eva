@@ -5,7 +5,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 import hashlib
 import re
 from typing import Any, TypeGuard
@@ -576,10 +576,42 @@ class PostgresConversationJournal(PostgresScopedRole):
         hits = scoped(sa.select(newest), newest.c).limit(count).cte("recent_hits")
         complete = sa.select(sa.func.count()).select_from(hits).scalar_subquery() == count
         full = scoped(base.where(events.event_type.in_(kinds)), events)
-        return sa.union_all(
+        history = sa.union_all(
             sa.select(hits).where(complete),
             full.limit(sa.case((complete, 0), else_=count)),
         ).order_by(sa.desc("occurred_at"), sa.desc("thread_id"), sa.desc("sequence"))
+        if not turn.conversation_id.startswith("dashboard:"):
+            return history
+        from eva.adapters.local_tokenizer import native_text
+        from eva.application.direct_contact import routing_text
+
+        words = routing_text(turn.text)
+        route = native_text()
+        if not route.room_read_request(words) or route.room_read_subject(words, None):
+            return history
+
+        # A visible pair can be older than a hidden interruption. Return only
+        # its time boundary, in the same snapshot as the ordinary projection.
+        now = datetime.fromisoformat(turn.occurred_at)
+        data = events.payload["data"]
+        breaks = base.with_only_columns(events.occurred_at).where(
+            events.event_type.in_(kinds), events.occurred_at >= now - timedelta(minutes=5),
+            data["conversation_id"].astext == turn.conversation_id,
+            events.thread_id != f"conversation:{turn.message_id}",
+        ).group_by(events.occurred_at).having(sa.or_(
+            events.occurred_at >= now,
+            sa.func.min(events.thread_id) != sa.func.max(events.thread_id),
+            sa.func.bool_or(sa.or_(
+                data["principal_id"].astext.is_distinct_from(turn.principal_id),
+                data["project_id"].astext.is_distinct_from(turn.project_id),
+                data.has_key("content_compaction"), data.has_key("content_erasure"),
+                data["response_mode"].astext == "silent",
+                sa.func.coalesce(data["text"].astext, "") == "",
+            )),
+        )).order_by(events.occurred_at.desc()).limit(1).scalar_subquery()
+        visible = history.subquery()
+        return sa.select(visible, breaks.label("room_after")).order_by(
+            visible.c.occurred_at.desc(), visible.c.thread_id.desc(), visible.c.sequence.desc())
 
     def erase_message_content(
         self,

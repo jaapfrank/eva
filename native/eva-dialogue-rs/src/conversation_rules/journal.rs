@@ -223,7 +223,7 @@ fn digest_id(s: &str) -> bool {
 
 // Only mark a committed, same-owner dashboard exchange. Speaker labels may
 // break continuity, never establish it. Typed input has no speaker label.
-fn private_status_pair(
+fn private_pair(
     turn: &Obj<'_>, ingress: &Obj<'_>, reply: &Obj<'_>, bind_topic: bool,
 ) -> PyResult<bool> {
     if !turn.getattr("conversation_id")?.extract::<&str>()?.starts_with("dashboard:")
@@ -334,7 +334,7 @@ pub(super) fn conversation_previous_task(turn: &Obj<'_>, rows: &Obj<'_>) -> PyRe
     if get(&data, "provider")?.ne("core:private-task")?
         || data.contains("content_erasure")? || data.contains("content_compaction")?
         || !string(&get(&data, "text")?)?
-        || !private_status_pair(turn, &ingress, &data, true)? {
+        || !private_pair(turn, &ingress, &data, true)? {
         return Ok(None);
     }
     let message = get(&data, "message_id")?;
@@ -443,12 +443,26 @@ pub(super) fn conversation_recent<'p>(
         kw.set_item("occurred_at", &at)?;
         if reply {
             match get(&d, "provider")?.extract::<&str>() {
-                Ok("core:room-measurement" | "core:public-computation" | "eva:direct-command") => {
+                Ok("core:room-measurement" | "core:room-unavailable") => {
+                    kw.set_item("local_answer", true)?;
+                    if !audience.is_none() && i + 1 < rows.len()?
+                        && at.le(turn.getattr("occurred_at")?)? {
+                        let ingress = rows.get_item(i + 1)?;
+                        let uninterrupted = match row.getattr_opt("room_after")? {
+                            Some(boundary) if !boundary.is_none() => ingress.getattr("occurred_at")?.gt(boundary)?,
+                            _ => true,
+                        };
+                        if uninterrupted && private_pair(turn, &ingress, &d, true)? {
+                            kw.set_item("room_measurement", true)?;
+                        }
+                    }
+                }
+                Ok("core:public-computation" | "eva:direct-command") => {
                     kw.set_item("local_answer", true)?;
                 }
                 Ok("core:private-task") if !audience.is_none() && i + 1 < rows.len()?
                     && at.le(turn.getattr("occurred_at")?)?
-                    && private_status_pair(turn, &rows.get_item(i + 1)?, &d, false)? => {
+                    && private_pair(turn, &rows.get_item(i + 1)?, &d, false)? => {
                     kw.set_item("private_task_status", true)?;
                 }
                 _ => (),

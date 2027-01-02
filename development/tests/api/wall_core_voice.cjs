@@ -10,7 +10,7 @@ function fixture(answer='Gelukt.',hold=false,opts={}) {
   const acks=[], scripts=[], gate={}, card=opts.card;
   const ui=[], jobs=[], players=[], streams=[], peers=[];
   const captures=[], fragments=[], warmups=[], preview=opts.preview, hint=opts.hint;
-  const chunks=[], task=opts.task;
+  const chunks=[], task=opts.task, roomReading=opts.roomReading;
   const stream=()=>({getAudioTracks:()=>[{kind:'audio'}]});
   const node=()=>({connect(){},disconnect(){},stop(){},start(){}});
   class AudioContext {
@@ -40,12 +40,12 @@ function fixture(answer='Gelukt.',hold=false,opts={}) {
   let contexts=0;
   const window=opts.native?{EvaDisplayNative:{}}:{};
   if (opts.early) window.MediaSource={isTypeSupported:()=>true};
-  if (task) {
+  if (task || roomReading) {
     const element={};
     window.document={getElementById:()=>element};
     window.evaNativeMic={speaker:()=>({
       gate(){},
-      pcm:()=>({append(){players.push('pcm');},drain:async()=>true,disconnect(){}})
+      pcm:()=>({append(){players.push('pcm');},drain:async()=>opts.played!==false,disconnect(){}})
     })};
   }
   if (opts.document) {
@@ -96,7 +96,7 @@ function fixture(answer='Gelukt.',hold=false,opts={}) {
       if (req.speech_for) {
         assert.equal(req.transcript,undefined);
         scripts.push(req.text);
-        if (task) {
+        if (task || roomReading) {
           const packet={turn_id:req.speech_for,pcm24:'AQI='};
           const lines=[packet,{turn_id:req.speech_for,done:true}].map(m=>JSON.stringify(m)+'\n');
           return new Response(lines.join(''),{headers:{'content-type':'application/x-ndjson'}});
@@ -105,13 +105,13 @@ function fixture(answer='Gelukt.',hold=false,opts={}) {
       }
       jobs.push(req);
       const text=await (Array.isArray(answer)?answer[jobs.length-1]:answer);
-      return {ok:text!==null,json:async()=>({turn_id:req.turn_id,text,screen_text:card,task_audio:!!task && (jobs.length===1 || req.task_audio===true)})};
+      return {ok:text!==null,json:async()=>({turn_id:req.turn_id,text,screen_text:card,room_reading:roomReading,task_audio:!!task && (jobs.length===1 || req.task_audio===true)})};
     }});
   window.evaNegotiateWebrtcOffer=async(_,cfg)=>opts.stall&&cfg.tail?new Promise(()=>{}):{ok:true,data:{session_id:'reader',media:'render'}};
   window.evaStopRealtimeSession=()=>{};
   const pc={ontrack:e=>streams.push(e.streams[0]),addEventListener(){}};
   const dc={readyState:'open',send:raw=>acks.push(JSON.parse(raw)),addEventListener(){},onmessage:m=>ui.push(JSON.parse(m.data))};
-  window.evaBindCoreVoice(pc,dc,{protocol:'codex_v3',media:'input',session_id:'mic',turn_token:'opaque',task_audio:!!opts.firstTask,task_status_pattern:opts.statusPattern,direct_dialogue:!!opts.direct,display_audio:!!opts.offload,display_pcm:!!opts.pcm,stream_preview:!!opts.early,prepare_voice:!!preview,prepare_audio:!!hint},null,()=>task ? task.sample : ({pcm:'synthetic-pcm',quiet:opts.quiet!==false}));
+  window.evaBindCoreVoice(pc,dc,{protocol:'codex_v3',media:'input',session_id:'mic',turn_token:'opaque',task_audio:!!opts.firstTask,task_status_pattern:opts.statusPattern,room_read_pattern:opts.roomPattern,direct_dialogue:!!opts.direct,display_audio:!!opts.offload,display_pcm:!!opts.pcm,stream_preview:!!opts.early,prepare_voice:!!preview,prepare_audio:!!hint},null,()=>task ? task.sample : ({pcm:'synthetic-pcm',quiet:opts.quiet!==false}));
   const send=m=>dc.onmessage({data:JSON.stringify(m)});
   const raw={}, track={kind:'audio',enabled:true};
   pc.ontrack({streams:[raw],track});
@@ -1002,6 +1002,80 @@ test('a handoff flushes the wall preview once and the final words alone reach Co
   await new Promise(resolve=>setTimeout(resolve,430));
   assert.equal(hints.length,1);
   assert.deepEqual(f.jobs.map(x=>x.transcript),['Bekijk mijn planning voor morgen.']);
+});
+
+test('the negotiated room hint mutes guesses and routes each final once without waiting for delegation',async t=>{
+  const questions=['Hoe warm is het in de woonkamer?', 'Wat is daar nu de temperatuur?',
+    'En de luchtvochtigheid?', 'En in de keuken?', 'Nee, ik bedoel de woonkamer.'];
+  const answers=['20 graden.', '21 graden.', '52 procent.', '46 procent.', '53 procent.'];
+  const hints=[];
+  const f=fixture(answers,false,{direct:true,native:true,offload:true,early:true,pcm:true,roomReading:true,
+    roomPattern:questions.map(q=>q.slice(0,-1)).join('|'),
+    preview:(words,handoff)=>{hints.push([words,handoff]);return null;}});
+  t.after(()=>f.pc.evaCloseCore());
+  for (const [i,transcript] of questions.entries()) {
+    const id='room'+i;
+    const first=transcript.indexOf(' ');
+    f.send({type:'turn.created',turn:{id,role:'user',transcript:transcript.slice(0,first)}});
+    f.send({type:'turn.delta',turn_id:id,delta:transcript.slice(first)});
+    f.send({type:'turn.created',turn:{id:'guess'+i,role:'assistant'}});
+    await tick();
+    assert.equal(f.track.enabled,false);
+    assert.equal(f.jobs.length,i);
+    const done={type:'turn.done',turn:{id,role:'user',transcript}};
+    f.send(done); f.send(done);
+    await tick();
+    assert.equal(f.jobs.length,i+1);
+    assert.equal(f.jobs[i].transcript,transcript);
+    assert.equal(f.jobs[i].turn_id,id);
+    assert.equal(f.jobs[i].played_turn_id,i?'room'+(i-1):undefined);
+    f.send({type:'turn.done',turn:{id:'guess'+i,role:'assistant',transcript:'Verouderd.'}});
+  }
+  assert.deepEqual(hints,questions.map(q=>[q,true]));
+  assert.deepEqual(f.scripts,answers);
+  assert.equal(f.pc.evaDelivery.played_replies,questions.length);
+  assert.equal(f.pc.evaDelivery.handoffs,0);
+  assert.equal(f.track.enabled,false);
+});
+
+for (const mode of ['interrupted','another topic']) test('no room playback confirmation after '+mode,async t=>{
+  const f=fixture('Vers gemeten.',false,{direct:true,native:true,offload:true,early:true,pcm:true,
+    roomReading:true,played:mode!=='interrupted',roomPattern:'en in de keuken',preview:()=>null});
+  t.after(()=>f.pc.evaCloseCore());
+  function say(id,transcript) {
+    const turn={id,role:'user',transcript};
+    f.send({type:'turn.created',turn});
+    f.send({type:'turn.done',turn});
+  }
+  say('one','En in de keuken?');
+  await tick();
+  if (mode==='another topic') {
+    say('other','Hallo Eva.');
+    const turn={role:'assistant',id:'direct',transcript:'Hoi.'};
+    f.send({type:'turn.created',turn});
+    f.send({type:'turn.done',turn});
+  }
+  say('two','En in de keuken?');
+  await tick();
+  assert.deepEqual(f.jobs.map(j=>j.turn_id),['one','two']);
+  assert.equal(f.jobs[1].played_turn_id,undefined);
+});
+
+test('a final room question wins even without a matching fragment, other speech remains direct',async t=>{
+  const f=fixture('Vers gemeten.',false,{direct:true,native:true,offload:true,early:true,
+    roomPattern:'en in de keuken',preview:()=>null});
+  t.after(()=>f.pc.evaCloseCore());
+  const turn={id:'final',role:'user',transcript:'En'};
+  f.send({type:'turn.created',turn});
+  f.send({type:'turn.done',turn:{...turn,transcript:'En in de keuken?'}});
+  await tick();
+  assert.deepEqual(f.jobs.map(x=>x.transcript),['En in de keuken?']);
+  const next={id:'other',role:'user',transcript:'Hoe gaat het?'};
+  f.send({type:'turn.created',turn:next});
+  f.send({type:'turn.done',turn:next});
+  f.send({type:'turn.created',turn:{role:'assistant',id:'direct'}});
+  assert.equal(f.track.enabled,true);
+  assert.equal(f.jobs.length,1);
 });
 
 test('direct speech announced before final user text does not submit a second request',async()=>{

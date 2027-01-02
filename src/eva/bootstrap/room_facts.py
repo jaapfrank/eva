@@ -68,26 +68,43 @@ class RoomMeasurement(str):
     """Keep live home readings out of the public speech cache."""
 
 
+class RoomUnavailable(RoomMeasurement):
+    """The live registry confirmed the area but supplied no unique measurement."""
+
+
 def _ambient(provider: Any, turn: ConversationTurn, question: dict[str, str | None], *,
-             entered: float, followup: bool = False) -> str | None:
+             entered: float, followup: bool, admitted: bool) -> str | None:
     """One current measurement only. Never return names, setpoints, modes or other state."""
     from eva.operations.spoken_facts import _degrees, _fmt
 
     room = question["room"] or ""
     humidity = bool(question["humidity"])
-    measure = getattr(provider._device_context, "room_measurement", None)
-    allow_sensor = ((followup or callable(measure)) and turn.audience.kind == "private_person"
-                    and not turn.conversation_id.startswith("household:guest:")
-                    and provider._principal_in_allowlist(turn) and provider.available_for(turn))
-    if followup and not allow_sensor:
+    from eva.adapters.connectors.home_assistant_context import HomeAssistantDeviceContext
+
+    context = provider._device_context
+    measure = getattr(context, "room_measurement", None)
+    resident = turn.audience.kind == "private_person" and not turn.conversation_id.startswith("household:guest:")
+    allow_sensor = resident and provider._principal_in_allowlist(turn) and provider.available_for(turn)
+    if (followup or (admitted and resident)) and not allow_sensor:
         return None
     if callable(measure):
-        received, value = _room_read("ha_subscribe_entities", entered,
-                                     lambda: measure(room, humidity, allow_sensor=allow_sensor))
+        known = False
+
+        def reading():
+            nonlocal known
+            if admitted and allow_sensor and isinstance(context, HomeAssistantDeviceContext):
+                known, result = context.room_reading(room, humidity, allow_sensor=True)
+                return result
+            return measure(room, humidity, allow_sensor=allow_sensor)
+
+        received, value = _room_read("ha_subscribe_entities", entered, reading)
+        if received and known and value is None:
+            quantity = "luchtvochtigheid" if humidity else "temperatuur"
+            return RoomUnavailable(f"Ik kan de {quantity} in die kamer nu niet betrouwbaar vaststellen.")
         if not received:
             value = _thermostat(provider, room, humidity, entered=entered)
     else:
-        inventory = getattr(provider._device_context, "inventory", None)
+        inventory = getattr(context, "inventory", None)
         value = _thermostat(provider, room, humidity, inventory, entered=entered)
     if value is None:
         return None
@@ -96,7 +113,8 @@ def _ambient(provider: Any, turn: ConversationTurn, question: dict[str, str | No
     return RoomMeasurement(f"Daar is het nu {_degrees(value)}.")
 
 
-def room_answer(runtime: Any, turn: ConversationTurn, words: str, recent=None, plan: ReadPlan | None = None) -> str | None:
+def room_answer(runtime: Any, turn: ConversationTurn, words: str, recent=None,
+                plan: ReadPlan | None = None, admitted: bool = False) -> str | None:
     entered = monotonic()
     if recent is None:
         answer, plan = classify_public(words)
@@ -116,13 +134,12 @@ def room_answer(runtime: Any, turn: ConversationTurn, words: str, recent=None, p
         req, indoor = plan.fact, plan.indoor
         if indoor and recent and native_text().prompt_needs_context(recent):
             return None
-        reference = None
-        if not indoor and (not req or req.kind != "weather"):
-            reference = recent and native_text().room_reference(turn, recent, words)
-            if not reference:
-                return None
+        reference = not indoor and recent and native_text().room_reference(turn, recent, words)
+        if reference:
             room, humidity = reference
             indoor = {"room": room, "humidity": "luchtvochtigheid" if humidity else None}
+        if not indoor and (not req or req.kind != "weather"):
+            return None
         # Same public forecast as public_fact_reply. Never expose a station
         # label, coordinates, raw observations or any tool to a visitor.
         from eva.operations.spoken_facts import _weather
@@ -131,7 +148,7 @@ def room_answer(runtime: Any, turn: ConversationTurn, words: str, recent=None, p
         if station is None:
             return None
         check_cancellation()
-        result = (_ambient(station, turn, indoor, entered=entered, followup=bool(reference)) if indoor
+        result = (_ambient(station, turn, indoor, entered=entered, followup=bool(reference), admitted=admitted) if indoor
                   else _weather(_Station(station), req, now))
         check_cancellation()
         return result

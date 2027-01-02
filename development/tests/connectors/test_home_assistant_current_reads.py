@@ -79,6 +79,22 @@ def test_run_turn_uses_live_reading_before_model_and_checks_stop(home, channel):
     runtime._conversation.respond.assert_not_called()
 
 
+def test_expanded_wall_question_rechecks_authority_before_reading_climate(home, monkeypatch):
+    from eva.adapters.local_tokenizer import native_text
+    from eva.operations.display_speech import screen_prompt
+    from tests.model.test_completed_spoken_knowledge import DEVICE, LABEL
+
+    runtime, provider, context, socket = home
+    socket.delta({"r": ["sensor.t"], "a": {"climate.zone": {"s": "heat", "lc": 101,
+                  "a": {"current_temperature": 21, "unit_of_measurement": "°C"}}}})
+    words = native_text().room_read_explicit("En de temperatuur?", ("atelier", True))
+    owner = turn(screen_prompt(DEVICE + LABEL + words, words))
+    assert room_answer(runtime, owner, words, (), admitted=True) == "Daar is het nu 21 graden."
+    monkeypatch.setattr(provider, "available_for", lambda _: False)
+    monkeypatch.setattr(context, "_read", lambda *a, **k: pytest.fail("withdrawn authority"))
+    assert room_answer(runtime, owner, words, (), admitted=True) is None
+
+
 def test_only_bound_member_gets_a_single_typed_sensor(home):
     runtime, _, context, socket = home
     question = turn()
@@ -92,6 +108,75 @@ def test_only_bound_member_gets_a_single_typed_sensor(home):
     with context._lock:
         context._registries["entities"][0]["area_id"] = "elsewhere"
     assert room_answer(runtime, question, question.text) is None
+
+
+def test_one_fenced_room_read_distinguishes_no_source_from_unknown_or_ambiguous_area(home, monkeypatch):
+    _, _, context, socket = home
+    fenced = Mock(wraps=context._read)
+    monkeypatch.setattr(context, "_read", fenced)
+    assert context.room_reading("werkplek", True, allow_sensor=True) == (True, 51)
+    assert context.room_reading("atelier", True, allow_sensor=False) == (True, None)
+    socket.delta({"r": ["sensor.h"]})
+    assert context.room_reading("atelier", True, allow_sensor=True) == (True, None)
+    assert context.room_reading("tuinkamer", True, allow_sensor=True) == (False, None)
+    with context._lock:
+        context._registries["areas"].append({"area_id": "b", "name": "Bureau", "aliases": ["Werkplek"]})
+    assert context.room_reading("werkplek", False, allow_sensor=True) == (False, None)
+    assert fenced.call_count == 5
+
+
+@pytest.mark.parametrize("index, entity, humidity, quantity", [
+    (0, "sensor.t", False, "Temperature"),
+    (1, "sensor.h", True, "Humidity"),
+])
+def test_generic_sensor_name_cannot_override_equipment_or_outdoor_label(home, index, entity, humidity, quantity):
+    _, _, context, socket = home
+    with context._lock:
+        context._registries["entities"][index].update(name=quantity, original_name=quantity)
+    for location in ("Deursensor", "Oven", "Buitensensor"):
+        socket.delta({"c": {entity: {"+": {"a": {"friendly_name": f"{location} {quantity}"}}}}})
+        assert context.room_reading("atelier", humidity, allow_sensor=True) == (True, None)
+    with context._lock:
+        del context._registries["entities"][index]["name"]
+    socket.delta({"c": {entity: {"-": {"a": ["friendly_name"]}}}})
+    assert context.room_reading("atelier", humidity, allow_sensor=True) == (True, None)
+
+
+def test_generic_measurements_cannot_override_a_conflicting_device_name(home):
+    _, _, context, socket = home
+    with context._lock:
+        context._registries["entities"][0].update(name="Temperature")
+        context._registries["entities"][1].update(name="Humidity", device_id="d")
+        device = context._registries["devices"][0]
+    socket.delta({"c": {"sensor.t": {"+": {"a": {"friendly_name": "Temperature"}}},
+                        "sensor.h": {"+": {"a": {"friendly_name": "Humidity"}}}}})
+    for user_label, default, expected in (
+        ("Oven", "Atelier", (None, None)),
+        ("Buitensensor", "Atelier", (None, None)),
+        ("  ", "Deursensor", (None, None)),
+        (None, "Atelier", (20.5, 51)),
+        ("Atelier", "TH01", (20.5, 51)),
+    ):
+        with context._lock:
+            device.update(name_by_user=user_label, name=default)
+        assert context.room_reading("werkplek", False, allow_sensor=True) == (True, expected[0])
+        assert context.room_reading("werkplek", True, allow_sensor=True) == (True, expected[1])
+
+
+@pytest.mark.parametrize("humidity, expected", [(False, 18), (True, 56)])
+def test_rest_thermostat_does_not_answer_for_both_old_id_and_current_room(humidity, expected):
+    from eva.adapters.local_tokenizer import native_text
+
+    read = native_text().ha_thermostat
+    attrs = {"current_temperature": 18, "current_humidity": 56, "friendly_name": "Keuken"}
+    data = {"areas": [], "entities": [
+        {"entity_id": "climate.woonkamer", "state": "heat", "attributes": attrs},
+    ]}
+    assert read(data, "woonkamer", humidity) is None
+    assert read(data, "keuken", humidity) == expected
+    for label in (None, "", "   ", "Woonkamer", "climate.woonkamer"):
+        attrs["friendly_name"] = label
+        assert read(data, "woonkamer", humidity) == expected
 
 
 def test_prefer_current_thermostat_never_setpoint_or_ambiguous_source(home):
@@ -170,6 +255,64 @@ def test_registered_area_beats_a_thermostat_named_after_another_room(home):
     question = turn("Hoe warm is het in de slaapkamer?")
     assert room_answer(runtime, question, question.text) is None
     assert room_answer(runtime, turn(), turn().text) == "Daar is het nu 18 graden."
+
+
+@pytest.mark.parametrize("question, bound, moved", [
+    ("Hoe warm is het in {}", "Daar is het nu 20,5 graden.", "Daar is het nu 18 graden."),
+    ("Hoe hoog is de luchtvochtigheid in {}", "De luchtvochtigheid is daar nu 51 procent.",
+     "De luchtvochtigheid is daar nu 64 procent."),
+])
+def test_room_switch_prefers_bound_source_and_ignores_old_thermostat_id(home, capsys, question, bound, moved):
+    runtime, _, context, socket = home
+    with context._lock:
+        context._registries["areas"].append({"area_id": "b", "name": "Keuken"})
+
+    def ask(room):
+        request = turn(question.format(room) + "?")
+        return room_answer(runtime, request, request.text)
+
+    socket.delta({"a": {"climate.atelier": {"s": "heat", "lc": 101, "a": {
+        "friendly_name": "Atelier", "current_temperature": 28, "current_humidity": 78}}}})
+    assert ask("het atelier") == bound
+    socket.delta({"c": {"climate.atelier": {"+": {"a": {
+        "friendly_name": "Keuken", "current_temperature": 18, "current_humidity": 64}}}}})
+    assert ask("de keuken") == moved
+    socket.delta({"r": ["sensor.t", "sensor.h"]})
+    assert ask("het atelier") is None
+    with context._lock:
+        context._registries["entities"].append({"entity_id": "climate.atelier", "device_id": "removed"})
+    assert ask("de keuken") is None
+    assert _observations(capsys) == [("ha_subscribe_entities", state) for state in
+                                    ("measured", "measured", "unavailable", "unavailable")]
+
+
+def test_restored_values_need_a_current_update_even_on_a_fresh_socket(home, capsys):
+    runtime, _, _, socket = home
+    socket.delta({"a": {"climate.zone": {"s": "heat", "lc": 102, "a": {
+        "current_temperature": 25, "current_humidity": 40, "restored": True}}},
+        "c": {key: {"+": {"a": {"restored": True}}} for key in ("sensor.t", "sensor.h")}})
+    humidity = turn("Hoe hoog is de luchtvochtigheid in het atelier?")
+    assert room_answer(runtime, turn(), turn().text) is None
+    assert room_answer(runtime, humidity, humidity.text) is None
+    socket.delta({"c": {"sensor.t": {"+": {"s": "17"}, "-": {"a": ["restored"]}},
+                        "sensor.h": {"+": {"s": "60", "a": {"restored": False}}}}})
+    assert room_answer(runtime, turn(), turn().text) == "Daar is het nu 17 graden."
+    assert room_answer(runtime, humidity, humidity.text) == "De luchtvochtigheid is daar nu 60 procent."
+    assert _observations(capsys) == [("ha_subscribe_entities", state) for state in
+                                    ("unavailable", "unavailable", "measured", "measured")]
+
+
+def test_restored_thermostat_never_supplies_current_readings_via_inventory_or_rest():
+    from eva.adapters.local_tokenizer import native_text
+
+    native = native_text()
+    row = {"entity_id": "climate.atelier", "state": "heat", "attributes": {
+        "current_temperature": 21, "current_humidity": 63, "temperature": 23, "restored": True}}
+    inventory = native.ha_inventory([], [], [], [row], "2026-03-15T10:00:00Z")
+    assert inventory["entities"][0]["attributes"] == {"temperature": 23}
+    for data in (inventory, {"areas": [], "entities": [row]}):
+        assert native.ha_thermostat(data, "atelier", False) is None
+        assert native.ha_thermostat(data, "atelier", True) is None
 
 
 def test_climate_temperature_units_match_in_stream_and_rest(home, monkeypatch):
@@ -288,7 +431,8 @@ def test_room_followup_fences_new_measurement_and_never_reuses_previous_value(ho
     at, key = request.occurred_at, "a" * 64
     recent = (
         RecentConversationMessage("Gebruiker", request.text, at, source_turn_sha256=key),
-        RecentConversationMessage("Eva", answer, at, "completed" if label else None, key, local_answer=True),
+        RecentConversationMessage("Eva", answer, at, "completed" if label else None, key,
+                                  local_answer=True, room_measurement=True),
     )
     words = "Wat is daar nu de temperatuur?"
     followup = replace(request, message_id="next", text=label + words, occurred_at="2026-03-15T10:00:02Z")
