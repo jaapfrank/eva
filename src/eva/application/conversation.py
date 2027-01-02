@@ -509,6 +509,8 @@ class ConversationModelResult:
     # Only completed, explicitly marked commentary validated by the adapter.
     # Ordinary text accompanying an action is never implicitly speakable.
     text_phase: Literal["commentary"] | None = None
+    # The opening adapter offered explicit recall in the compact tool catalog.
+    model_selected_memory: bool = False
 
     def __post_init__(self) -> None:
         _native().journal_validate(self, "ConversationModelResult")

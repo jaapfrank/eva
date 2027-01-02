@@ -78,9 +78,7 @@ fn model_preference(
         && (conversation.starts_with("voice:") || conversation.starts_with("dashboard:"));
     // A contact turn can request tools or recall on demand. Keep only explicit
     // bindings here. A guess from the wording must never pin a tool or its policy.
-    if completed.is_none()
-        && !prior.is_truthy()?
-        && plain(turn)?
+    if plain(turn)?
         && (voice.is_none() || private_voice)
         && available.contains("discover_tools")?
         && deferred.is_truthy()?
@@ -95,7 +93,9 @@ fn model_preference(
                 .getattr("DEFERRED_MEMORY_PROJECTION")?)?
         && !relevance::skill_match(history)?
     {
-        if !voice.is_none()
+        // The authorized receipts, not a second interpretation of the original
+        // sentence, determine what remains in scope after the first tool call.
+        if !completed.is_none() || prior.is_truthy()? || !voice.is_none()
             || !(conversation.starts_with("dashboard:")
                 || (conversation.starts_with("telegram:")
                     && !conversation.starts_with("telegram:-")))
@@ -157,7 +157,7 @@ fn model_catalog<'p>(
     model_choice: bool,
     with_followup: bool,
 ) -> PyResult<Obj<'p>> {
-    let private = preferred.is_some() && !background && !voice && plain(turn)?;
+    let private = preferred.is_some() && !background && (!voice || model_choice) && plain(turn)?;
     let has_receipts = receipts.is_truthy()?;
     let allow_followup = with_followup && private && has_receipts
         && turn.getattr("observation_binding")?.is_none()
@@ -256,7 +256,7 @@ fn model_history(recent: &Obj<'_>) -> PyResult<Vec<usize>> {
     Ok((1..=stop).filter(|&i| i == stop || !assistant[i]).collect())
 }
 
-#[pyfunction]
+#[pyfunction(signature = (available, tools, receipts, allow_memory, speak, memory, *, on_demand=false))]
 fn model_tools<'p>(
     available: &Obj<'p>,
     tools: &Obj<'p>,
@@ -264,11 +264,13 @@ fn model_tools<'p>(
     allow_memory: bool,
     speak: &str,
     memory: &Obj<'p>,
+    on_demand: bool,
 ) -> PyResult<(Bound<'p, PyTuple>, bool)> {
     let mut offer = allow_memory;
     if offer {
         for receipt in receipts.try_iter()? {
-            if !receipt?.getattr("call")?.getattr("name")?.eq(speak)? {
+            let name = receipt?.getattr("call")?.getattr("name")?;
+            if name.eq("search_personal_memory")? || (!on_demand && !name.eq(speak)?) {
                 offer = false;
                 break;
             }

@@ -45,7 +45,12 @@ def toon_interactieve_kaart(hub: UniversalIntegrationHub, args: dict[str, Any]) 
 
 
 def beheer_gezinsbord(hub: UniversalIntegrationHub, args: dict[str, Any]) -> dict[str, Any]:
-    return hub.handle_family_board_tool(args)
+    result = hub.handle_family_board_tool(args)
+    # A verified write is a receipt, not a request for all household notes.
+    # An explicit overview remains available through the same tool.
+    if result.get("ok") is True and result.get("verified_by") == "home_assistant_readback":
+        return {key: value for key, value in result.items() if key != "gezinsbord"}
+    return result
 
 
 def lees_webpagina_diep(hub: UniversalIntegrationHub, args: dict[str, Any]) -> dict[str, Any]:

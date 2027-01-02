@@ -145,13 +145,24 @@ impl<'py> Preparation<'py> {
     pub(crate) fn prepare_memory(&self, contact: bool) -> PyResult<(Obj<'py>, Obj<'py>)> {
         let start = self.api.call_method0("monotonic")?;
         let text = self.turn.getattr("text")?;
+        // On a private interactive turn the deployed tool model can ask for
+        // personal history itself. Don't infer a search from the spelling.
+        let audience = self.turn.getattr("audience")?;
+        let interactive = contact && !self.direct && !self.guest && self.initiative.is_none()
+            && self.names.contains("discover_tools")?
+            && audience.getattr("kind")?.eq("private_person")?
+            && audience.getattr("principal_id")?.eq(self.turn.getattr("principal_id")?)?
+            && self.turn.getattr("project_id")?.is_none()
+            && self.turn.getattr("reply_context")?.is_none()
+            && self.turn.getattr("media_context")?.is_none()
+            && optional(&self.contact, "on_demand_history")?.is(PyBool::new(self.py, true));
         let deferred = contact
             && self.receipts.is_empty()
             && self.turn.getattr("observation_binding")?.is_none()
-            && !self
+            && (interactive || !self
                 .api
                 .call_method1("_needs_eager_personal_memory_recall", (&text,))?
-                .is_truthy()?;
+                .is_truthy()?);
         let empty = PyTuple::empty(self.py).into_any();
         let (memory, context) = if self.guest {
             (recall_conversation(&self.ports, &text, true)?, empty)

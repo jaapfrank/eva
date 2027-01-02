@@ -45,6 +45,17 @@ def shared_list(tmp_path, monkeypatch):
     return UniversalIntegrationHub(tmp_path), rows, calls
 
 
+def test_model_receives_checked_mutation_without_the_unrelated_household_snapshot(shared_list):
+    from eva.operations.mcp_plugins.tool_handlers import beheer_gezinsbord
+
+    hub, rows, calls = shared_list
+    result = beheer_gezinsbord(hub, {"actie": "boodschap_toevoegen", "tekst": "Brood"})
+    assert result == {"ok": True, "actie": "boodschap_toevoegen", "verified_by": "home_assistant_readback"}
+    assert len(calls) == 3  # read, write, read back
+    assert rows[-1]["summary"] == "Brood"
+    assert "gezinsbord" in beheer_gezinsbord(hub, {"actie": "overzicht"})
+
+
 def test_home_assistant_is_the_source_for_screen_and_family_tool(shared_list):
     hub, rows, calls = shared_list
     hub.family_board_file.write_text('{"groceries":[{"id":"local","label":"Oud"}]}', encoding="utf-8")

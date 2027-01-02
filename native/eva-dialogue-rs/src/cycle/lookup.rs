@@ -18,7 +18,7 @@ impl<'py> Cycle<'py> {
         }
         let bridge = self.voice_api.getattr("SPEAK_AND_CONTINUE")?;
         for receipt in self.receipts.iter() {
-            if !name(&receipt)?.eq(&bridge)? {
+            if !self.model_selected_memory && !name(&receipt)?.eq(&bridge)? {
                 return Err(denied());
             }
         }

@@ -392,6 +392,10 @@ pub(super) fn journal_validate(t: &Obj<'_>, contract: &str) -> PyResult<()> {
                 kind(&attr("timing")?, "ConversationModelTiming")?,
                 "conversation model timing is invalid",
             )?;
+            value(
+                attr("model_selected_memory")?.is_instance_of::<pyo3::types::PyBool>(),
+                "invalid memory routing marker",
+            )?;
             let phase = attr("text_phase")?;
             value(
                 phase.is_none() || (phase.eq("commentary")? && !text.is_none() && !call.is_none()),

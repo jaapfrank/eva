@@ -4,9 +4,27 @@ Pure metadata does not configure a provider, grant a capability or contact HA.
 """
 READ_ACTIONS = frozenset({"read_home_assistant_inventory", "read_home_assistant_state",
                           "read_home_assistant_history", "home_assistant_request"})
-DIRECT_ACTIONS = frozenset({"read_home_assistant_inventory", "home_assistant_request",
-                            "set_home_assistant_light", "set_home_assistant_switch",
-                            "control_or_read_smart_home"})
+OPENING_ACTIONS = frozenset({"control_or_read_smart_home"})
+
+
+def source_guidance(turn, offered):
+    """Expose the actual read contract, leaving the choice of tool to the model."""
+    if not OPENING_ACTIONS.intersection(offered):
+        return ""
+    from eva.application.direct_contact import current_utterance
+    from eva.providers.local_fact_route import question_key
+
+    scope = ("read_local_fact kan alleen een zelfstandige lokale vraag afhandelen."
+             if question_key(current_utterance(turn.text)) else
+             "read_local_fact is voor deze beurt niet beschikbaar.")
+    return (f"\n{scope} Gebruik voor actuele metingen read_climate. Leid bij vervolgvragen "
+            "de grootheid en locatie af uit het gesprek. Laat target leeg als de exacte naam onbekend is. "
+            "Kies uit de resultaten de passende sensor en vermeld de bron. Onderscheid een eigen meting "
+            "van weergegevens en een ingestelde waarde. Een oude meting is geen actuele stand.")
+
+
+DIRECT_ACTIONS = OPENING_ACTIONS | {"read_home_assistant_inventory", "home_assistant_request",
+                                   "set_home_assistant_light", "set_home_assistant_switch"}
 TOOL_GROUPS = (
     ("eva_home", "Use Home Assistant devices, services, states, history, and automations.",
      ("home_assistant_request", "read_home_assistant_inventory", "read_home_assistant_state", "read_home_assistant_history",

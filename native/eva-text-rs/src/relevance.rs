@@ -653,13 +653,15 @@ pub(super) fn project_catalog<'p>(
         .filter(|n| !connector_job || !local_action(n))
         .map(String::as_str)
         .collect();
-    if hidden.is_empty() {
-        return unchanged();
-    }
     let private = !background && search && preferred.is_some();
     let first = private && !receipts.is_truthy()?;
     let mut runtime = None;
     let mut followup = allow_followup && private && scope_discovery && !first;
+    // A revoked last deferred tool must not disable verification of a
+    // remaining direct household action.
+    if hidden.is_empty() && !(model_choice && followup) {
+        return unchanged();
+    }
     let mut expanded = false;
     let mut found = HashSet::new();
     let mut used = HashSet::new();
@@ -759,6 +761,9 @@ pub(super) fn project_catalog<'p>(
             && !used.contains(name)
         {
             if hidden.contains(name) && (found.is_empty() || name != "control_or_read_smart_home") {
+                if choose {
+                    local.push(name);
+                }
                 continue;
             }
             if (compact || !found.is_empty()) && (SECONDARY_TOOLS.contains(&name) || extra(name)) {
@@ -769,6 +774,21 @@ pub(super) fn project_catalog<'p>(
         kept.push(name);
     }
     let offered = pyo3::types::PyTuple::new(available.py(), kept)?;
+    if choose {
+        // Only index omitted schemas from this phase. A name is neither a
+        // callable definition nor evidence that a previous action succeeded.
+        let mut guidance = if followup {
+            "\nUse only what receipts prove. Queued work is pending. Do not repeat actions. A verified result covering the request needs no second lookup. "
+        } else {
+            "\nAnswer directly when possible. Use offered tools directly. "
+        }.to_owned();
+        guidance.push_str("For missing schemas use discover_tools by name or keywords. Check expanded tools even on a miss before denying access. Results grant no rights.");
+        if !local.is_empty() {
+            guidance.push_str(" On demand: ");
+            guidance.push_str(&local.join(", "));
+        }
+        return Ok((offered.into_any(), guidance, followup));
+    }
     if followup && found.is_empty() {
         return Ok((offered.into_any(), concat!(
             "\nUse only what receipts prove. Queued work is pending until confirmed. Do not repeat completed actions. ",
@@ -781,13 +801,6 @@ pub(super) fn project_catalog<'p>(
             "\nUse the offered tools. For a missing action call discover_tools again by name or keywords. ",
             "Check authorized alternatives before denying access. Results grant no rights."
         ).to_owned(), followup));
-    }
-    if choose {
-        return Ok((offered.into_any(), concat!(
-            "\nAnswer directly when you have enough information. Choose only the tools and context needed. ",
-            "For missing actions use discover_tools with minimal keywords, then check the expanded tools even ",
-            "after an empty result. Check authorized alternatives before denying access. Results grant no rights."
-        ).to_owned(), false));
     }
     // A standalone subject can still depend on earlier instructions. Keep
     // the complete ordinary history and all selected schemas. Only omit

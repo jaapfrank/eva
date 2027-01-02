@@ -123,7 +123,10 @@ class FamilyAndMemoryMixin:
             if shared is not None:
                 op = "add" if actie == "boodschap_toevoegen" else "check_by_name"
                 result = self._mutate_home_groceries(source, shared, op, tekst, label=tekst)
-                return {"ok": True, "actie": actie, "gezinsbord": {**self._get_local_family_board(), **result["shared"]}} if result["ok"] else result
+                if not result["ok"]:
+                    return result
+                return {"ok": True, "actie": actie, "verified_by": "home_assistant_readback",
+                        "gezinsbord": {**self._get_local_family_board(include_groceries=False), **result["shared"]}}
         with self._lock:
             board = self._get_local_family_board()
             groceries, focus, pinned = list(board["groceries"]), list(board["focus_items"]), dict(board["pinned_note"])
