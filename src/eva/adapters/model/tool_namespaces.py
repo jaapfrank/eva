@@ -106,13 +106,15 @@ def direct_candidates(text, descriptors, available, completed, prior=(), *, conv
     ))
 
 
-def phase_catalog(names, discoverable, receipts, preferred, background, context, turn, *, model_choice=False):
+def phase_catalog(names, discoverable, receipts, preferred, background, context, turn, *,
+                  model_choice=False, with_followup=False):
     """Match instructions to the tools visible in this phase without changing grants."""
     from eva.adapters.local_tokenizer import native_text
     from eva.application.voice_context import current_voice_context
 
     return native_text().model_catalog(
-        names, discoverable, receipts, preferred, background, turn, current_voice_context() is not None, context, model_choice)
+        names, discoverable, receipts, preferred, background, turn, current_voice_context() is not None,
+        context, model_choice, with_followup=with_followup)
 
 
 def brief_tools(model, catalog, *, knowledge):

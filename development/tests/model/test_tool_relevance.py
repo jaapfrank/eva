@@ -168,6 +168,76 @@ def test_failed_selection_keeps_search_and_does_not_repeat_the_action(tmp_path, 
     assert {"type": "tool_search"} in tools and OTHER[0].name in repr(tools)
 
 
+def test_verified_followup_keeps_only_live_actions_controls_and_current_preferences():
+    from eva.adapters.model.tool_namespaces import phase_catalog
+
+    turn = replace(_turn(), conversation_id="dashboard:sample", text="Wat is het debiet?")
+    names = (DISCOVERY.name, METER.name, GITHUB.name, "read_workspace_document",
+             "start_digital_work", "stop_related_work", "custom_extension", OTHER[0].name)
+    deferred = frozenset({METER.name, GITHUB.name, OTHER[0].name})
+    preferred = frozenset({GITHUB.name, REVOKED.name})
+    args = (names, deferred, (measured(),), preferred, False, (), turn)
+
+    offered, guidance, _, followup = phase_catalog(*args, with_followup=True)
+    assert followup is True
+    assert offered == (DISCOVERY.name, METER.name, GITHUB.name, "stop_related_work", "custom_extension")
+    assert "Do not repeat" in guidance and REVOKED.name not in guidance
+    assert len(phase_catalog(*args)) == 3
+
+    revoked = tuple(name for name in names if name != METER.name)
+    offered, _, _, followup = phase_catalog(revoked, *args[1:], with_followup=True)
+    assert METER.name not in offered and followup is False
+
+
+@pytest.mark.parametrize("receipt", (
+    discovery("pomp", []),
+    replace(discovery("pomp", []), output={"status": "failed"}),
+    replace(discovery("pomp", []), output={"status": "verified", "action_admitted": False,
+                                           "result": {"tools": [{"name": METER.name}]}}),
+    replace(measured(), output={"status": "verified", "result": {"ok": False}}),
+    replace(measured(), output={"status": "verified", "operation_kind": "invoke", "external_state_verified": False}),
+    replace(measured(), output={"status": "verified", "action_admitted": False}),
+    replace(measured(), output={"status": "verified", "verification_conflict": True}),
+    measured("discover_connector_tools"),
+))
+def test_ordinary_followup_never_replaces_discovery_or_failure_recovery(receipt):
+    from eva.adapters.model.tool_namespaces import phase_catalog
+
+    turn = replace(_turn(), conversation_id="dashboard:sample")
+    names = (*ALLOWED, "discover_connector_tools", "read_workspace_document")
+    args = (names, frozenset(ALLOWED[1:]), (measured(), receipt), frozenset(), False, (), turn)
+    offered, guidance, context, followup = phase_catalog(*args, with_followup=True)
+    assert followup is False
+    assert (offered, guidance, context) == phase_catalog(*args)
+    if receipt.call.name == DISCOVERY.name:
+        assert offered == names
+
+
+def test_failed_local_read_is_not_pinned_by_an_older_success_after_recovery():
+    from eva.adapters.model.tool_namespaces import phase_catalog
+
+    reader = "read_workspace_document"
+    turn = replace(_turn(), conversation_id="dashboard:sample")
+    read = measured(reader)
+    history = (read, replace(measured(), output={"status": "failed"}),
+               replace(read, output={"status": "failed"}), discovery("pomp", [{"name": METER.name}]))
+    args = ((*ALLOWED, reader), frozenset(ALLOWED[1:]), history, frozenset(), False, (), turn)
+    offered, _, _, compact = phase_catalog(*args, with_followup=True)
+    assert not compact and reader not in offered
+
+
+def test_scoped_search_keeps_requested_schemas_and_compact_verified_history():
+    from eva.adapters.model.tool_namespaces import phase_catalog
+
+    turn = replace(_turn(), conversation_id="dashboard:sample")
+    hit = discovery("pomp", [{"name": METER.name}])
+    for history in ((hit,), (hit, measured())):
+        args = (ALLOWED, frozenset(ALLOWED[1:]), history, frozenset(), False, (), turn)
+        offered, guidance, context, compact = phase_catalog(*args, with_followup=True)
+        assert compact and offered == (DISCOVERY.name, METER.name)
+        assert (offered, guidance, context) == phase_catalog(*args)
+
+
 def test_scoped_discovery_keeps_live_actions_controls_and_new_hits_only():
     from eva_text_rs import compact_catalog
 

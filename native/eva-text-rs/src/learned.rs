@@ -2,7 +2,7 @@
 use super::relevance::separator;
 use pyo3::{
     prelude::*,
-    types::{PyBool, PyDict, PyList, PyString},
+    types::{PyBool, PyDict, PyList, PyString, PyTuple},
 };
 mod readings;
 use readings::*;
@@ -465,8 +465,9 @@ fn attested(index: &Obj, reading: &Obj) -> PyResult<bool> {
     let out = index.getattr("output")?;
     let proof = get(&out, "proof")?;
     let yes = PyBool::new(py, true);
+    let engine = super::relevance::task_engine(py)?;
     if !proof.is_instance_of::<PyDict>()
-        || !py.import("eva.application.tool_discovery")?.call_method1("catalog_receipt", (index,))?.is_truthy()?
+        || !engine.call_method1("tool_catalog", (index, PyTuple::empty(py)))?.is_truthy()?
         || !get(&out, "durable")?.is(yes)
     {
         return Ok(false);
@@ -490,7 +491,7 @@ fn attested(index: &Obj, reading: &Obj) -> PyResult<bool> {
         if get(&out, "action_admitted")?.is(PyBool::new(py, false))
             || get(&out, "external_state_verified")?.is(PyBool::new(py, false))
             || flagged(&out, &["verification_conflict", "recoverable_read_error"])?
-            || py.import("eva.application.outcome_learning")?.call_method1("receipt_failures", (receipt,))?.is_truthy()?
+            || engine.call_method1("receipt_failures", (receipt,))?.is_truthy()?
         {
             return Ok(false);
         }

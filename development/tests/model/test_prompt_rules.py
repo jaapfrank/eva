@@ -10,11 +10,11 @@ from eva.application.conversation import RecentConversationMessage
 from eva.application import conversation_guidance as cues
 from eva.application.skill_guidance import DEVELOPMENT_GUIDANCE
 from tests.model.test_pydantic_conversation_model import _identity, _memory, _turn, NOW
-from tests.model.test_tool_relevance import DISCOVERY, METER, descriptor
+from tests.model.test_tool_relevance import DISCOVERY, METER, descriptor, discovery, measured
 from tests.support.scripted_pydantic_conversation import ScriptedPhase, ScriptedPydanticConversation
 
 
-def fixture(tmp_path: Path, *, long=True):
+def fixture(tmp_path: Path, *, long=True, completed_action=None):
     script = ScriptedPydanticConversation((ScriptedPhase.text("Fictief"),))
     catalog = (DISCOVERY, METER, *(descriptor(f"test_{i}", "Fictieve testfunctie.") for i in range(12)))
     model = PydanticConversationModel(auth_file=tmp_path / "absent", model_backend=script.model,
@@ -29,7 +29,9 @@ def fixture(tmp_path: Path, *, long=True):
         bodies.append(body)
         return admit(body, autonomous=autonomous)
     model._admit_request = capture
-    model.generate(replace(_turn(), text="Waarom drijft kurk?"), _identity(), _memory(), previous,
+    turn = replace(_turn(), text="Waarom drijft kurk?") if completed_action is None else replace(
+        _turn(), conversation_id="dashboard:sample", text="Meet het debiet van de filtratiepomp.")
+    model.generate(turn, _identity(), _memory(), previous, completed_action=completed_action,
                    available_actions=tuple(tool.name for tool in catalog), self_context=context)
     assert len(script.captures) == 1
     return bodies[0]
@@ -53,17 +55,53 @@ def test_private_first_phase_bounds_older_messages_and_reports_counts_only(tmp_p
                for block in metrics.values())
 
 
+def test_verified_followup_keeps_the_complete_timeline_and_current_receipt(tmp_path):
+    body = fixture(tmp_path, completed_action=measured())
+    instructions = body["instructions"]
+    assert "Berichttijd UTC." in instructions and "berichttijd UTC:" not in instructions
+    assert all(f"bericht-{n} " in instructions for n in range(12))
+    assert "Actief werk – niet opnieuw starten." in instructions
+    _, call, result = body["input"]
+    assert call["name"] == METER.name and result["call_id"] == call["call_id"]
+    assert json.loads(result["output"]) == measured().output
+
+
+def test_verified_followup_does_not_discard_corrections_to_force_a_budget_fit(tmp_path, monkeypatch):
+    import pytest
+    from eva.adapters.model.contracts import ConversationModelInputBudgetExceeded
+
+    attempts = []
+
+    def reject(self, body, *, autonomous):
+        attempts.append(body["instructions"])
+        raise ConversationModelInputBudgetExceeded("fixture")
+
+    monkeypatch.setattr(PydanticConversationModel, "_admit_request", reject)
+    with pytest.raises(ConversationModelInputBudgetExceeded):
+        fixture(tmp_path, completed_action=measured())
+    assert len(attempts) == 1 and all(f"bericht-{n} " in attempts[0] for n in range(12))
+
+
+def test_empty_discovery_keeps_full_instructions(tmp_path):
+    body = fixture(tmp_path, completed_action=discovery("debiet", []))
+    assert body["instructions"].count("berichttijd UTC:") == 12
+    assert "Actief werk – niet opnieuw starten." in body["instructions"]
+
+
 def test_unavailable_scope_attachments_replies_and_latest_proposal_are_preserved():
     text = native_text()
     messages = tuple(SimpleNamespace(role=("user" if i % 2 == 0 else "Eva"), text="datum " * 400)
                      for i in range(12))
     starts = text.model_history(messages)
-    turn = SimpleNamespace(voice=None, principal_id="a", audience=SimpleNamespace(principal_id="a"),
+    turn = SimpleNamespace(voice=None, principal_id="a", audience=SimpleNamespace(principal_id="a", kind="private_person"),
                            observation_binding=None, project_id=None, reply_context=None, media_context=None)
     assert text.prompt_window(turn, messages, starts, False) == (False, 0)
+    assert text.prompt_window(turn, messages, starts, False, followup=True) == (True, 0)
+    assert text.prompt_window(turn, messages, starts, False, object(), followup=True) == (False, 0)
     for field in ("observation_binding", "project_id", "reply_context", "media_context"):
         setattr(turn, field, "current")
         assert text.prompt_window(turn, messages, starts, True) == (False, 0)
+        assert text.prompt_window(turn, messages, starts, False, followup=True) == (False, 0)
         setattr(turn, field, None)
     for m in messages[4:]:
         m.role = "user"
